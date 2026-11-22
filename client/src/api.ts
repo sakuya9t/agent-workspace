@@ -191,6 +191,22 @@ export interface ScmStatus {
   base: BaseCommit | null;
 }
 
+/** What a session rebase or merge did with the worktree's uncommitted changes. */
+export type UncommittedChanges =
+  /** Set aside for the operation and re-applied cleanly afterwards. */
+  | { state: "restored" }
+  /** Not part of the operation (a merge runs in the target's worktree), untouched. */
+  | { state: "left_in_place" }
+  /** Re-applying them conflicted: markers are on disk in `files`, and the
+   *  originals stay reachable at `stash` through the private `stash_ref`. */
+  | { state: "conflicted"; files: string[]; stash: string; stash_ref: string };
+
+export interface ScmOpReport {
+  output: string;
+  /** `null` when the worktree had no uncommitted changes that mattered. */
+  uncommitted: UncommittedChanges | null;
+}
+
 export interface Commit {
   hash: string;
   short: string;
@@ -404,6 +420,11 @@ async function errorMessage(res: Response): Promise<{ msg: string; fromBody: boo
     /* ignore */
   }
   return { msg, fromBody };
+}
+
+/** A daemon that predates uncommitted-change handling sends only `output`. */
+function scmOpReport(r: ScmOpReport): ScmOpReport {
+  return { output: r.output, uncommitted: r.uncommitted ?? null };
 }
 
 async function req<T>(t: Target, path: string, init?: RequestInit): Promise<T> {
@@ -736,15 +757,15 @@ export const api = {
       method: "POST",
     }).then((r) => r.branch),
   scmRebase: (t: Target, id: string, onto: string) =>
-    req<{ output: string }>(t, `/api/sessions/${id}/scm/rebase`, {
+    req<ScmOpReport>(t, `/api/sessions/${id}/scm/rebase`, {
       method: "POST",
       body: JSON.stringify({ onto }),
-    }).then((r) => r.output),
+    }).then(scmOpReport),
   scmMerge: (t: Target, id: string, target: string) =>
-    req<{ output: string }>(t, `/api/sessions/${id}/scm/merge`, {
+    req<ScmOpReport>(t, `/api/sessions/${id}/scm/merge`, {
       method: "POST",
       body: JSON.stringify({ target }),
-    }).then((r) => r.output),
+    }).then(scmOpReport),
   listWorkspaces: (t: Target) =>
     req<{ workspaces: Workspace[] }>(t, "/api/workspaces").then((r) => r.workspaces),
   addWorkspace: (t: Target, name: string, root_path: string) =>

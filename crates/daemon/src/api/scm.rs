@@ -398,9 +398,13 @@ pub struct RebaseBody {
     onto: String,
 }
 
-/// Rebase the session's current branch onto another local branch. A conflict is
-/// aborted and returned as 409 so the client can ask the live session itself to
-/// retry and resolve it, through the same terminal-input path as the commit action.
+/// Rebase the session's current branch onto another local branch. Uncommitted
+/// changes are set aside and re-applied around it. A rebase conflict is aborted
+/// (changes restored as they were) and returned as 409, so the client can ask the
+/// live session itself to retry and resolve it, through the same terminal-input
+/// path as the commit action. A conflict while re-applying the changes after a
+/// successful rebase is a 200 whose `uncommitted.state` is `conflicted`, and the
+/// client hands that to the session the same way.
 pub async fn rebase(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -413,7 +417,7 @@ pub async fn rebase(
         .await
         .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, format!("task join: {e}")))?;
     match result {
-        Ok(output) => Ok(Json(json!({ "output": output }))),
+        Ok(report) => Ok(Json(json!(report))),
         Err(e) if e.downcast_ref::<RebaseConflict>().is_some() => {
             Err(AppError(StatusCode::CONFLICT, format!("{e:#}")))
         }
@@ -429,6 +433,8 @@ pub struct MergeBody {
 /// Merge the session's current branch into another local branch. A conflict is
 /// aborted and returned as 409 so the client can hand the operation to the live
 /// session itself. Clean merges complete here without sending the agent anything.
+/// Uncommitted changes in the session's worktree are not part of the merge and
+/// are left as they are (`uncommitted.state` is `left_in_place`).
 pub async fn merge(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -441,7 +447,7 @@ pub async fn merge(
         .await
         .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, format!("task join: {e}")))?;
     match result {
-        Ok(output) => Ok(Json(json!({ "output": output }))),
+        Ok(report) => Ok(Json(json!(report))),
         Err(e) if e.downcast_ref::<MergeConflict>().is_some() => {
             Err(AppError(StatusCode::CONFLICT, format!("{e:#}")))
         }
