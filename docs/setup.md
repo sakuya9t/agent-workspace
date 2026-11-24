@@ -291,10 +291,6 @@ scripts/start.sh --ui-only
 scripts/start.sh --ui-only --ui-daemon http://machine:4600
 scripts/start.sh --ui-only --ui-daemon http://machine:4600 \
   --ui-daemon-token DEVICE_BEARER_TOKEN --ui-host 0.0.0.0
-
-# Permit an HTTPS reverse proxy such as Tailscale Serve to retain its public
-# Host header. The option is repeatable and is persisted with the UI config.
-scripts/start.sh --ui-allowed-host raspberrypi.example-tailnet.ts.net
 ```
 
 `--ui-only` turns the daemon and relay off (any other combination works too —
@@ -305,13 +301,6 @@ same-origin HTTP and WebSocket traffic is proxied to that daemon. Off-host
 daemons normally require an enrolled device bearer token; it is saved in
 `startup.conf` (owner-only, `0600`) and injected by Vite, never sent to browser
 storage, placed in the WebSocket URL, or read back by the Config dialog.
-
-Vite rejects unfamiliar `Host` headers to prevent DNS-rebinding attacks. When
-the gateway sits behind an HTTPS reverse proxy, add each exact public hostname
-with `--ui-allowed-host`. This option is additive: it keeps the saved list
-(and the UI-only daemon URL and bearer token), restarts the UI if needed, and is
-retained by later flagless `start.sh` runs. Do not use a broad wildcard or
-disable Vite's host check.
 
 You can still run Vite manually in the foreground on a development workstation:
 
