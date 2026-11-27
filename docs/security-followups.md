@@ -85,6 +85,19 @@ fix through the daemon's own listener again.
   returned. The residual exposure is the same as the picker's: `cwd` itself is
   host-chosen, so the allowed-roots work above also bounds what this endpoint can
   ever reach.
+- **Related (terminal host-file links, 2026-11-26):** `POST
+  /api/sessions/:id/files/stat` + `GET …/files/download` let an authed client
+  read **any regular file the daemon user can read** — the point of the feature
+  is a screenshot an agent left in `/tmp`, outside every workspace. This is
+  deliberately *not* confined: the same device token (or loopback trust) can
+  already start a shell session and `cat` the file, so it adds no capability,
+  and SEC-2's allowed roots would not change that while shells exist. What it
+  does guard: only regular files (no FIFO that blocks, no `/dev/zero` that never
+  ends), and every download is `application/octet-stream` +
+  `Content-Disposition: attachment` + `nosniff`, so an agent-written `.html`
+  opened by navigation (tokenless on loopback) downloads instead of running
+  with the daemon's origin. If a future mode ever grants a client *less* than
+  shell access (read-only viewers, SEC-6), these two routes must be gated with it.
 
 ## 3. Enrollment token is a static, non-expiring shared secret — MEDIUM
 

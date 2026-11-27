@@ -536,12 +536,38 @@ async function getDownload(t: Target, path: string): Promise<Download> {
   return { blob: await res.blob(), filename: contentDispositionName(res) };
 }
 
-/** The `filename="…"` of a `Content-Disposition` header, if it carries one. */
+/**
+ * The file name a `Content-Disposition` header carries, if any. The exact
+ * RFC 5987 `filename*=UTF-8''…` wins over the ASCII `filename="…"` beside it,
+ * which the daemon only fills with `_` where a name has non-ASCII characters.
+ */
 export function contentDispositionName(res: Response): string | null {
   const cd = res.headers.get("Content-Disposition");
+  const exact = cd?.match(/filename\*=UTF-8''([^;]+)/i);
+  if (exact) {
+    try {
+      return decodeURIComponent(exact[1].trim());
+    } catch {
+      /* malformed: fall back to the ASCII name */
+    }
+  }
   const m = cd?.match(/filename="([^"]+)"/);
   return m ? m[1] : null;
 }
+
+/**
+ * A file on the daemon host that a session's terminal printed the path of, as
+ * `POST …/files/stat` reports it. `path` is the spelling asked about; the
+ * download serves `resolved`.
+ */
+export interface HostFile {
+  path: string;
+  resolved: string;
+  size: number;
+}
+
+/** Most paths one `files/stat` request may carry (the daemon's `MAX_STAT_PATHS`). */
+export const MAX_STAT_PATHS = 64;
 
 /** Where a stored attachment landed on the daemon host. */
 export interface StoredAttachment {
@@ -666,6 +692,19 @@ export const api = {
    * current screen. The recorded output and the agent's transcript keep
    * everything, so a later "Save conversation" still exports it all.
    */
+  /**
+   * Which of `paths` (as a terminal printed them: relative to the session's
+   * working directory, `~`, or absolute) name regular files on the daemon host.
+   * Entry `i` answers `paths[i]`, null when it names no file.
+   */
+  statHostFiles: (t: Target, id: string, paths: string[]) =>
+    req<{ files: (HostFile | null)[] }>(t, `/api/sessions/${id}/files/stat`, {
+      method: "POST",
+      body: JSON.stringify({ paths }),
+    }).then((r) => r.files),
+  /** A file on the daemon host, by a path its terminal printed, to save. */
+  downloadHostFile: (t: Target, id: string, path: string) =>
+    getDownload(t, `/api/sessions/${id}/files/download?path=${encodeURIComponent(path)}`),
   clearTerminalHistory: (t: Target, id: string) =>
     req<{ dropped_bytes: number }>(t, `/api/sessions/${id}/clear-history`, { method: "POST" }),
   ackAttention: (t: Target, id: string) =>

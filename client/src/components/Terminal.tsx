@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ChangeEvent, type MutableRefObject } from "react";
 import { Terminal as XTerm } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
-import { streamUrl, api, MAX_ATTACHMENT_BYTES } from "../api";
+import { streamUrl, api, MAX_ATTACHMENT_BYTES, type HostFile } from "../api";
 import { Target } from "../connectionStore";
 import { useUiStore } from "../store";
 import { copyText } from "../clipboard";
@@ -12,7 +12,9 @@ import { useIsTouch } from "../useIsTouch";
 import { useTerminalPaste } from "../useTerminalPaste";
 import { PasteSheet } from "./PasteSheet";
 import { TermControlPanel } from "./TermControlPanel";
-import { formatBytes } from "../format";
+import { formatBytes, formatFileSize } from "../format";
+import { triggerDownload } from "../download";
+import { attachHostFileLinks } from "../terminalLinks";
 import { replayBytes, scrollbackLines, useTerminalPrefs } from "../terminalPrefs";
 import i18n from "../i18n";
 
@@ -196,6 +198,24 @@ export function TerminalView({
   const uploadRef = useRef(uploadAndInject);
   uploadRef.current = uploadAndInject;
 
+  // A host-file link was clicked: fetch the file (the daemon's auth rides the
+  // fetch, which a bare <a href> couldn't carry) and hand it to the browser.
+  // `resolved` is the exact file the hover's stat found, so a changed cwd
+  // can't make the click fetch something else.
+  const downloadHostFile = async (file: HostFile) => {
+    const name = baseName(file.resolved);
+    setPasteStatus({ kind: "busy", msg: i18n.t("terminal.downloadingFile", { name }) });
+    try {
+      const { blob, filename } = await api.downloadHostFile(target, sessionId, file.resolved);
+      triggerDownload(blob, filename ?? name);
+      setPasteStatus(null);
+    } catch (e) {
+      showError(i18n.t("terminal.downloadFailed", { message: (e as Error).message }));
+    }
+  };
+  const downloadRef = useRef(downloadHostFile);
+  downloadRef.current = downloadHostFile;
+
   const onPickFile = (e: ChangeEvent<HTMLInputElement>) => {
     const f = e.target.files?.[0];
     if (f) void uploadAndInject(f, f.name);
@@ -232,6 +252,19 @@ export function TerminalView({
     term.loadAddon(fit);
     term.open(container);
     safeFit(fit);
+
+    // Paths the session prints become download links to the file on the host
+    // (terminalLinks.ts). Registered before the listeners below so its
+    // capture-phase press handler sees a click on a link first.
+    const hostLinks = attachHostFileLinks(term, container, {
+      stat: (paths) => api.statHostFiles(target, sessionId, paths),
+      open: (file) => void downloadRef.current(file),
+      title: (file) =>
+        i18n.t("terminal.downloadFileTitle", {
+          name: baseName(file.resolved),
+          size: formatFileSize(file.size),
+        }),
+    });
 
     // The history limit is in characters (terminalPrefs.ts); xterm counts lines.
     // Re-derive on every width change and whenever the setting changes — a
@@ -1082,6 +1115,7 @@ export function TerminalView({
       container.removeEventListener("touchmove", onTouchMove, { capture: true });
       container.removeEventListener("touchend", onTouchEnd, { capture: true });
       viewportEl?.removeEventListener("scroll", scheduleScrollCheck);
+      hostLinks.dispose();
       scrollSub.dispose();
       bufferSub.dispose();
       resizeSub.dispose();
@@ -1206,6 +1240,12 @@ export function TerminalView({
       )}
     </div>
   );
+}
+
+/** The last component of a host path, under either separator (a Windows host
+ *  reports `C:\Users\…`). */
+function baseName(p: string): string {
+  return p.split(/[\\/]/).pop() || p;
 }
 
 function safeFit(fit: FitAddon) {

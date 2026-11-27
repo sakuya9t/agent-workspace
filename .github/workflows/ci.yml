@@ -65,6 +65,11 @@ jobs:
           CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}
         run: node scripts/mobile-shell-test.mjs
 
+      - name: Test terminal host-file links
+        env:
+          CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}
+        run: node scripts/host-file-link-test.mjs
+
       - name: Test saved startup config through the service scripts
         run: node scripts/startup-config-test.mjs
 

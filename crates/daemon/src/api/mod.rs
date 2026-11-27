@@ -19,6 +19,7 @@ use crate::util::now_millis;
 
 mod auth;
 mod fs;
+mod host_files;
 mod paste;
 mod scm;
 mod startup_config;
@@ -127,6 +128,8 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/sessions/:id/vscode-target", get(vscode_target))
         .route("/api/sessions/:id/stream", get(ws::stream))
+        .route("/api/sessions/:id/files/stat", post(host_files::stat))
+        .route("/api/sessions/:id/files/download", get(host_files::download))
         .route("/api/sessions/:id/scm/status", get(scm::status))
         .route("/api/sessions/:id/scm/discard", post(scm::discard))
         .route("/api/sessions/:id/scm/diff", get(scm::diff))
@@ -1016,6 +1019,13 @@ mod tests {
     }
 
     fn test_router_with(scripts_dir: Option<std::path::PathBuf>) -> (axum::Router, std::path::PathBuf) {
+        let (app, dir, _) = test_router_and_manager(scripts_dir);
+        (app, dir)
+    }
+
+    fn test_router_and_manager(
+        scripts_dir: Option<std::path::PathBuf>,
+    ) -> (axum::Router, std::path::PathBuf, Arc<SessionManager>) {
         let dir = std::env::temp_dir().join(format!("asm-api-{}", Uuid::new_v4()));
         let data_dir = dir.join("data");
         let config_dir = dir.join("config");
@@ -1051,7 +1061,7 @@ mod tests {
             data_dir.join("worktrees"),
         ));
         let app = router(AppState {
-            manager,
+            manager: manager.clone(),
             config: Arc::new(config),
             scm: Arc::new(GitSourceControl),
             started_at: now_millis(),
@@ -1059,7 +1069,7 @@ mod tests {
             node_label: "test-node".into(),
             attachments: super::ws::Attachments::new(),
         });
-        (app, dir)
+        (app, dir, manager)
     }
 
     async fn json(response: axum::response::Response) -> Value {
@@ -1283,5 +1293,139 @@ mod tests {
         drop(app);
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(scripts);
+    }
+
+    /// A stored (exited) session whose working directory is `cwd` — all the
+    /// host-file routes read is the record's `working_directory`.
+    fn insert_session_at(manager: &SessionManager, id: &str, cwd: &std::path::Path) {
+        use crate::domain::{AttentionState, Session, SessionStatus};
+        let now = now_millis();
+        manager
+            .db()
+            .insert_session(&Session {
+                id: id.into(),
+                agent_plugin_id: "shell".into(),
+                command: "sh".into(),
+                args: vec![],
+                env: vec![],
+                working_directory: cwd.to_string_lossy().into_owned(),
+                workspace_id: None,
+                status: SessionStatus::Exited,
+                rows: 24,
+                cols: 80,
+                last_event_seq: 0,
+                exit_code: Some(0),
+                attention_state: AttentionState::None,
+                attention_reason: None,
+                created_at: now,
+                updated_at: now,
+                last_activity_at: now,
+                risky: false,
+                agent_session_id: None,
+                forked_from: None,
+                state_since: now,
+            })
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn host_files_stat_and_download_what_a_terminal_printed() {
+        let (app, dir, manager) = test_router_and_manager(None);
+        let cwd = crate::util::canonicalize(&dir).unwrap().join("work");
+        std::fs::create_dir_all(cwd.join("shots")).unwrap();
+        let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
+        std::fs::write(cwd.join("shots").join("menu.png"), png).unwrap();
+        // Agent-written HTML must still arrive as a download, never a page.
+        std::fs::write(cwd.join("report.html"), "<script>alert(1)</script>").unwrap();
+        insert_session_at(&manager, "s1", &cwd);
+        let abs = cwd.join("shots").join("menu.png");
+
+        // Like every /api route, these need a token off loopback.
+        let remote = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sessions/s1/files/download?path=shots%2Fmenu.png")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(remote.status(), StatusCode::UNAUTHORIZED);
+
+        // Stat answers in request order; a non-file is null, not an error.
+        let stat = app
+            .clone()
+            .oneshot(local(
+                "POST",
+                "/api/sessions/s1/files/stat",
+                Some(serde_json::json!({
+                    "paths": ["shots/menu.png", abs.to_str().unwrap(), "missing.png", "shots", "/api/sessions/:id"],
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(stat.status(), StatusCode::OK);
+        let files = json(stat).await["files"].clone();
+        assert_eq!(files[0]["path"], "shots/menu.png");
+        assert_eq!(files[0]["resolved"], abs.to_str().unwrap());
+        assert_eq!(files[0]["size"], png.len());
+        assert_eq!(files[1]["resolved"], abs.to_str().unwrap());
+        assert_eq!(files[2], Value::Null);
+        assert_eq!(files[3], Value::Null);
+        assert_eq!(files[4], Value::Null);
+
+        let too_many = vec!["x"; super::host_files::MAX_STAT_PATHS + 1];
+        let refused = app
+            .clone()
+            .oneshot(local(
+                "POST",
+                "/api/sessions/s1/files/stat",
+                Some(serde_json::json!({ "paths": too_many })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+
+        // The download is the file's exact bytes, labelled as an attachment.
+        let got = app
+            .clone()
+            .oneshot(local("GET", "/api/sessions/s1/files/download?path=shots%2Fmenu.png", None))
+            .await
+            .unwrap();
+        assert_eq!(got.status(), StatusCode::OK);
+        let h = got.headers().clone();
+        assert_eq!(h["content-type"], "application/octet-stream");
+        assert_eq!(h["x-content-type-options"], "nosniff");
+        assert_eq!(
+            h["content-disposition"],
+            "attachment; filename=\"menu.png\"; filename*=UTF-8''menu.png"
+        );
+        let body = to_bytes(got.into_body(), 1024).await.unwrap();
+        assert_eq!(&body[..], &png[..]);
+
+        let html = app
+            .clone()
+            .oneshot(local("GET", "/api/sessions/s1/files/download?path=report.html", None))
+            .await
+            .unwrap();
+        assert_eq!(html.status(), StatusCode::OK);
+        assert_eq!(html.headers()["content-type"], "application/octet-stream");
+        assert!(html.headers()["content-disposition"]
+            .to_str()
+            .unwrap()
+            .starts_with("attachment;"));
+
+        for (uri, status) in [
+            ("/api/sessions/s1/files/download?path=missing.png", StatusCode::NOT_FOUND),
+            ("/api/sessions/s1/files/download?path=shots", StatusCode::BAD_REQUEST),
+            ("/api/sessions/nope/files/download?path=shots%2Fmenu.png", StatusCode::NOT_FOUND),
+        ] {
+            let r = app.clone().oneshot(local("GET", uri, None)).await.unwrap();
+            assert_eq!(r.status(), status, "{uri}");
+        }
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

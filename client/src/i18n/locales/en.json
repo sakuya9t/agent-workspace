@@ -485,7 +485,10 @@
     "clearHistoryTitle": "Clear history: drop the scrollback this terminal keeps and leave the current screen. Save conversation still exports everything.",
     "clearHistoryAppOwned": "This app keeps its own history, so the terminal has none to clear.",
     "historyCleared": "History cleared. Save conversation still has all of it.",
-    "clearHistoryFailed": "Couldn't clear history: {{message}}"
+    "clearHistoryFailed": "Couldn't clear history: {{message}}",
+    "downloadFileTitle": "Download {{name}} ({{size}}) from the session's host",
+    "downloadingFile": "Downloading {{name}}…",
+    "downloadFailed": "Download failed: {{message}}"
   },
   "mobile": {
     "back": "Back to sessions",

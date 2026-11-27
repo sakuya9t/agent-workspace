@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { api, Session, SessionStatus, AttentionState, Workspace } from "../api";
 import { daemonLabel, Target, targetOf, useConnStore } from "../connectionStore";
 import { useUiStore } from "../store";
+import { triggerDownload } from "../download";
 import { useIsPhone } from "../useIsPhone";
 import { ConfigButton, ManageButton } from "./HostButtons";
 import { DaemonState, useDaemonPlugins, useDaemonStates } from "../useDaemons";
@@ -783,16 +784,3 @@ function transcriptFilename(s: Session): string {
   return `session-${agent}-${s.id}.md`;
 }
 
-/** Save a Blob to the user's machine via a synthetic download link. */
-function triggerDownload(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  // Revoke on the next tick — some browsers abort the download if the object
-  // URL is released synchronously during the click.
-  setTimeout(() => URL.revokeObjectURL(url), 0);
-}
