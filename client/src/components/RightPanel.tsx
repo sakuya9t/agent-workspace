@@ -23,6 +23,9 @@ import { PromptSubmitter } from "../terminalTypes";
 import { DiffModal, DiffMode } from "./DiffModal";
 import { CommitModal } from "./CommitModal";
 import { FileViewActions } from "./FileViewActions";
+import { ForumModal } from "./ForumModal";
+import { ForumIcon } from "./icons";
+import { useForumSeen } from "../forumSeen";
 
 interface Props {
   target: Target | undefined;
@@ -191,6 +194,23 @@ export function RightPanel({ target, session, preparePrompt }: Props) {
     mutationFn: (force: boolean) => api.cleanupInstance(target!, session!.id, force),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["instance", base, session?.id] }),
   });
+
+  // The workspace forum, shared by every session in this workspace. Polled
+  // slowly here only to light the button when an agent has posted; the open
+  // forum refreshes itself faster.
+  const workspaceId = session?.workspace_id ?? null;
+  const [forumOpen, setForumOpen] = useState(false);
+  const { data: forum } = useQuery({
+    queryKey: ["forum", base, workspaceId],
+    queryFn: () => api.forum(target!, workspaceId!),
+    enabled: !!target && !!workspaceId,
+    refetchInterval: 15000,
+    retry: false,
+  });
+  const forumSeenId = useForumSeen(base, workspaceId);
+  const forumHasNew = !!forum && forum.latest_post_id > forumSeenId;
+  // Another workspace's session selected underneath: that's another forum.
+  useEffect(() => setForumOpen(false), [workspaceId, base]);
 
   // "Continue in VS Code" launches the editor on the *client's* machine via a
   // vscode:// deep link (Remote-SSH for remote daemons). If nothing handles
@@ -655,6 +675,38 @@ export function RightPanel({ target, session, preparePrompt }: Props) {
             )}
             {cleanup.error && <div className="error">{String(cleanup.error)}</div>}
           </>
+        )}
+        {/* The forum belongs to the workspace, not to this session's instance:
+            every session in the workspace opens the same one. */}
+        {workspaceId && target && (
+          <div className="forum-entry">
+            <button
+              className={"icon-btn forum-btn" + (forumHasNew ? " has-new" : "")}
+              onClick={() => setForumOpen(true)}
+              title={t(forumHasNew ? "forum.buttonTitleNew" : "forum.buttonTitle")}
+              aria-label={t(forumHasNew ? "forum.buttonTitleNew" : "forum.buttonTitle")}
+            >
+              <ForumIcon />
+            </button>
+            <button className="forum-entry-label" onClick={() => setForumOpen(true)}>
+              {t("forum.button")}
+              {forum && (
+                <span className="dim">
+                  {" · "}
+                  {t("forum.topics", { count: forum.threads.length })}
+                </span>
+              )}
+              {forumHasNew && <span className="forum-new">{t("forum.newPosts")}</span>}
+            </button>
+          </div>
+        )}
+        {forumOpen && workspaceId && target && (
+          <ForumModal
+            target={target}
+            workspaceId={workspaceId}
+            sessionId={session.id}
+            onClose={() => setForumOpen(false)}
+          />
         )}
         {session.exit_code !== null && (
           <Field label={t("rightPanel.fieldExitCode")} value={String(session.exit_code)} />

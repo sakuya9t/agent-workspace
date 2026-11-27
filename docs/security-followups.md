@@ -98,6 +98,18 @@ fix through the daemon's own listener again.
   opened by navigation (tokenless on loopback) downloads instead of running
   with the daemon's origin. If a future mode ever grants a client *less* than
   shell access (read-only viewers, SEC-6), these two routes must be gated with it.
+- **Related (workspace forum agent tokens, 2026-11-27):** every session in a
+  registered workspace gets `ASM_AGENT_TOKEN` in its process environment. The
+  token is never put in the stored launch line the API serves. It is the *only*
+  credential `/api/agent/forum/…` accepts: neither loopback trust nor a device
+  token stands in for it, because the token is what names the calling session
+  (the author) and confines it to its own workspace's forum. It opens no other
+  route. Any process in that session can post as it, which is the intent. The
+  token is stored in plaintext in `agent_tokens`, like device tokens today
+  (item 4). Forum text written by one agent is read by others: the forum
+  paragraph tells agents that peers' posts are views, not their user's
+  instructions. That is guidance, not an enforcement boundary, just as the
+  branch note isn't. See [`workspace-forum.md`](workspace-forum.md).
 
 ## 3. Enrollment token is a static, non-expiring shared secret — MEDIUM
 

@@ -194,6 +194,33 @@ pub struct SessionManager {
     /// process starts, so a later boot can tell that process is gone (see
     /// `resume.rs`).
     boot: BootInfo,
+    /// How a session's own processes reach this daemon: set once the listener
+    /// is bound. `None` (tests, or before then) launches sessions without it.
+    agent_api: Mutex<Option<AgentApi>>,
+}
+
+/// Where the daemon answers its agents, and the binary that talks to it.
+#[derive(Debug, Clone)]
+pub struct AgentApi {
+    /// `http://127.0.0.1:4600`: the primary listener, spelled so a process on
+    /// this host reaches it.
+    pub url: String,
+    /// This daemon's own executable, whose `forum` subcommand is the agents' CLI.
+    pub cli: PathBuf,
+}
+
+/// The environment an agent's forum CLI reads. Put in the spawned process's
+/// environment only, never in the session's stored launch line: the token is a
+/// credential, and the URL is this run's.
+pub const ENV_DAEMON_URL: &str = "ASM_DAEMON_URL";
+pub const ENV_SESSION_ID: &str = "ASM_SESSION_ID";
+pub const ENV_AGENT_TOKEN: &str = "ASM_AGENT_TOKEN";
+
+/// What a session is given to take part in its workspace's forum.
+#[derive(Default)]
+struct AgentAccess {
+    env: Vec<(String, String)>,
+    forum: Option<workspace_instructions::ForumNote>,
 }
 
 impl SessionManager {
@@ -213,6 +240,44 @@ impl SessionManager {
             reconcile_pass: Mutex::new(()),
             ready_tx: watch::channel(false).0,
             boot: BootInfo::current().clone(),
+            agent_api: Mutex::new(None),
+        }
+    }
+
+    /// Tell sessions launched from now on how to reach this daemon (see
+    /// [`AgentApi`]). Called once the listener is bound, before any relaunch.
+    pub fn set_agent_api(&self, api: AgentApi) {
+        *self.agent_api.lock() = Some(api);
+    }
+
+    /// The forum env and note for a session in `workspace_id`. Empty when the
+    /// session has no workspace, or the daemon has no agent API yet; best-effort
+    /// otherwise, since a session without its forum is still a working session.
+    fn agent_access(&self, session_id: &str, workspace_id: Option<&str>) -> AgentAccess {
+        let Some(api) = self.agent_api.lock().clone() else {
+            return AgentAccess::default();
+        };
+        let Some(workspace) = workspace_id.and_then(|id| self.db.get_workspace(id).ok().flatten())
+        else {
+            return AgentAccess::default();
+        };
+        let token = match self.db.agent_token(session_id, now_millis()) {
+            Ok(token) => token,
+            Err(e) => {
+                tracing::warn!(session = %session_id, "no agent token, so no forum: {e:#}");
+                return AgentAccess::default();
+            }
+        };
+        AgentAccess {
+            env: vec![
+                (ENV_DAEMON_URL.into(), api.url),
+                (ENV_SESSION_ID.into(), session_id.into()),
+                (ENV_AGENT_TOKEN.into(), token),
+            ],
+            forum: Some(workspace_instructions::ForumNote {
+                workspace: workspace.name,
+                command: format!("{} forum", shell_word(&api.cli.to_string_lossy())),
+            }),
         }
     }
 
@@ -370,11 +435,13 @@ impl SessionManager {
         // Apply after both fresh and fork launches have been assembled, and
         // before persisting argv / spawning. A fork must use its destination's
         // branch, not instructions remembered from the origin conversation.
+        let access = self.agent_access(&id, req.workspace_id.as_deref());
         workspace_instructions::apply(
             plugin.id(),
             &mut launch,
             Path::new(resolved_cwd),
             instance.and_then(|inst| inst.branch.as_deref()),
+            access.forum.as_ref(),
             &self
                 .worktree_root
                 .join(".instructions")
@@ -414,11 +481,13 @@ impl SessionManager {
         // The stored session keeps the command as resolved (`codex.cmd`); what
         // is spawned bypasses an npm shim's cmd.exe (see `direct_launch`).
         let (command, args) = crate::plugins::direct_launch(&launch.command, launch.args);
+        let mut env = launch.env;
+        env.extend(access.env);
         let spec = BackendSpawnSpec {
             session_id: id.clone(),
             command,
             args,
-            env: launch.env,
+            env,
             cwd: resolved_cwd.to_string(),
             rows: req.rows,
             cols: req.cols,
@@ -1148,6 +1217,22 @@ fn trim_tail(tail: &mut String, max: usize) {
     *tail = tail.split_off(cut);
 }
 
+/// `path` as one word of a command line an agent pastes into a shell: bare when
+/// it is plain (the common case reads better), double-quoted otherwise. A
+/// Windows path counts as not plain: bare, Git Bash (Claude Code's shell there)
+/// would eat its backslashes, and inside double quotes it keeps them.
+fn shell_word(path: &str) -> String {
+    let plain = !path.is_empty()
+        && path
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+:@%,=".contains(c));
+    if plain {
+        path.to_string()
+    } else {
+        format!("\"{}\"", path.replace('"', "\\\""))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1330,16 +1415,19 @@ mod tests {
         respawns: Arc<Mutex<Vec<Respawn>>>,
         /// Make `respawn()` fail, as a full holder or a missing binary would.
         respawn_fails: bool,
+        /// Records `create` calls: what each new session's process was given.
+        creates: Arc<Mutex<Vec<BackendSpawnSpec>>>,
     }
 
     impl SessionBackend for MockBackend {
         fn id(&self) -> &'static str {
             "mock"
         }
-        fn create(&self, _spec: BackendSpawnSpec) -> Result<Arc<dyn BackendSession>> {
+        fn create(&self, spec: BackendSpawnSpec) -> Result<Arc<dyn BackendSession>> {
             if self.create_fails {
                 bail!("mock spawn failure");
             }
+            self.creates.lock().push(spec);
             Ok(mock_session())
         }
         fn keep_sessions_on_shutdown(&self) -> bool {
@@ -3175,5 +3263,145 @@ mod tests {
         assert!(!spec.args.iter().any(|a| a == "--fork-session"));
         assert!(String::from_utf8_lossy(banner).contains("resumed the Claude Code conversation"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ---- the workspace forum ----
+
+    /// `claude`, without needing Claude Code installed: what the forum note
+    /// keys on is the plugin id.
+    struct FakeClaude;
+
+    impl crate::plugins::AgentPlugin for FakeClaude {
+        fn id(&self) -> &'static str {
+            "claude"
+        }
+        fn display_name(&self) -> &'static str {
+            "Fake Claude"
+        }
+        fn supported_platforms(&self) -> &'static [&'static str] {
+            &["linux", "macos", "windows"]
+        }
+        fn detect_binary(&self) -> Option<String> {
+            Some("fake-claude".into())
+        }
+        fn build_launch(&self, _ctx: &AgentContext) -> Result<crate::plugins::LaunchSpec> {
+            Ok(crate::plugins::LaunchSpec {
+                command: "fake-claude".into(),
+                args: vec![],
+                env: vec![],
+                requires_approval: false,
+            })
+        }
+    }
+
+    fn env_of<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
+        env.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+
+    fn forum_workspace(manager: &SessionManager, dir: &Path) -> PathBuf {
+        let root = dir.join("shared");
+        std::fs::create_dir_all(&root).unwrap();
+        manager
+            .db
+            .insert_workspace(&crate::domain::Workspace {
+                id: "ws1".into(),
+                name: "shared".into(),
+                root_path: root.to_string_lossy().into_owned(),
+                is_git: false,
+                created_at: 1,
+            })
+            .unwrap();
+        manager.set_agent_api(AgentApi {
+            url: "http://127.0.0.1:4600".into(),
+            cli: PathBuf::from("/opt/asm dir/asm-daemon"),
+        });
+        root
+    }
+
+    #[tokio::test]
+    async fn a_workspace_session_is_given_its_forum() {
+        let backend = Arc::new(MockBackend::default());
+        let dir = std::env::temp_dir().join(format!("asm-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let manager = Arc::new(SessionManager::new(
+            Db::open(&dir.join("test.sqlite3")).unwrap(),
+            Arc::new(PluginRegistry::with_agents(vec![Arc::new(FakeClaude)])),
+            backend.clone(),
+            dir.join("worktrees"),
+        ));
+        let root = forum_workspace(&manager, &dir);
+        let root_str = root.to_string_lossy().into_owned();
+
+        let s = manager
+            .create_session(CreateSessionRequest {
+                agent_plugin_id: "claude".into(),
+                cwd: root_str.clone(),
+                workspace_id: Some("ws1".into()),
+                ..shell_req()
+            })
+            .unwrap();
+
+        // The process gets the CLI's environment…
+        let spec = backend.creates.lock().last().cloned().unwrap();
+        let token = manager.db.agent_token(&s.id, 0).unwrap();
+        assert_eq!(env_of(&spec.env, ENV_SESSION_ID), Some(s.id.as_str()));
+        assert_eq!(env_of(&spec.env, ENV_DAEMON_URL), Some("http://127.0.0.1:4600"));
+        assert_eq!(env_of(&spec.env, ENV_AGENT_TOKEN), Some(token.as_str()));
+        // …the stored launch line, which the API serves, never holds the token…
+        assert!(!format!("{:?}", s.env).contains(&token));
+        assert!(!s.args.iter().any(|a| a.contains(&token)));
+        // …and the agent is told how to use it, with a command it can paste.
+        let note = s.args.iter().find(|a| a.contains("Workspace forum")).unwrap();
+        assert!(note.contains("ASM workspace \"shared\""));
+        assert!(note.contains("`\"/opt/asm dir/asm-daemon\" forum unread`"), "{note}");
+
+        // A session outside any workspace has no forum, and no token.
+        let loose = manager
+            .create_session(CreateSessionRequest {
+                agent_plugin_id: "claude".into(),
+                cwd: root_str,
+                ..shell_req()
+            })
+            .unwrap();
+        let spec = backend.creates.lock().last().cloned().unwrap();
+        assert_eq!(env_of(&spec.env, ENV_AGENT_TOKEN), None);
+        assert!(!loose.args.iter().any(|a| a.contains("Workspace forum")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_relaunched_session_keeps_its_forum_token() {
+        let backend = fresh_holder();
+        let (manager, dir) = test_manager_booted(backend.clone(), rebooted());
+        let root = forum_workspace(&manager, &dir);
+        insert_with(&manager.db, "s-ws", "shell", |s| {
+            s.workspace_id = Some("ws1".into());
+            s.working_directory = root.to_string_lossy().into_owned();
+        });
+        manager.db.set_boot_id("s-ws", "boot-before").unwrap();
+        let token = manager.db.agent_token("s-ws", 0).unwrap();
+
+        manager.startup_reconcile().unwrap();
+
+        let calls = backend.respawns.lock();
+        assert_eq!(calls.len(), 1);
+        let (spec, _) = &calls[0];
+        assert_eq!(env_of(&spec.env, ENV_AGENT_TOKEN), Some(token.as_str()), "the same token");
+        assert_eq!(env_of(&spec.env, ENV_SESSION_ID), Some("s-ws"));
+        let s = manager.get_session("s-ws").unwrap().unwrap();
+        assert!(!format!("{:?}", s.env).contains(&token), "not written back to the row");
+        drop(calls);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_cli_path_is_quoted_only_when_a_shell_would_mangle_it() {
+        assert_eq!(shell_word("/home/u/.local/bin/asm-daemon"), "/home/u/.local/bin/asm-daemon");
+        assert_eq!(shell_word("/opt/my apps/asm-daemon"), "\"/opt/my apps/asm-daemon\"");
+        assert_eq!(
+            shell_word(r"C:\Users\me\asm-daemon.exe"),
+            r#""C:\Users\me\asm-daemon.exe""#
+        );
+        assert_eq!(shell_word("/x/a\"b"), "\"/x/a\\\"b\"");
     }
 }

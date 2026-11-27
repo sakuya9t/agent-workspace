@@ -443,6 +443,13 @@ impl PluginRegistry {
         Self { agents: Vec::new() }
     }
 
+    /// A registry of exactly these agents — for tests that need an agent's id
+    /// without its CLI installed.
+    #[cfg(test)]
+    pub fn with_agents(agents: Vec<Arc<dyn AgentPlugin>>) -> Self {
+        Self { agents }
+    }
+
     pub fn get(&self, id: &str) -> Option<Arc<dyn AgentPlugin>> {
         self.agents.iter().find(|p| p.id() == id).cloned()
     }

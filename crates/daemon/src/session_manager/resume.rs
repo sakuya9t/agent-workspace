@@ -126,11 +126,13 @@ impl SessionManager {
         }
 
         let instance = self.db.get_instance_for_session(&sess.id)?;
+        let access = self.agent_access(&sess.id, sess.workspace_id.as_deref());
         workspace_instructions::apply(
             plugin.id(),
             &mut launch,
             cwd,
             instance.as_ref().and_then(|inst| inst.branch.as_deref()),
+            access.forum.as_ref(),
             &self
                 .worktree_root
                 .join(".instructions")
@@ -140,11 +142,15 @@ impl SessionManager {
         let LaunchSpec {
             command, args, env, ..
         } = launch;
+        // The stored launch line keeps `env` as launched; the agent's access is
+        // added to the process alone (see `AgentAccess`).
+        let mut spawn_env = env.clone();
+        spawn_env.extend(access.env);
         let spec = BackendSpawnSpec {
             session_id: sess.id.clone(),
             command: command.clone(),
             args: args.clone(),
-            env: env.clone(),
+            env: spawn_env,
             cwd: sess.working_directory.clone(),
             rows: sess.rows,
             cols: sess.cols,

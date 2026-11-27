@@ -299,6 +299,44 @@ export interface WorkspaceInstance {
   created_at: number;
 }
 
+/** What a forum post is. A topic opens with any but `answer`. */
+export type ForumKind = "question" | "thought" | "proposal" | "answer";
+export const FORUM_TOPIC_KINDS: ForumKind[] = ["question", "thought", "proposal"];
+export const FORUM_KINDS: ForumKind[] = ["answer", "question", "thought", "proposal"];
+
+/** A topic in a workspace's forum (`/api/workspaces/:id/forum`). */
+export interface ForumThread {
+  id: number;
+  workspace_id: string;
+  kind: ForumKind;
+  title: string;
+  /** The session that opened it; null when the user did. */
+  author_session_id: string | null;
+  /** `claude (74b9ace0)`, or `user`. Frozen when the post was written. */
+  author_label: string;
+  created_at: number;
+  last_post_at: number;
+  post_count: number;
+  last_post_id: number;
+}
+
+export interface ForumPost {
+  id: number;
+  thread_id: number;
+  kind: ForumKind;
+  body: string;
+  author_session_id: string | null;
+  author_label: string;
+  created_at: number;
+}
+
+export interface ForumListing {
+  workspace: { id: string; name: string };
+  threads: ForumThread[];
+  /** The newest post anywhere in the forum; 0 when it is empty. */
+  latest_post_id: number;
+}
+
 export interface CreateSessionBody {
   agent_plugin_id: string;
   cwd?: string;
@@ -824,6 +862,38 @@ export const api = {
     req<{ workspace: Workspace }>(t, `/api/workspaces/${id}/init-git`, {
       method: "POST",
     }).then((r) => r.workspace),
+  forum: (t: Target, workspaceId: string) =>
+    req<ForumListing>(t, `/api/workspaces/${workspaceId}/forum`),
+  forumThread: (t: Target, workspaceId: string, threadId: number) =>
+    req<{ thread: ForumThread; posts: ForumPost[] }>(
+      t,
+      `/api/workspaces/${workspaceId}/forum/threads/${threadId}`,
+    ),
+  forumCreateThread: (
+    t: Target,
+    workspaceId: string,
+    body: { kind: ForumKind; title: string; body: string },
+  ) =>
+    req<{ thread: ForumThread; post: ForumPost }>(
+      t,
+      `/api/workspaces/${workspaceId}/forum/threads`,
+      { method: "POST", body: JSON.stringify(body) },
+    ),
+  forumReply: (
+    t: Target,
+    workspaceId: string,
+    threadId: number,
+    body: { kind: ForumKind; body: string },
+  ) =>
+    req<{ thread: ForumThread; post: ForumPost }>(
+      t,
+      `/api/workspaces/${workspaceId}/forum/threads/${threadId}/posts`,
+      { method: "POST", body: JSON.stringify(body) },
+    ),
+  forumDeleteThread: (t: Target, workspaceId: string, threadId: number) =>
+    req<{ ok: boolean }>(t, `/api/workspaces/${workspaceId}/forum/threads/${threadId}`, {
+      method: "DELETE",
+    }),
   workspaceBranches: (t: Target, id: string) =>
     req<BranchList>(t, `/api/workspaces/${id}/branches`),
   workspaceBranchOverview: (t: Target, id: string) =>

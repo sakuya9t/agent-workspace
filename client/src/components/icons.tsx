@@ -34,3 +34,13 @@ export function SlidersIcon() {
     </svg>
   );
 }
+
+/** Two overlapping speech bubbles — the workspace forum, a conversation. */
+export function ForumIcon() {
+  return (
+    <svg {...iconProps}>
+      <path d="M2.25 3.75a1.5 1.5 0 0 1 1.5-1.5h5.5a1.5 1.5 0 0 1 1.5 1.5v3.5a1.5 1.5 0 0 1-1.5 1.5H5.5l-2.25 2v-2h0a1 1 0 0 1-1-1z" />
+      <path d="M12.75 6.25a1 1 0 0 1 1 1v3.5a1 1 0 0 1-1 1v2l-2.25-2H8a1.5 1.5 0 0 1-1.5-1.5v-.5" />
+    </svg>
+  );
+}

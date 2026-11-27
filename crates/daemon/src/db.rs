@@ -11,6 +11,8 @@ use crate::domain::{
     AttentionState, Device, Session, SessionStatus, SessionSummary, Workspace, WorkspaceInstance,
 };
 
+mod forum;
+
 /// Metadata store plus a handle to the high-volume terminal-event writer.
 ///
 /// Metadata operations go through a single WAL connection guarded by a mutex.
@@ -910,6 +912,11 @@ fn migrate(conn: &Connection) -> Result<()> {
         conn.pragma_update(None, "user_version", 10)?;
         tracing::info!("applied schema migration v10");
     }
+    if version < 11 {
+        conn.execute_batch(SCHEMA_V11)?;
+        conn.pragma_update(None, "user_version", 11)?;
+        tracing::info!("applied schema migration v11");
+    }
     Ok(())
 }
 
@@ -1081,6 +1088,54 @@ const SCHEMA_V10: &str = r#"
 ALTER TABLE sessions ADD COLUMN boot_id TEXT;
 "#;
 
+/// The workspace forum (see `crate::forum`), and the per-session tokens agents
+/// reach it with.
+///
+/// A topic's first post is an ordinary row in `forum_posts`; `forum_threads`
+/// holds what belongs to the topic (kind, title, last activity). Authorship is
+/// the writing session's id plus a label frozen at write time, so a post keeps
+/// saying who wrote it after its session is archived; `NULL` is the user.
+/// `forum_reads` is a per-session, per-topic high-water mark.
+const SCHEMA_V11: &str = r#"
+CREATE TABLE forum_threads (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workspace_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    author_session_id TEXT,
+    author_label TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    last_post_at INTEGER NOT NULL
+);
+CREATE INDEX idx_forum_threads_workspace ON forum_threads(workspace_id, last_post_at);
+
+CREATE TABLE forum_posts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    thread_id INTEGER NOT NULL,
+    workspace_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    body TEXT NOT NULL,
+    author_session_id TEXT,
+    author_label TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX idx_forum_posts_thread ON forum_posts(thread_id, id);
+CREATE INDEX idx_forum_posts_workspace ON forum_posts(workspace_id, id);
+
+CREATE TABLE forum_reads (
+    session_id TEXT NOT NULL,
+    thread_id INTEGER NOT NULL,
+    last_read_post_id INTEGER NOT NULL,
+    PRIMARY KEY (session_id, thread_id)
+);
+
+CREATE TABLE agent_tokens (
+    session_id TEXT PRIMARY KEY,
+    token TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL
+);
+"#;
+
 /// Batches terminal events into transactions to keep write amplification low.
 fn event_writer_loop(mut conn: Connection, mut rx: UnboundedReceiver<EventMsg>) {
     // Block for the first event, then drain whatever else is queued.
@@ -1189,6 +1244,10 @@ mod tests {
                  ALTER TABLE sessions DROP COLUMN state_kind;
                  ALTER TABLE sessions DROP COLUMN boot_id;
                  DROP TABLE session_titles;
+                 DROP TABLE forum_threads;
+                 DROP TABLE forum_posts;
+                 DROP TABLE forum_reads;
+                 DROP TABLE agent_tokens;
                  PRAGMA user_version = 7;",
             )
             .unwrap();

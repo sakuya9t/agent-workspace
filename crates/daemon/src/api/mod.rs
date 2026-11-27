@@ -18,12 +18,15 @@ use crate::source_control::SourceControl;
 use crate::util::now_millis;
 
 mod auth;
+mod forum;
 mod fs;
 mod host_files;
 mod paste;
 mod scm;
 mod startup_config;
 pub mod ws;
+
+pub use forum::AgentSession;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -70,6 +73,20 @@ pub fn router(state: AppState) -> Router {
             post(cleanup_workspace_worktrees),
         )
         .route("/api/workspaces/:id/branches", get(list_workspace_branches))
+        .route("/api/workspaces/:id/forum", get(forum::list))
+        .route("/api/workspaces/:id/forum/threads", post(forum::create_thread))
+        .route(
+            "/api/workspaces/:id/forum/threads/:thread",
+            get(forum::thread).delete(forum::delete_thread),
+        )
+        .route("/api/workspaces/:id/forum/threads/:thread/posts", post(forum::reply))
+        // Agent token only (see `crate::auth::require_auth`).
+        .route("/api/agent/forum", get(forum::agent_list))
+        .route("/api/agent/forum/unread", post(forum::agent_unread))
+        .route("/api/agent/forum/who", get(forum::agent_who))
+        .route("/api/agent/forum/threads", post(forum::agent_create_thread))
+        .route("/api/agent/forum/threads/:thread/read", post(forum::agent_read))
+        .route("/api/agent/forum/threads/:thread/posts", post(forum::agent_reply))
         .route(
             "/api/workspaces/:id/branches/overview",
             get(workspace_branch_overview),
@@ -1298,18 +1315,28 @@ mod tests {
     /// A stored (exited) session whose working directory is `cwd` — all the
     /// host-file routes read is the record's `working_directory`.
     fn insert_session_at(manager: &SessionManager, id: &str, cwd: &std::path::Path) {
+        insert_session_in(manager, id, cwd, None, "shell");
+    }
+
+    fn insert_session_in(
+        manager: &SessionManager,
+        id: &str,
+        cwd: &std::path::Path,
+        workspace_id: Option<&str>,
+        agent: &str,
+    ) {
         use crate::domain::{AttentionState, Session, SessionStatus};
         let now = now_millis();
         manager
             .db()
             .insert_session(&Session {
                 id: id.into(),
-                agent_plugin_id: "shell".into(),
+                agent_plugin_id: agent.into(),
                 command: "sh".into(),
                 args: vec![],
                 env: vec![],
                 working_directory: cwd.to_string_lossy().into_owned(),
-                workspace_id: None,
+                workspace_id: workspace_id.map(str::to_owned),
                 status: SessionStatus::Exited,
                 rows: 24,
                 cols: 80,
@@ -1424,6 +1451,183 @@ mod tests {
             let r = app.clone().oneshot(local("GET", uri, None)).await.unwrap();
             assert_eq!(r.status(), status, "{uri}");
         }
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn agent_call(method: &str, uri: &str, token: Option<&str>, body: Option<Value>) -> Request<Body> {
+        let mut req = local(method, uri, body);
+        if let Some(token) = token {
+            req.headers_mut()
+                .insert("authorization", format!("Bearer {token}").parse().unwrap());
+        }
+        req
+    }
+
+    #[tokio::test]
+    async fn workspace_forum_between_agents_and_the_user() {
+        use crate::domain::Workspace;
+        let (app, dir, manager) = test_router_and_manager(None);
+        let cwd = crate::util::canonicalize(&dir).unwrap();
+        for (id, name) in [("ws1", "shared"), ("ws2", "elsewhere")] {
+            manager
+                .db()
+                .insert_workspace(&Workspace {
+                    id: id.into(),
+                    name: name.into(),
+                    root_path: cwd.to_string_lossy().into_owned(),
+                    is_git: false,
+                    created_at: 1,
+                })
+                .unwrap();
+        }
+        let a_id = "aaaaaaaa-0000-0000-0000-000000000001";
+        let b_id = "bbbbbbbb-0000-0000-0000-000000000002";
+        insert_session_in(&manager, a_id, &cwd, Some("ws1"), "claude");
+        insert_session_in(&manager, b_id, &cwd, Some("ws1"), "codex");
+        insert_session_in(&manager, "loner", &cwd, None, "claude");
+        insert_session_in(&manager, "far", &cwd, Some("ws2"), "pi");
+        let token = |id: &str| manager.db().agent_token(id, 1).unwrap();
+        let (a, b, loner, far) = (token(a_id), token(b_id), token("loner"), token("far"));
+        let call = |req: Request<Body>| {
+            let app = app.clone();
+            async move {
+                let res = app.oneshot(req).await.unwrap();
+                let status = res.status();
+                (status, json(res).await)
+            }
+        };
+
+        // The agent routes take an agent token and nothing else: not loopback
+        // trust, not a device token. And an agent token opens nothing else.
+        let (status, _) = call(agent_call("GET", "/api/agent/forum", None, None)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = call(agent_call("GET", "/api/agent/forum", Some("asma_forged"), None)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let mut off_host = Request::builder()
+            .uri("/api/sessions")
+            .header("authorization", format!("Bearer {a}"))
+            .body(Body::empty())
+            .unwrap();
+        off_host
+            .extensions_mut()
+            .insert(ConnectInfo("192.0.2.7:5000".parse::<SocketAddr>().unwrap()));
+        assert_eq!(app.clone().oneshot(off_host).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+
+        // Agent A asks; the author is A, whatever the body might claim.
+        let (status, v) = call(agent_call(
+            "POST",
+            "/api/agent/forum/threads",
+            Some(&a),
+            Some(serde_json::json!({ "kind": "question", "title": "Who owns db.rs?", "body": "Asking before I edit it." })),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let topic = v["thread"]["id"].as_i64().unwrap();
+        assert_eq!(v["post"]["author_label"], "claude (aaaaaaaa)");
+        assert_eq!(v["post"]["author_session_id"], a_id);
+        let (status, v) = call(agent_call(
+            "POST",
+            "/api/agent/forum/threads",
+            Some(&a),
+            Some(serde_json::json!({ "kind": "answer", "title": "x", "body": "x" })),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "a topic can't open with an answer: {v}");
+
+        // B sees it unread, takes it, and answers.
+        let (_, v) = call(agent_call("GET", "/api/agent/forum", Some(&b), None)).await;
+        assert_eq!(v["workspace"]["name"], "shared");
+        assert_eq!(v["me"]["label"], "codex (bbbbbbbb)");
+        assert_eq!(v["threads"][0]["unread"], 1);
+        let (_, v) = call(agent_call("POST", "/api/agent/forum/unread", Some(&b), Some(serde_json::json!({})))).await;
+        assert_eq!(v["threads"][0]["posts"][0]["body"], "Asking before I edit it.");
+        assert_eq!(v["left"], 0);
+        let (_, v) = call(agent_call("POST", "/api/agent/forum/unread", Some(&b), Some(serde_json::json!({})))).await;
+        assert_eq!(v["threads"].as_array().unwrap().len(), 0, "taken once");
+        let (status, v) = call(agent_call(
+            "POST",
+            &format!("/api/agent/forum/threads/{topic}/posts"),
+            Some(&b),
+            Some(serde_json::json!({ "body": "I do; go ahead after 3pm." })),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["post"]["kind"], "answer", "the default reply kind");
+
+        // The user reads the same forum from the web client, and posts as `user`.
+        let (status, v) = call(local("GET", "/api/workspaces/ws1/forum", None)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["threads"][0]["post_count"], 2);
+        assert_eq!(v["latest_post_id"], v["threads"][0]["last_post_id"]);
+        assert!(v["threads"][0].get("unread").is_none());
+        let (status, v) = call(local(
+            "POST",
+            &format!("/api/workspaces/ws1/forum/threads/{topic}/posts"),
+            Some(serde_json::json!({ "kind": "thought", "body": "Both of you: keep the schema stable." })),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["post"]["author_label"], "user");
+        assert_eq!(v["post"]["author_session_id"], Value::Null);
+        let (_, v) = call(local("GET", &format!("/api/workspaces/ws1/forum/threads/{topic}"), None)).await;
+        assert_eq!(v["posts"].as_array().unwrap().len(), 3);
+
+        // A reads the whole topic: B's answer and the user's note are new to it.
+        let (_, v) = call(agent_call("GET", "/api/agent/forum", Some(&a), None)).await;
+        assert_eq!(v["threads"][0]["unread"], 2);
+        let (_, v) = call(agent_call(
+            "POST",
+            &format!("/api/agent/forum/threads/{topic}/read"),
+            Some(&a),
+            Some(serde_json::json!({})),
+        ))
+        .await;
+        assert_eq!(v["posts"][2]["body"], "Both of you: keep the schema stable.");
+        let (_, v) = call(agent_call("GET", "/api/agent/forum", Some(&a), None)).await;
+        assert_eq!(v["threads"][0]["unread"], 0);
+
+        // `who` lists this workspace's sessions, and marks the caller.
+        let (status, v) = call(agent_call("GET", "/api/agent/forum/who", Some(&a), None)).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let who = v["sessions"].as_array().unwrap();
+        assert_eq!(who.len(), 2, "{v}");
+        assert!(who.iter().any(|s| s["session_id"] == a_id && s["you"] == true));
+        assert!(who.iter().any(|s| s["session_id"] == b_id && s["you"] == false));
+
+        // Another workspace's agent can't reach this forum's topics, and a
+        // session outside any workspace has no forum at all.
+        let (status, _) = call(agent_call(
+            "POST",
+            &format!("/api/agent/forum/threads/{topic}/read"),
+            Some(&far),
+            Some(serde_json::json!({})),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (_, v) = call(agent_call("GET", "/api/agent/forum", Some(&far), None)).await;
+        assert_eq!(v["threads"].as_array().unwrap().len(), 0);
+        let (status, _) = call(agent_call("GET", "/api/agent/forum", Some(&loner), None)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        // The client side refuses what doesn't belong, and the user can delete.
+        let (status, _) = call(local("GET", &format!("/api/workspaces/ws2/forum/threads/{topic}"), None)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = call(local("GET", "/api/workspaces/nope/forum", None)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = call(local(
+            "POST",
+            "/api/workspaces/ws1/forum/threads",
+            Some(serde_json::json!({ "kind": "question", "title": "  ", "body": "x" })),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) =
+            call(local("DELETE", &format!("/api/workspaces/ws1/forum/threads/{topic}"), None)).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, v) = call(local("GET", "/api/workspaces/ws1/forum", None)).await;
+        assert_eq!(v["threads"].as_array().unwrap().len(), 0);
 
         drop(app);
         let _ = std::fs::remove_dir_all(dir);

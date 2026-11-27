@@ -181,7 +181,6 @@ export function DeckShell() {
           onBack={() => setSelected(null)}
           onTerminal={() => openTerminal(selected)}
           onRespond={(optionId) => respond.mutate(optionId)}
-          t={t}
         />
       ) : (
         <OverviewDeck
@@ -193,14 +192,11 @@ export function DeckShell() {
           onSession={(item) =>
             needsAttention(item.session.attention_state) ? setSelected(item) : openTerminal(item)
           }
-          t={t}
         />
       )}
     </main>
   );
 }
-
-type Translate = ReturnType<typeof useTranslation>["t"];
 
 function OverviewDeck({
   controlled,
@@ -209,7 +205,6 @@ function OverviewDeck({
   page,
   setPage,
   onSession,
-  t,
 }: {
   controlled: DeckSession[];
   idleCount: number;
@@ -217,8 +212,8 @@ function OverviewDeck({
   page: number;
   setPage: (page: number) => void;
   onSession: (item: DeckSession) => void;
-  t: Translate;
 }) {
+  const { t } = useTranslation();
   const cells = layout.rows * layout.cols;
   const paged = controlled.length > cells - 1;
   const sessionCells = Math.max(1, cells - 1 - (paged ? 2 : 0));
@@ -312,7 +307,6 @@ function ApprovalDeck({
   onBack,
   onTerminal,
   onRespond,
-  t,
 }: {
   item: DeckSession;
   layout: DeckLayout;
@@ -323,8 +317,8 @@ function ApprovalDeck({
   onBack: () => void;
   onTerminal: () => void;
   onRespond: (id: number) => void;
-  t: Translate;
 }) {
+  const { t } = useTranslation();
   const cells = layout.rows * layout.cols;
   const detail = prompt?.detail || item.session.attention_reason || "";
   return (
