@@ -710,9 +710,9 @@ export function TerminalView({
     // nothing — no scrollback to move, and the gesture never reached the app.
     // Desktop escapes this because the *wheel* path forwards to the app (wheel
     // reports, or ↑/↓ for a no-scrollback screen), so translate a vertical drag
-    // into wheel events aimed at xterm's element and the identical wheel logic
-    // runs. xterm's own touch scroll is suppressed (capture-phase
-    // stopPropagation) so it can't double-scroll.
+    // into wheel events aimed at xterm's element (at the grid's middle — see
+    // wheelAim) and the identical wheel logic runs. xterm's own touch scroll is
+    // suppressed (capture-phase stopPropagation) so it can't double-scroll.
     //
     // Selection: xterm has NO touch selection — its selection service is
     // mouse-only and `.xterm` carries `user-select: none`, so neither xterm nor
@@ -757,6 +757,22 @@ export function TerminalView({
 
     const clamp = (n: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, n));
     const screenEl = () => term.element?.querySelector(".xterm-screen") as HTMLElement | null;
+
+    /** Where every wheel we synthesize is aimed: the middle of the grid. A bare
+     *  WheelEvent reports from (0,0), which xterm clamps to cell (1,1), and a
+     *  mouse-reporting TUI may hit-test the wheel and scroll only what is under
+     *  it. Codex (0.170+, full-screen) does: row 1 is its pinned copy of the
+     *  latest prompt and the bottom rows are its composer, and it drops a wheel
+     *  over either. So a swipe reported from the corner scrolled nothing at all,
+     *  in any conversation long enough to pin its prompt.
+     *
+     *  Not the finger's position either, for the same reason: on a phone the
+     *  whole grid is the scroll surface, and a thumb often starts low, right over
+     *  that composer. The middle is the app's main pane, wherever the swipe began. */
+    const wheelAim = () => {
+      const r = screenEl()?.getBoundingClientRect();
+      return r ? { clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 } : {};
+    };
 
     /** Client px → absolute buffer cell (scrollback included), clamped to the screen. */
     const cellAt = (x: number, y: number) => {
@@ -917,6 +933,7 @@ export function TerminalView({
           new WheelEvent("wheel", {
             deltaY,
             deltaMode: WheelEvent.DOM_DELTA_PIXEL,
+            ...wheelAim(),
             bubbles: true,
             cancelable: true,
           }),
@@ -962,13 +979,14 @@ export function TerminalView({
     //
     // Two scroll models share this terminal, and a jump-to-end has to serve both:
     //
-    //   * TERMINAL-owned scrollback — codex, a shell, and every replay of an
-    //     ended session (all normal-buffer). The wheel moves xterm's own
-    //     viewport, so `viewportY < baseY` IS the answer and scrollToBottom() is
-    //     the way back. Exact.
+    //   * TERMINAL-owned scrollback — a shell, codex before 0.170, and every
+    //     replay of an ended session (all normal-buffer). The wheel moves xterm's
+    //     own viewport, so `viewportY < baseY` IS the answer and scrollToBottom()
+    //     is the way back. Exact.
     //
-    //   * APP-owned scroll — claude, or any TUI holding mouse reporting. The
-    //     wheel never touches the viewport: it leaves as a mouse report and the
+    //   * APP-owned scroll — claude, codex 0.170+ (now full-screen too), or any
+    //     TUI holding mouse reporting. The wheel never touches the viewport: it
+    //     leaves as a mouse report and the
     //     app redraws its window from its own transcript (docs/terminal-
     //     scrollback.md). xterm therefore cannot see that the app is scrolled up
     //     at all — nothing in its buffer moved. So count the wheel-UP reports the
@@ -1011,17 +1029,16 @@ export function TerminalView({
       term.scrollToBottom(); // terminal-owned scrollback; a no-op when already there
       let owed = wheelUp; // snapshot: each dispatch below decrements the counter
       if (owed > 0) {
-        // Aim at the middle of the grid, not the (0,0) a bare WheelEvent reports
-        // from — a TUI is entitled to scroll the pane under the pointer.
-        const r = screenEl()?.getBoundingClientRect();
+        // Same aim as the swipe that ran the counter up, so the wheel-DOWNs
+        // land on the same pane its wheel-UPs scrolled.
+        const aim = wheelAim();
         batch = [];
         while (owed-- > 0) {
           term.element?.dispatchEvent(
             new WheelEvent("wheel", {
               deltaY: WHEEL_NOTCH_PX,
               deltaMode: WheelEvent.DOM_DELTA_PIXEL,
-              clientX: r ? r.left + r.width / 2 : 0,
-              clientY: r ? r.top + r.height / 2 : 0,
+              ...aim,
               bubbles: true,
               cancelable: true,
             }),

@@ -155,6 +155,8 @@ async function main() {
     return {
       up: (raw.match(/\x1b\[<64;/g) || []).length,
       down: (raw.match(/\x1b\[<65;/g) || []).length,
+      // The distinct "col;row" cells the wheel reports were aimed at.
+      cells: [...new Set([...raw.matchAll(/\x1b\[<6[45];(\d+);(\d+)M/g)].map((m) => `${m[1]};${m[2]}`))],
     };
   };
 
@@ -165,6 +167,18 @@ async function main() {
   await sleep(300);
   const sent = countReports();
   check("B the back-drag reached the app as wheel-UP reports", sent.up > 0, `${sent.up} × \\e[<64`);
+  // A report names the cell under the wheel, and a TUI may scroll only the pane
+  // there. The swipe used to report from (1,1) — a bare WheelEvent's (0,0) — and
+  // codex 0.170+ drops a wheel over row 1 (its pinned copy of the latest prompt)
+  // and over its composer rows, so on a phone it never scrolled. It must aim at
+  // the middle of the grid, whatever row the finger started on.
+  const gridRows = await evalJs("document.querySelectorAll('.terminal-mount .xterm-rows > div').length");
+  const [col, rowAt] = (sent.cells[0] ?? "1;1").split(";").map(Number);
+  check(
+    "B the swipe's reports are aimed at the middle of the grid, not the (1,1) corner",
+    sent.cells.length === 1 && col > 1 && Math.abs(rowAt - Math.ceil(gridRows / 2)) <= 1,
+    `cells=${sent.cells.join(" ")} rows=${gridRows}`,
+  );
   check(
     "B xterm's own viewport did NOT move (nothing for it to scroll)",
     (await evalJs(SCROLL_TOP)) === topBefore,
@@ -179,6 +193,11 @@ async function main() {
     "B tapping it hands the app back exactly as many wheel-DOWNs",
     back.down === sent.up && back.up === sent.up,
     `up=${back.up} down=${back.down}`,
+  );
+  check(
+    "B ...aimed at the same cell the swipe scrolled",
+    back.cells.length === 1 && back.cells[0] === sent.cells[0],
+    `cells=${back.cells.join(" ")}`,
   );
   check("B pill hides itself again", await waitFor(`!${pill}`, 2000));
 

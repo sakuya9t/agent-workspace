@@ -169,6 +169,15 @@ Terminal screen.
   Then `Copy` on the key bar puts it on the clipboard — or, on a tablet, the
   `⧉` button below.
 
+  A drag over an app holding mouse reporting leaves as **wheel reports aimed at
+  the middle of the grid**, not at the finger (2026-11-30). A report names the
+  cell under the wheel, and codex 0.170+ scrolls only when that cell is in its
+  transcript. It drops a wheel over row 1 (its pinned copy of the latest prompt)
+  and over its composer rows. The synthesized wheel used to carry no position,
+  which xterm reports as cell (1,1), so on a phone codex never scrolled once its
+  prompt was pinned. The finger's own cell would still miss whenever a thumb
+  starts low, over the composer. `scripts/term-jump-test.mjs` (B) asserts the aim.
+
 - **Clipboard buttons on the terminal** (added 2026-07-13,
   `scripts/touch-clipboard-test.mjs`): the terminal's bottom-right action row is
   `[⧉ copy] [📋 paste] [📎 attach]`, with the clipboard pair rendered only when
@@ -256,8 +265,8 @@ Terminal screen.
 
   | | Who scrolls | "Am I at the end?" | The way back |
   |---|---|---|---|
-  | **codex, shell, ended-session replay** (normal buffer) | xterm's viewport | `viewportY < baseY` — exact | `scrollToBottom()` |
-  | **claude** (alt screen + mouse reporting) | the app | *unknowable* — nothing in xterm's buffer moves | give the app back its wheel |
+  | **shell, codex < 0.170, ended-session replay** (normal buffer) | xterm's viewport | `viewportY < baseY` — exact | `scrollToBottom()` |
+  | **claude, codex 0.170+** (alt screen + mouse reporting) | the app | *unknowable* — nothing in xterm's buffer moves | give the app back its wheel |
 
   The second row is the whole problem. Claude takes the wheel as **mouse
   reports** and redraws its window from its own transcript, so xterm scrolls
