@@ -8,7 +8,8 @@
 //!
 //! - **A post by the user** is for the sessions it tags. If it tags none, it is
 //!   for every agent session in its workspace.
-//! - **A post by an agent** is for the sessions it tags, other than its author.
+//! - **A post by an agent** is for the sessions it tags, other than its author,
+//!   unless an agent's tag started the turn it was written in (see below).
 //! - **Notify** on a topic is for the sessions the user picked.
 //!
 //! Only live agent sessions that ASM can instruct qualify; shells don't. What a
@@ -18,6 +19,14 @@
 //! look at. A prompt owed only to agents' tags waits for that session's
 //! allowance ([`forum::AGENT_PROMPT_GAP`], [`forum::AGENT_PROMPTS_PER_HOUR`]).
 //!
+//! **Answers end the exchange.** A prompt owed only to agents' tags starts a
+//! turn on their behalf, and so does a copilot review of such a turn
+//! ([`Interaction::agent_started`]). The tags in what a session posts during
+//! such a turn prompt no one. Every prompt an agent's tag causes is then one
+//! step from something the user did, and no chain of tags between agents goes
+//! on by itself. The user's posts and Notify don't count as agents' tags: a
+//! turn they start is the user's.
+//!
 //! Like the copilot coordinator's, this state is in memory. After a restart,
 //! the first tick starts from the newest post, so old posts prompt no one.
 
@@ -26,7 +35,7 @@ use std::collections::BTreeMap;
 use super::*;
 use crate::copilot;
 use crate::db::PlacedPost;
-use crate::forum::{self, PromptTopic, PromptWhy};
+use crate::forum::{self, ForumPost, PromptTopic, PromptWhy};
 
 /// Posts one tick reads; the rest wait for the next.
 const POSTS_PER_TICK: usize = 200;
@@ -39,6 +48,9 @@ pub(super) struct ForumPrompts {
     owed: HashMap<String, BTreeMap<i64, Owed>>,
     /// When agents' tags prompted each session, within the last hour.
     agent_prompts: HashMap<String, Vec<i64>>,
+    /// Agents' posts written in a turn an agent's tag started, not sorted out
+    /// yet: their tags prompt no one.
+    quiet: HashSet<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -150,6 +162,29 @@ impl SessionManager {
         Ok(out)
     }
 
+    /// Write agent session `session`'s post with `write`, which returns the
+    /// post (`None` when there's nothing to write to). Returns it, and whether
+    /// its tags will prompt no one because an agent's tag started the turn it
+    /// was written in. The post is marked before the tick can see it.
+    pub fn forum_agent_post<T>(
+        &self,
+        session: &str,
+        write: impl FnOnce(&Db) -> Result<Option<(T, ForumPost)>>,
+    ) -> Result<Option<(T, ForumPost, bool)>> {
+        let answering = self.agent_started(session);
+        // Held across the write, so the tick reads the post only once it's
+        // marked: `collect_posts` checks the mark under this lock.
+        let mut state = self.forum_prompts.lock();
+        let Some((parent, post)) = write(&self.db)? else {
+            return Ok(None);
+        };
+        let quiet = answering && !forum::tags(&post.body).is_empty();
+        if quiet {
+            state.quiet.insert(post.id);
+        }
+        Ok(Some((parent, post, quiet)))
+    }
+
     /// The user asks `sessions` to look at topic `thread_id`. Each is prompted
     /// once it is idle, whether or not it has read the topic.
     pub fn forum_notify(
@@ -185,7 +220,9 @@ impl SessionManager {
         let seen = self.forum_prompts.lock().seen;
         let Some(seen) = seen else {
             let newest = self.db.forum_max_post_id()?;
-            self.forum_prompts.lock().seen = Some(newest);
+            let mut state = self.forum_prompts.lock();
+            state.seen = Some(newest);
+            state.quiet.retain(|&id| id > newest);
             return Ok(());
         };
         let posts = self.db.forum_posts_after(seen, POSTS_PER_TICK)?;
@@ -198,8 +235,12 @@ impl SessionManager {
                 let found = self.forum_promptable(&placed.workspace_id)?;
                 peers.insert(placed.workspace_id.clone(), found);
             }
-            let targets = post_targets(placed, &peers[&placed.workspace_id]);
             let mut state = self.forum_prompts.lock();
+            let targets = if state.quiet.remove(&placed.post.id) {
+                Vec::new()
+            } else {
+                post_targets(placed, &peers[&placed.workspace_id])
+            };
             for (session, why) in targets {
                 state.owe(&session, placed.post.thread_id, &placed.topic_title, why, placed.post.id);
             }
@@ -290,11 +331,13 @@ impl SessionManager {
             })
             .collect();
         let text = forum::prompt(&workspace.name, &topics, cmd);
+        // Only agents' tags: the turn this starts answers them.
+        let for_agent = tags_only;
         handle.send_input(text.as_bytes())?;
-        self.note_interaction(session, text.as_bytes());
+        self.note_prompt(session, text.as_bytes(), for_agent);
         std::thread::sleep(copilot::SUBMIT_DELAY);
         handle.send_input(b"\r")?;
-        self.note_interaction(session, b"\r");
+        self.note_prompt(session, b"\r", for_agent);
         Ok(())
     }
 }

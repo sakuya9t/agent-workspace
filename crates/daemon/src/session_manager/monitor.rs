@@ -92,6 +92,10 @@ impl SessionManager {
                 }
                 sig.idle.store(last_attn == AttentionState::Idle, Ordering::Relaxed);
                 sig.working.store(last_attn == AttentionState::Activity, Ordering::Relaxed);
+                sig.blocked.store(
+                    matches!(last_attn, AttentionState::LikelyBlocked | AttentionState::ApprovalNeeded),
+                    Ordering::Relaxed,
+                );
             }
             self.interactions.lock().remove(&id);
         });

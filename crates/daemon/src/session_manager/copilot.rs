@@ -11,6 +11,11 @@
 //! typing into it. Requests coalesce: a copilot that is still busy reviewing
 //! gets one request when it's done, however many turns ended meanwhile.
 //!
+//! A review takes after the main agent's turns it covers: if an agent's tag
+//! started each of them, the review is on that agent's behalf too, and its
+//! tags prompt no one (see [`crate::forum`] → Prompts). Otherwise one of them
+//! was the user's, and so is the review.
+//!
 //! What the coordinator remembers ([`Watch`]) is in memory only. After a daemon
 //! restart a copilot simply waits for the main agent's next turn.
 
@@ -51,6 +56,9 @@ pub struct CopilotSeat {
 pub(super) struct Watch {
     /// A review the copilot is owed, held until it is idle.
     pending: Option<Nudge>,
+    /// The owed review covers a turn of the main agent's that the user
+    /// started, not only ones an agent's tag started.
+    for_user: bool,
     /// When the coordinator first saw the main agent working, this stretch.
     working_since: Option<i64>,
     /// When the copilot was last asked to look, or the files were last found
@@ -333,6 +341,7 @@ impl SessionManager {
         let Ok(pairs) = self.db.copilots_of(main_id) else {
             return;
         };
+        let for_user = !self.agent_started(main_id);
         let mut watches = self.copilot_watch.lock();
         for pair in pairs {
             if self.live_handle(&pair.copilot_id).is_none() {
@@ -340,6 +349,7 @@ impl SessionManager {
             }
             let watch = watches.entry(pair.copilot_id).or_default();
             watch.pending = watch.pending.max(Some(Nudge::TurnEnd));
+            watch.for_user |= for_user;
         }
     }
 
@@ -498,12 +508,13 @@ impl SessionManager {
             watch.last_look = now;
             if print.is_none() || print != watch.fingerprint {
                 watch.pending = watch.pending.max(Some(Nudge::Checkpoint));
+                watch.for_user |= !main_sig.agent_started.load(Ordering::Relaxed);
             }
         }
 
         // Deliver what's owed, once the copilot is free and the user isn't
         // typing to it.
-        let (kind, minutes) = {
+        let (kind, minutes, for_agent) = {
             let mut watches = self.copilot_watch.lock();
             let watch = watches.entry(pair.copilot_id.clone()).or_default();
             let Some(kind) = watch.pending else {
@@ -518,19 +529,20 @@ impl SessionManager {
                 return Ok(());
             }
             watch.pending = None;
+            let for_agent = !std::mem::take(&mut watch.for_user);
             watch.last_nudge = now;
             watch.last_look = now;
             watch.first_nudge.get_or_insert(now);
             let minutes = watch.working_since.map_or(0, |s| (now - s) / 60_000);
-            (kind, minutes)
+            (kind, minutes, for_agent)
         };
         let main_label = Author::session(&main.id, &main.agent_plugin_id).label;
-        let text = copilot::nudge(kind, &main_label, minutes, pair.thread_id, cmd);
+        let text = copilot::nudge(kind, &main_label, minutes, pair.thread_id, cmd, for_agent);
         copilot.send_input(text.as_bytes())?;
-        self.note_interaction(&pair.copilot_id, text.as_bytes());
+        self.note_prompt(&pair.copilot_id, text.as_bytes(), for_agent);
         std::thread::sleep(copilot::SUBMIT_DELAY);
         copilot.send_input(b"\r")?;
-        self.note_interaction(&pair.copilot_id, b"\r");
+        self.note_prompt(&pair.copilot_id, b"\r", for_agent);
 
         // What it is about to look at: the next checkpoint compares with this.
         let print = copilot::fingerprint(&dir);

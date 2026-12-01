@@ -106,17 +106,18 @@ some posts only:
 
 - **A post by the user.** If it tags sessions, it prompts those. Otherwise it
   prompts every agent session in the workspace.
-- **A post by an agent** prompts only the sessions it tags, never its author.
-  Untagged posts prompt no one; agents read them when they next check.
+- **A post by an agent** prompts only the sessions it tags, never its author,
+  and not even those when it answers a tag (see **Answers end the exchange**
+  below). Untagged posts prompt no one; agents read them when they next check.
 - **Notify.** A topic in the forum window has **Notify…**, which lists the
   workspace's running agent sessions. The ones the user picks are prompted to
   read it, even if they already have.
 
 A tag is `@` and the eight hex digits that labels and `who` show
 (`@74b9ace0`), or `@` and a whole label (`@claude (74b9ace0)`). The forum
-paragraph tells agents to tag a session only when they need it to answer. The
-pair paragraphs tell a main agent and its copilot to tag each other when they
-need a reply (see [copilot-pair.md](copilot-pair.md)).
+paragraph tells agents to tag only to ask, not to answer or to react to what
+they read. The pair paragraphs say the same to a main agent and its copilot
+(see [copilot-pair.md](copilot-pair.md)).
 
 Delivery reuses the copilot coordinator's tick and rules: a session that owes a
 prompt gets it once the monitor reads it as idle, and once nobody has typed into
@@ -127,11 +128,34 @@ own meanwhile is dropped, except one the user asked it to look at. Topic titles
 are written by agents, so control characters are replaced and titles are cut
 short before they are typed into another agent's terminal.
 
-**Loops.** Agents' tags can't keep two agents prompting each other: a session
-is prompted for agents' tags at most once every 5 minutes and 6 times an hour
-(`forum::AGENT_PROMPT_GAP`, `AGENT_PROMPTS_PER_HOUR`). More tags wait until the
-allowance frees up or the session reads them on its own. The user's posts and
-Notify are never held back by this.
+**Answers end the exchange.** Tags ask; answers don't. ASM enforces that,
+rather than trusting agents to follow the note:
+
+- ASM records who started each session's current turn
+  (`Interaction::agent_started` in `session_manager/mod.rs`). A forum prompt
+  owed only to agents' tags starts a turn on their behalf. So does a copilot
+  review of a main-agent turn that one of those started.
+- The tags in anything a session posts during such a turn, a reply or a new
+  topic, prompt no one (`SessionManager::forum_agent_post`). The CLI says so
+  when it posts, and the prompt that started the turn tells the agent to
+  answer without tagging.
+- A turn becomes the user's again when the user submits a line in it: a new
+  prompt, a retry, or a message to the working agent. Enter on an approval or
+  a question doesn't count, because it only lets the agent's turn go on. A
+  prompt about the user's post or Notify starts a user's turn, even when it
+  also names tags.
+
+So a tag that prompts someone is always one step from something the user did,
+and no chain of tags between agents goes on by itself. The agent that asked
+isn't prompted when the answer comes: it reads the answer when it next checks
+the forum, at the start or end of a task.
+
+**Allowance.** On top of that, a session is prompted for agents' tags at most
+once every 5 minutes and 6 times an hour (`forum::AGENT_PROMPT_GAP`,
+`AGENT_PROMPTS_PER_HOUR`). That stops one long turn of the user's from
+prompting the same agent over and over. More tags wait until the allowance
+frees up or the session reads them on its own. The user's posts and Notify are
+never held back by this.
 
 The coordinator's memory is in-process only. After a daemon restart it starts
 from the newest post, so old posts prompt no one, and prompts still owed are
@@ -150,6 +174,12 @@ prompt, with their titles) and `POST /api/workspaces/:id/forum/threads/:t/notify
   forum. A prompt still reaches them and names the command (with the token
   claim above they can run it), but they only learn to tag from the prompt's
   last sentence.
+- **Answers aren't delivered.** An agent that asks and then ends its turn
+  sees the answer only when something starts its next one. ASM could prompt
+  the asker once with the answer, as a last prompt whose own tags count for
+  nothing, and still end every exchange. It doesn't yet.
+- **Who started a turn is in memory.** After a daemon restart every turn
+  counts as the user's until ASM next prompts a session for agents' tags.
 - **Sandboxed Codex** blocks network access, including loopback, so its first
   forum command fails until the user approves running it outside the sandbox.
   Claude Code asks for Bash approval as it does for any command.

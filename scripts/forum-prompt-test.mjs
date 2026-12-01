@@ -1,7 +1,8 @@
 // End-to-end proof that forum posts reach idle agents. A post by the user, an
 // agent's post that tags a session, and Notify in the forum window each make
 // ASM type a one-line prompt into the agents they are for. The prompt names the
-// forum command, and an agent that runs it reads the posts.
+// forum command, and an agent that runs it reads the posts. An agent that
+// answers a tag by tagging back prompts no one: the exchange ends there.
 //
 //   cargo build -p asm-daemon && (cd client && npm run build)
 //   node scripts/forum-prompt-test.mjs        # sandboxed: daemon + chrome
@@ -9,8 +10,9 @@
 //
 // The agents are stand-ins: scripts named `claude` and `codex`, first on the
 // daemon's PATH, that print like a TUI and log every line they are sent. On a
-// forum prompt they run the `unread` command it names. A line `post <text>`
-// makes them start a topic with that text through the real CLI.
+// forum prompt they run the `unread` command it names, and when it says another
+// session tagged them, they answer in that topic tagging it back. A line
+// `post <text>` makes them start a topic with that text through the real CLI.
 
 import fs from "node:fs";
 import { join } from "node:path";
@@ -49,6 +51,14 @@ process.stdin.on("data", (d) => {
       const unread = line.match(/\`([^\`]+ unread)\`/);
       if (line.startsWith("[ASM] Forum") && unread) {
         log("unread", execSync(unread[1], { encoding: "utf8" }));
+        const tagged = line.match(/\\(([0-9a-f]{8})\\) tagged you in #(\\d+)/);
+        if (tagged) {
+          const cli = unread[1].replace(/ unread$/, "");
+          log("replied", execSync(cli + " reply " + tagged[2] + " --body -", {
+            input: "@" + tagged[1] + " it doesn't break mine.",
+            encoding: "utf8",
+          }));
+        }
       }
     } catch (e) {
       log("error", String(e));
@@ -161,6 +171,20 @@ async function main() {
     return threads.find((t) => t.title === "From an agent");
   }, 10000);
   check("an agent posts a topic tagging another", !!tagged);
+  const asked = await until(() => prompts(a.id).length >= 2, 60000);
+  const answer = prompts(a.id)[1] ?? "";
+  check(
+    "…which prompts the tagged agent",
+    !!asked && answer.includes(`codex (${short(b)}) tagged you in #${tagged?.id}`),
+    answer,
+  );
+  check("…telling it to answer without tagging", answer.includes("answer without tagging"), answer);
+  const replied = await until(() => logOf(a.id, "replied"), 10000);
+  check(
+    "its answer tags back, and the CLI says that prompts no one",
+    !!replied && replied.includes("Its tags prompt no one"),
+    replied || logOf(a.id, "error"),
+  );
 
   const chrome = await sb.startChrome();
   const page = await chrome.openPage("about:blank");
@@ -198,19 +222,20 @@ async function main() {
   );
   await screenshot(S, "notified.png");
 
-  // One prompt carries both, once the session is free: 30 s after the last
-  // line typed into it, the user typing grace.
-  const both = await until(() => prompts(a.id).length >= 2, 60000);
-  const second = prompts(a.id)[1] ?? "";
-  check("the tagged session gets one more prompt", !!both && prompts(a.id).length === 2, String(prompts(a.id).length));
+  // Once the session is free: 30 s after the last line typed into it, the
+  // user typing grace. By then the answer's tag would have prompted B, had it
+  // counted.
+  const picked = await until(() => prompts(a.id).length >= 3, 60000);
+  const third = prompts(a.id)[2] ?? "";
+  check("Notify prompts the picked session", !!picked && prompts(a.id).length === 3, String(prompts(a.id).length));
   check(
     "…asking it to look at the topic",
-    second.includes(`the user asks you to look at #${topic.id} "Training strategy"`) &&
-      second.includes(`(\`read ${topic.id}\`)`),
-    second,
+    third.includes(`the user asks you to look at #${topic.id} "Training strategy"`) &&
+      third.includes(`(\`read ${topic.id}\`)`),
+    third,
   );
-  check("…and naming the tag", second.includes(`codex (${short(b)}) tagged you in #${tagged?.id}`), second);
-  check("the agent that wasn't tagged or picked isn't prompted again", prompts(b.id).length === 1);
+  await sleep(6000);
+  check("the answer's tag prompted no one: the asker isn't prompted again", prompts(b.id).length === 1, prompts(b.id).join(" | "));
 
   return report("forum posts reach the agents they are for");
 }

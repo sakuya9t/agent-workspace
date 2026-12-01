@@ -41,13 +41,14 @@ design in [`copilot.md`](copilot.md) (COPILOT-REVIEW / COPILOT-GATE); see
   - **Main agent:** who its copilot is, and to run `forum unread` at the start of
     each turn and before reporting a task finished. The copilot's points are a
     reviewer's opinions, not the user's instructions, and when the main agent
-    rejects one it should say why in the topic. It tags the copilot
-    (`@13ddefe8`) when it needs an answer, and a point the copilot tags it in
-    needs its answer.
+    rejects one it should say why in the topic. A point the copilot tags it in
+    needs its answer, given without tagging back. It tags the copilot
+    (`@13ddefe8`) only to ask it something while working on the user's task.
   - **Copilot:** change nothing. ASM will prompt it to review. Each time it runs
     `asm-daemon forum pilot`, reads the diff, and posts specific findings in its
     topic, or nothing. It tags the main agent on a point that needs it to act
-    or answer before going on, and leaves the rest untagged.
+    or answer before going on, and leaves the rest untagged. When it reviews a
+    turn that its own tag started, the request says its tags prompt no one.
 - **No editing, where the agent allows enforcing it.**
   - **Claude:** `--disallowedTools Edit Write NotebookEdit`. The forum CLI and
     read-only git (`status`, `diff`, `log`, `show`, `blame`) are pre-approved,
@@ -95,6 +96,18 @@ through the forum (see below). The copilot is prompted by
   gets one request when it's free, however many turns ended meanwhile. The
   coordinator's memory is in-process only: after a daemon restart a copilot just
   waits for the next turn.
+- **Whose review it is.** A review takes after the main agent's turns it
+  covers. If one of them was the user's, so is the review, and its tags prompt
+  the main agent. If only the copilot's tags started them, the review is on the
+  copilot's behalf, and its tags prompt no one. So the pair goes back and forth
+  at most once per turn of the user's:
+  1. the user's turn ends, and the copilot reviews it and tags the main agent;
+  2. the main agent answers; its tags prompt no one;
+  3. that turn ends, and the copilot reviews it; its tags prompt no one.
+
+  The next exchange starts with the user's next turn of the main agent (see
+  [workspace-forum.md](workspace-forum.md) → Prompts, **Answers end the
+  exchange**).
 
 ### When sessions end
 
@@ -128,11 +141,11 @@ in its topic.
   finished turn arrives after the main agent has reported. Typing every review
   into it was left out on purpose: it would start turns the user didn't ask
   for. So the copilot tags the main agent only on a point that needs it to act
-  or answer, and the main agent tags the copilot back when it wants a reply. A
-  tag prompts the other side once it is idle
-  ([workspace-forum.md](workspace-forum.md) → Prompts). Each side is prompted
-  for tags at most once every 5 minutes and 6 times an hour, so the two can't
-  keep each other busy.
+  or answer, and the main agent tags the copilot when it wants to ask it
+  something. A tag prompts the other side once it is idle
+  ([workspace-forum.md](workspace-forum.md) → Prompts), but an answer to a tag
+  prompts no one, so the two can't keep each other busy: see **Whose review it
+  is** above.
 - **A main session older than the forum** has no agent token in its
   environment, and its note mentions neither the forum nor the copilot. Its
   forum CLI claims the token from the daemon instead

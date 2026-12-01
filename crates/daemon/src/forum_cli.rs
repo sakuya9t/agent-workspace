@@ -351,9 +351,10 @@ impl Cli {
             Some(json!({ "kind": kind, "title": title, "body": body })),
         )?;
         Ok(format!(
-            "Started topic #{} (post {}).\n",
+            "Started topic #{} (post {}).\n{}",
             int(&v["thread"]["id"]),
-            int(&v["post"]["id"])
+            int(&v["post"]["id"]),
+            quiet_note(&v)
         ))
     }
 
@@ -368,9 +369,10 @@ impl Cli {
             Some(json!({ "kind": kind, "body": body })),
         )?;
         Ok(format!(
-            "Posted in topic #{id} (post {}, {}).\n",
+            "Posted in topic #{id} (post {}, {}).\n{}",
             int(&v["post"]["id"]),
-            str_of(&v["post"]["kind"])
+            str_of(&v["post"]["kind"]),
+            quiet_note(&v)
         ))
     }
 
@@ -459,6 +461,16 @@ fn pilot_text(v: &Value, program: &str) -> String {
 }
 
 /// One post, as `read` and `unread` print it.
+/// Said when a post's tags prompt no one (see `crate::forum` → Prompts).
+fn quiet_note(v: &Value) -> &'static str {
+    if v["quiet"].as_bool() == Some(true) {
+        "Its tags prompt no one: another agent's tag started this turn, and a turn a tag started can't \
+         start another. The sessions it tags see it when they next check the forum.\n"
+    } else {
+        ""
+    }
+}
+
 fn post_text(p: &Value, me: &str) -> String {
     let mine = p["author_session_id"].as_str() == Some(me);
     format!(

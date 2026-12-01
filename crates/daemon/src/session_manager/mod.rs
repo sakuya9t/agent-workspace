@@ -184,6 +184,14 @@ struct Interaction {
     /// from the database because viewing a session resets its stored state.
     idle: AtomicBool,
     working: AtomicBool,
+    /// Parked on a decision prompt (an approval, a question) inside a turn.
+    blocked: AtomicBool,
+    /// ASM started the current turn on another agent's behalf: a forum prompt
+    /// about agents' tags only, or a copilot review of a turn one of those
+    /// started. Tags written in such a turn prompt no one (see
+    /// [`crate::forum`] → Prompts). Cleared when the user submits a line,
+    /// other than an answer to a decision prompt: then the user is driving.
+    agent_started: AtomicBool,
 }
 
 /// Owns session lifecycle: plugin resolution, backend spawn, persistence, and
@@ -1170,8 +1178,37 @@ impl SessionManager {
     /// stores only; the badge itself updates on the next output or on view.
     pub fn note_interaction(&self, id: &str, data: &[u8]) {
         if let Some(sig) = self.interactions.lock().get(id) {
+            // A line the user submits makes the turn theirs: a new prompt, a
+            // retry after an error, or a message to a working agent. Enter on
+            // an approval doesn't: it lets the turn already running go on.
+            if submits(data) && !sig.blocked.load(Ordering::Relaxed) {
+                sig.agent_started.store(false, Ordering::Relaxed);
+            }
+        }
+        self.note_input(id, data);
+    }
+
+    /// ASM typed into a session itself: `for_agent` says whether it did so on
+    /// another agent's behalf (see [`Interaction::agent_started`]).
+    pub(super) fn note_prompt(&self, id: &str, data: &[u8], for_agent: bool) {
+        self.note_input(id, data);
+        if let Some(sig) = self.interactions.lock().get(id) {
+            sig.agent_started.store(for_agent, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether ASM started `id`'s current turn on another agent's behalf.
+    pub(super) fn agent_started(&self, id: &str) -> bool {
+        self.interactions
+            .lock()
+            .get(id)
+            .is_some_and(|sig| sig.agent_started.load(Ordering::Relaxed))
+    }
+
+    fn note_input(&self, id: &str, data: &[u8]) {
+        if let Some(sig) = self.interactions.lock().get(id) {
             sig.last_input_ms.store(now_millis(), Ordering::Relaxed);
-            if data.iter().any(|&b| b == b'\r' || b == b'\n') {
+            if submits(data) {
                 sig.submitted.store(true, Ordering::Relaxed);
             }
             sig.reset.store(true, Ordering::Relaxed);
@@ -1183,6 +1220,11 @@ impl SessionManager {
             sig.reset.store(true, Ordering::Relaxed);
         }
     }
+}
+
+/// Whether input submits a line: it holds a CR or LF.
+fn submits(data: &[u8]) -> bool {
+    data.iter().any(|&b| b == b'\r' || b == b'\n')
 }
 
 /// Spell the worktree root the way git will report the worktrees under it.
@@ -3654,15 +3696,49 @@ mod tests {
         s
     }
 
-    fn post(manager: &SessionManager, by: Option<&Session>, title: &str, body: &str) -> i64 {
-        let author = by.map_or_else(crate::forum::Author::user, |s| {
+    /// Who `s` posts as: a copilot signs as one.
+    fn author(manager: &SessionManager, s: &Session) -> crate::forum::Author {
+        if manager.db.copilot_seat(&s.id).unwrap().is_some() {
+            crate::forum::Author::copilot(&s.id, &s.agent_plugin_id)
+        } else {
             crate::forum::Author::session(&s.id, &s.agent_plugin_id)
-        });
-        let (thread, _) = manager
-            .db
-            .forum_create_thread("ws1", &author, "question", title, body, now_millis())
+        }
+    }
+
+    /// A topic opened by `by`, or by the user, the way the routes write it.
+    fn post(manager: &SessionManager, by: Option<&Session>, title: &str, body: &str) -> i64 {
+        let Some(by) = by else {
+            let (thread, _) = manager
+                .db
+                .forum_create_thread("ws1", &crate::forum::Author::user(), "question", title, body, now_millis())
+                .unwrap();
+            return thread.id;
+        };
+        let author = author(manager, by);
+        let (thread, _, _) = manager
+            .forum_agent_post(&by.id, |db| {
+                db.forum_create_thread("ws1", &author, "question", title, body, now_millis())
+                    .map(Some)
+            })
+            .unwrap()
             .unwrap();
         thread.id
+    }
+
+    /// `by` replies in `thread` as its CLI would. Whether its tags prompt no one.
+    fn reply(manager: &SessionManager, by: &Session, thread: i64, body: &str) -> bool {
+        let author = author(manager, by);
+        let (_, _, quiet) = manager
+            .forum_agent_post(&by.id, |db| {
+                db.forum_reply("ws1", thread, &author, "answer", body, now_millis())
+            })
+            .unwrap()
+            .unwrap();
+        quiet
+    }
+
+    fn set_blocked(manager: &SessionManager, id: &str, blocked: bool) {
+        manager.interactions.lock()[id].blocked.store(blocked, Ordering::Relaxed);
     }
 
     /// What was prompted into `id`: each line typed, without the Enter after it.
@@ -3813,7 +3889,56 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_copilot_and_its_main_session_prompt_each_other_by_tagging() {
+    async fn an_answer_to_a_tag_prompts_no_one() {
+        let (manager, backend, dir, root) = pair_manager();
+        let a = forum_agent(&manager, &root, "claude");
+        let b = forum_agent(&manager, &root, "codex");
+        let tag = |s: &Session| crate::forum::tag(&s.id);
+        let t0 = now_millis() + 60_000;
+        manager.forum_tick(t0);
+
+        // A asks B, in a turn of its own: B is prompted, and told to answer
+        // without tagging.
+        let topic = post(&manager, Some(&a), "Schema", &format!("{} does this break you?", tag(&b)));
+        manager.forum_tick(t0 + 1_000);
+        let got = prompts(&backend, &b.id);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].contains("answer without tagging"), "{}", got[0]);
+
+        // B's answer tags A back, and so does a topic B opens in that turn:
+        // neither prompts A.
+        assert!(reply(&manager, &b, topic, &format!("{} no, it doesn't.", tag(&a))));
+        post(&manager, Some(&b), "Follow-up", &format!("{} and the migration?", tag(&a)));
+        assert!(!reply(&manager, &b, topic, "Untagged: nothing to hold back."));
+        manager.forum_tick(t0 + 2_000);
+        // Enter on an approval inside that turn doesn't make it the user's.
+        set_blocked(&manager, &b.id, true);
+        manager.note_interaction(&b.id, b"\r");
+        set_blocked(&manager, &b.id, false);
+        assert!(reply(&manager, &b, topic, &tag(&a)));
+        manager.forum_tick(t0 + 3_000);
+        assert!(typed_into(&backend, &a.id).is_empty(), "the exchange ended with the answer");
+
+        // A line the user submits makes B's turn theirs: its tags work again.
+        manager.note_interaction(&b.id, b"\r");
+        assert!(!reply(&manager, &b, topic, &format!("{} one more thing.", tag(&a))));
+        manager.forum_tick(t0 + 4_000);
+        let got = prompts(&backend, &a.id);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].contains(&format!("codex ({}) tagged you in #{topic}", &b.id[..8])), "{}", got[0]);
+        assert!(reply(&manager, &a, topic, &tag(&b)), "A answers in a turn a tag started");
+
+        // A turn the user's post starts is the user's, even with a tag owed
+        // beside it.
+        post(&manager, None, "For everyone", "Status, please.");
+        manager.forum_tick(t0 + 5_000);
+        assert_eq!(prompts(&backend, &a.id).len(), 2);
+        assert!(!reply(&manager, &a, topic, &tag(&b)), "A's tags work in the user's turn");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_copilot_and_its_main_session_answer_each_other_once() {
         let (manager, backend, dir, root) = pair_manager();
         let (main, copilot) = start_pair(&manager, &root);
         let thread = manager.db.copilot_seat(&copilot.id).unwrap().unwrap().thread_id;
@@ -3824,31 +3949,50 @@ mod tests {
 
         // Both are told how to reach the other.
         let note = |s: &Session| s.args.iter().find(|a| a.contains("Workspace forum")).cloned().unwrap();
-        assert!(note(&main).contains(&format!("Tag it (`@{}`)", &copilot.id[..8])));
+        assert!(note(&main).contains(&format!("Tag it (`@{}`) only to ask", &copilot.id[..8])));
         assert!(note(&copilot).contains(&format!("tag it (`@{}`)", &main.id[..8])));
+        let tag_main = format!("@{}", &main.id[..8]);
+        let tag_copilot = format!("@{}", &copilot.id[..8]);
 
-        let author = |s: &Session| {
-            if s.id == copilot.id {
-                crate::forum::Author::copilot(&s.id, &s.agent_plugin_id)
-            } else {
-                crate::forum::Author::session(&s.id, &s.agent_plugin_id)
-            }
-        };
-        let reply = |by: &Session, body: String| {
-            manager
-                .db
-                .forum_reply("ws1", thread, &author(by), "thought", &body, now_millis())
-                .unwrap();
-        };
-        reply(&copilot, format!("@{} the parser drops the last line.", &main.id[..8]));
+        // The user's turn of the main agent ends: the copilot reviews it, and
+        // its tag prompts the main agent.
+        manager.copilot_turn_ended(&main.id);
+        manager.copilot_tick(t0);
+        let reviews = prompts(&backend, &copilot.id);
+        assert_eq!(reviews.len(), 1);
+        assert!(!reviews[0].contains("prompt no one"), "{}", reviews[0]);
+        assert!(!reply(&manager, &copilot, thread, &format!("{tag_main} the parser drops the last line.")));
         manager.forum_tick(t0 + 1_000);
         let got = prompts(&backend, &main.id);
         assert_eq!(got.len(), 1);
         assert!(got[0].contains(&format!("codex copilot ({}) tagged you in #{thread}", &copilot.id[..8])));
 
-        reply(&main, format!("Not a bug: see the test. @{}", &copilot.id[..8]));
+        // Its answer tags the copilot back: that prompts no one.
+        assert!(reply(&manager, &main, thread, &format!("Not a bug: see the test. {tag_copilot}")));
         manager.forum_tick(t0 + 2_000);
         assert_eq!(prompts(&backend, &copilot.id).len(), 1);
+
+        // The answering turn ends: the copilot reviews it, but can't tag.
+        manager.copilot_turn_ended(&main.id);
+        manager.copilot_tick(t0 + 3_000);
+        let reviews = prompts(&backend, &copilot.id);
+        assert_eq!(reviews.len(), 2);
+        assert!(reviews[1].contains("prompt no one: post untagged"), "{}", reviews[1]);
+        assert!(reply(&manager, &copilot, thread, &format!("{tag_main} it still drops it.")));
+        let gap = crate::forum::AGENT_PROMPT_GAP.as_millis() as i64;
+        manager.forum_tick(t0 + 2 * gap);
+        assert_eq!(prompts(&backend, &main.id).len(), 1, "the exchange ended");
+
+        // The user's next turn of the main agent starts a new one.
+        manager.note_interaction(&main.id, b"\r");
+        manager.copilot_turn_ended(&main.id);
+        manager.copilot_tick(t0 + 2 * gap);
+        let reviews = prompts(&backend, &copilot.id);
+        assert_eq!(reviews.len(), 3);
+        assert!(!reviews[2].contains("prompt no one"), "{}", reviews[2]);
+        assert!(!reply(&manager, &copilot, thread, &format!("{tag_main} the fix missed a case.")));
+        manager.forum_tick(t0 + 2 * gap + 1_000);
+        assert_eq!(prompts(&backend, &main.id).len(), 2);
         let _ = std::fs::remove_dir_all(dir);
     }
 

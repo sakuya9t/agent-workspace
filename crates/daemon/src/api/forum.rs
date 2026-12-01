@@ -357,15 +357,14 @@ pub async fn agent_create_thread(
     let (session, ws) = agent_context(&state, &caller)?;
     let (kind, title, text) = topic_parts(&body)?;
     let author = author_of(&state, &session);
-    let (thread, post) = state.manager.db().forum_create_thread(
-        &ws.id,
-        &author,
-        &kind,
-        &title,
-        &text,
-        now_millis(),
-    )?;
-    Ok(Json(json!({ "thread": thread, "post": post })))
+    let (thread, post, quiet) = state
+        .manager
+        .forum_agent_post(&session.id, |db| {
+            db.forum_create_thread(&ws.id, &author, &kind, &title, &text, now_millis())
+                .map(Some)
+        })?
+        .ok_or_else(|| not_found("topic"))?;
+    Ok(Json(json!({ "thread": thread, "post": post, "quiet": quiet })))
 }
 
 pub async fn agent_reply(
@@ -377,12 +376,13 @@ pub async fn agent_reply(
     let (session, ws) = agent_context(&state, &caller)?;
     let (kind, text) = post_parts(&body)?;
     let author = author_of(&state, &session);
-    let (thread, post) = state
+    let (thread, post, quiet) = state
         .manager
-        .db()
-        .forum_reply(&ws.id, thread_id, &author, &kind, &text, now_millis())?
+        .forum_agent_post(&session.id, |db| {
+            db.forum_reply(&ws.id, thread_id, &author, &kind, &text, now_millis())
+        })?
         .ok_or_else(|| not_found("topic in this workspace's forum"))?;
-    Ok(Json(json!({ "thread": thread, "post": post })))
+    Ok(Json(json!({ "thread": thread, "post": post, "quiet": quiet })))
 }
 
 /// The sessions in the caller's workspace that aren't archived, live ones first.
