@@ -19,6 +19,7 @@ use crate::util::now_millis;
 
 mod auth;
 mod copilot;
+mod events;
 mod forum;
 mod fs;
 mod host_files;
@@ -107,6 +108,7 @@ pub fn router(state: AppState) -> Router {
             "/api/workspaces/:id/branches/rebase",
             post(rebase_workspace_branches),
         )
+        .route("/api/events", get(events::events))
         .route("/api/sessions", get(list_sessions).post(create_session))
         .route("/api/sessions/:id", get(get_session))
         .route("/api/sessions/:id/summary", get(get_summary))
@@ -512,15 +514,7 @@ fn session_json(s: &crate::domain::Session, state: &AppState) -> serde_json::Val
             .get_session_title(&s.id)
             .ok()
             .flatten()
-            .or_else(|| {
-                state.manager.registry().get(&s.agent_plugin_id).and_then(|p| {
-                    p.title(&crate::plugins::usage::TranscriptContext {
-                        cwd: std::path::PathBuf::from(&s.working_directory),
-                        started_at_ms: s.created_at,
-                        native_session_id: s.agent_session_id.clone(),
-                    })
-                })
-            });
+            .or_else(|| agent_title(s, state));
         // A copilot is paired with its main session, and named after it: its
         // own first prompt is ASM's review request, which makes a poor title.
         let seat = state.manager.db().copilot_seat(&s.id).ok().flatten();
@@ -549,6 +543,52 @@ fn session_json(s: &crate::domain::Session, state: &AppState) -> serde_json::Val
         );
     }
     v
+}
+
+/// The title the session's agent gave it ([`crate::plugins::title`]). This is
+/// the one part of the list that reads agent transcripts — some of them tens
+/// of MB — so it is what bounds how fast the list answers:
+///
+/// - **archived**: never read. Archived sessions are hidden in every view, yet
+///   on a long-lived host they are nearly all the rows (394 of 414 on one).
+///   Re-reading each one's transcript whenever the plugin cache expired is what
+///   made list requests stall for 5–18 s.
+/// - **ended**: read once and kept. The process is gone, so the transcript is
+///   final. The key carries `updated_at`, which a resume rewrites, so a session
+///   that comes back is read afresh.
+/// - **live** (and `indeterminate`, which may still be running as an orphan):
+///   the plugin's own 30 s TTL, since an agent re-titles as it works.
+fn agent_title(s: &crate::domain::Session, state: &AppState) -> Option<String> {
+    use crate::domain::SessionStatus;
+    type Settled = HashMap<String, (Option<String>, i64, Option<String>)>;
+    static SETTLED: parking_lot::Mutex<Option<Settled>> = parking_lot::Mutex::new(None);
+
+    if s.status == SessionStatus::Archived {
+        return None;
+    }
+    let compute = || {
+        state.manager.registry().get(&s.agent_plugin_id).and_then(|p| {
+            p.title(&crate::plugins::usage::TranscriptContext {
+                cwd: std::path::PathBuf::from(&s.working_directory),
+                started_at_ms: s.created_at,
+                native_session_id: s.agent_session_id.clone(),
+            })
+        })
+    };
+    if !s.status.is_definitively_ended() {
+        return compute();
+    }
+    if let Some((native, at, title)) = SETTLED.lock().get_or_insert_with(HashMap::new).get(&s.id) {
+        if *native == s.agent_session_id && *at == s.updated_at {
+            return title.clone();
+        }
+    }
+    let title = compute(); // file IO: not under the lock
+    SETTLED.lock().get_or_insert_with(HashMap::new).insert(
+        s.id.clone(),
+        (s.agent_session_id.clone(), s.updated_at, title.clone()),
+    );
+    title
 }
 
 #[derive(Debug, Deserialize)]

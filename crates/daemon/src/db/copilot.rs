@@ -47,6 +47,8 @@ impl Db {
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![copilot_id, main_id, agent, thread_id, now],
         )?;
+        // The list shows the pairing (`copilot_of`), so it is a list change.
+        self.touch();
         Ok(())
     }
 
@@ -54,6 +56,7 @@ impl Db {
         self.conn
             .lock()
             .execute("DELETE FROM copilots WHERE session_id = ?1", params![copilot_id])?;
+        self.touch();
         Ok(())
     }
 

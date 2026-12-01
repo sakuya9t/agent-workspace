@@ -710,8 +710,10 @@ the first refused connect, and logs at ERROR when it truly gives up.
 ### Diagnosing a stale "in use" badge
 
 The badge is driven by whether the daemon holds an open `/stream` WebSocket for
-that session — nothing is cached client-side, and the session list is polled
-every 1.5s, so a badge that lingers means the *attachment* lingered. The daemon
+that session. Every change to that set is pushed to each client within
+milliseconds over `GET /api/events` (docs/session-events.md); a client whose
+events socket is down falls back to polling the list every 1.5 s. Either way a
+badge that lingers means the *attachment* lingered. The daemon
 logs every attachment's whole life at DEBUG (on by default —
 `info,asm_daemon=debug`), in `~/.local/share/asm/logs/asm-daemon.log`:
 

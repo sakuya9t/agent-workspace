@@ -80,6 +80,11 @@ jobs:
           CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}
         run: node scripts/copilot-test.mjs
 
+      - name: Test session-list push channel
+        env:
+          CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}
+        run: node scripts/session-events-test.mjs
+
       - name: Test saved startup config through the service scripts
         run: node scripts/startup-config-test.mjs
 
