@@ -639,6 +639,9 @@ impl SessionManager {
             }
             bail!("cannot archive a live session; stop it first");
         }
+        // Its copilots go first, so that this session is the last one out of
+        // the directory they shared and is the one to reclaim it.
+        self.archive_copilots_of(id);
         self.discard_instance(id, force)?;
         self.db
             .update_status(id, SessionStatus::Archived, s.exit_code, now_millis())?;

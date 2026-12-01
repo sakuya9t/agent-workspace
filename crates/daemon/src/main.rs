@@ -3,6 +3,7 @@ mod auth;
 mod backend;
 mod config;
 mod conflict_resolve;
+mod copilot;
 mod db;
 mod domain;
 mod forum;
@@ -182,6 +183,7 @@ async fn main() -> Result<()> {
     // supervisor's health check timed out on a daemon that was fine. Requests
     // that need a live session wait for the pass (see `api::READY_WAIT`).
     manager.spawn_startup_reconcile();
+    manager.spawn_copilot_coordinator();
 
     // Connect-info exposes the peer address so auth can trust loopback. The
     // primary listener stamps `Primary`, so genuine loopback here is trusted.

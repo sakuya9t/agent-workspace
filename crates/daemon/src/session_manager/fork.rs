@@ -172,6 +172,8 @@ impl SessionManager {
                 origin_id: origin.id.clone(),
                 seed,
             }),
+            copilot: None,
+            as_copilot: None,
         })
     }
 

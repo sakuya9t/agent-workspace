@@ -18,6 +18,7 @@ use crate::source_control::SourceControl;
 use crate::util::now_millis;
 
 mod auth;
+mod copilot;
 mod forum;
 mod fs;
 mod host_files;
@@ -87,6 +88,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/agent/forum/threads", post(forum::agent_create_thread))
         .route("/api/agent/forum/threads/:thread/read", post(forum::agent_read))
         .route("/api/agent/forum/threads/:thread/posts", post(forum::agent_reply))
+        .route("/api/agent/pilot", get(copilot::agent_pilot))
         .route(
             "/api/workspaces/:id/branches/overview",
             get(workspace_branch_overview),
@@ -116,6 +118,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/sessions/:id/usage", get(get_session_usage))
         .route("/api/sessions/:id/workspace", get(get_session_workspace))
         .route("/api/sessions/:id/fork", post(fork_session))
+        .route("/api/sessions/:id/copilot", post(copilot::start))
         .route("/api/sessions/:id/stop", post(stop_session))
         .route("/api/sessions/:id/archive", post(archive_session))
         .route("/api/sessions/:id/cleanup", post(cleanup_instance))
@@ -518,7 +521,18 @@ fn session_json(s: &crate::domain::Session, state: &AppState) -> serde_json::Val
                     })
                 })
             });
+        // A copilot is paired with its main session, and named after it: its
+        // own first prompt is ASM's review request, which makes a poor title.
+        let seat = state.manager.db().copilot_seat(&s.id).ok().flatten();
+        let title = match &seat {
+            Some(seat) if state.manager.db().get_session_title(&s.id).ok().flatten().is_none() => {
+                copilot::title(state, &seat.main_id).or(title)
+            }
+            _ => title,
+        };
         obj.insert("title".into(), json!(title));
+        obj.insert("copilot_of".into(), json!(seat.as_ref().map(|p| &p.main_id)));
+        obj.insert("copilot_thread".into(), json!(seat.as_ref().map(|p| p.thread_id)));
         let branch = state
             .manager
             .get_instance_for_session(&s.id)
@@ -570,6 +584,9 @@ struct CreateSessionBody {
     /// Model override; omit to start with the agent's own configured default.
     #[serde(default)]
     model: Option<String>,
+    /// Start a copilot beside the session ([`crate::copilot`]).
+    #[serde(default)]
+    copilot: Option<copilot::CopilotBody>,
 }
 
 /// Treat an empty or whitespace-only model string as "no override" — the client's
@@ -600,6 +617,8 @@ async fn create_session(
         options: body.options.into_iter().collect(),
         model: normalize_model(body.model),
         fork: None,
+        copilot: body.copilot.map(copilot::CopilotBody::spec),
+        as_copilot: None,
     };
     let session = state.manager.create_session(req)?;
     Ok(Json(json!({ "session": session })))
@@ -1463,6 +1482,103 @@ mod tests {
                 .insert("authorization", format!("Bearer {token}").parse().unwrap());
         }
         req
+    }
+
+    #[tokio::test]
+    async fn a_copilot_follows_its_main_session_and_signs_as_a_copilot() {
+        use crate::domain::Workspace;
+        let (app, dir, manager) = test_router_and_manager(None);
+        let cwd = crate::util::canonicalize(&dir).unwrap();
+        manager
+            .db()
+            .insert_workspace(&Workspace {
+                id: "ws1".into(),
+                name: "shared".into(),
+                root_path: cwd.to_string_lossy().into_owned(),
+                is_git: false,
+                created_at: 1,
+            })
+            .unwrap();
+        let main_id = "aaaaaaaa-0000-0000-0000-000000000001";
+        let cop_id = "cccccccc-0000-0000-0000-000000000003";
+        insert_session_in(&manager, main_id, &cwd, Some("ws1"), "claude");
+        insert_session_in(&manager, cop_id, &cwd, Some("ws1"), "codex");
+        let (thread, _) = manager
+            .db()
+            .forum_create_thread(
+                "ws1",
+                &crate::forum::Author::copilot(cop_id, "codex"),
+                "thought",
+                "Copilot review: claude (aaaaaaaa)",
+                "hello",
+                1,
+            )
+            .unwrap();
+        manager
+            .db()
+            .insert_copilot(cop_id, main_id, "codex", thread.id, 1)
+            .unwrap();
+        let token = |id: &str| manager.db().agent_token(id, 1).unwrap();
+        let (main_token, cop_token) = (token(main_id), token(cop_id));
+        let call = |req: Request<Body>| {
+            let app = app.clone();
+            async move {
+                let res = app.oneshot(req).await.unwrap();
+                let status = res.status();
+                (status, json(res).await)
+            }
+        };
+
+        // The copilot sees whom it follows; nobody else has a `pilot`.
+        let (status, v) = call(agent_call("GET", "/api/agent/pilot", Some(&cop_token), None)).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["main"]["label"], "claude (aaaaaaaa)");
+        assert_eq!(v["main"]["session_id"], main_id);
+        assert_eq!(v["topic"], thread.id);
+        assert!(v["changes"].is_null(), "not a git checkout");
+        let (status, _) = call(agent_call("GET", "/api/agent/pilot", Some(&main_token), None)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, _) = call(agent_call("GET", "/api/agent/pilot", None, None)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // What it posts is signed as a copilot.
+        let (status, v) = call(agent_call(
+            "POST",
+            &format!("/api/agent/forum/threads/{}/posts", thread.id),
+            Some(&cop_token),
+            Some(serde_json::json!({ "kind": "question", "body": "Is `x` ever None?" })),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["post"]["author_label"], "codex copilot (cccccccc)");
+
+        // The session list pairs it with its main session, and names it so.
+        let (_, v) = call(local("GET", "/api/sessions", None)).await;
+        let row = |id: &str| {
+            v["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["id"] == id)
+                .cloned()
+                .unwrap()
+        };
+        let cop = row(cop_id);
+        assert_eq!(cop["copilot_of"], main_id);
+        assert_eq!(cop["copilot_thread"], thread.id);
+        assert_eq!(cop["title"], "Copilot of claude (aaaaaaaa)");
+        assert!(row(main_id)["copilot_of"].is_null());
+
+        // A session that has ended can't be given a copilot.
+        let (status, v) = call(local(
+            "POST",
+            &format!("/api/sessions/{main_id}/copilot"),
+            Some(serde_json::json!({ "agent_plugin_id": "codex" })),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(v["error"].as_str().unwrap_or_default().contains("isn't running"), "{v}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

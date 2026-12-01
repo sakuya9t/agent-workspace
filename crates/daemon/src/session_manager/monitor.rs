@@ -90,6 +90,8 @@ impl SessionManager {
                         self.on_idle(&id, &handle, plugin.as_ref(), &mut last_attn, &sig);
                     }
                 }
+                sig.idle.store(last_attn == AttentionState::Idle, Ordering::Relaxed);
+                sig.working.store(last_attn == AttentionState::Activity, Ordering::Relaxed);
             }
             self.interactions.lock().remove(&id);
         });
@@ -125,6 +127,9 @@ impl SessionManager {
         };
         if session.agent_session_id.is_some() {
             return true;
+        }
+        if self.copilot_defers_capture(id) {
+            return false;
         }
 
         let id = id.to_string();
@@ -196,14 +201,18 @@ impl SessionManager {
         };
         // Fresh idle prompt: whatever the user types next is composing again,
         // so clear the submit latch — their keystroke echo is suppressed until
-        // they submit the next line.
-        sig.submitted.store(false, Ordering::Relaxed);
+        // they submit the next line. A latch still set means this settle ends a
+        // turn someone started, rather than the agent's start-up drawing.
+        let ended_a_turn = sig.submitted.swap(false, Ordering::Relaxed);
         let (state, reason) = match stopped_on_error {
             Some(reason) => (AttentionState::Error, reason),
             None => (AttentionState::Idle, "idle — waiting for input".to_string()),
         };
         *last_attn = state;
         let _ = self.db.set_attention(id, state, Some(&reason), now_millis());
+        if ended_a_turn && state == AttentionState::Idle {
+            self.copilot_turn_ended(id);
+        }
     }
 
     /// One output chunk from the backend: resolve any pending view/answer signal
@@ -451,6 +460,7 @@ impl SessionManager {
 
         self.live.lock().remove(id);
         tracing::info!(session = %id, status = %status_to_write.as_str(), "session finalized");
+        self.copilot_session_ended(id);
     }
 }
 

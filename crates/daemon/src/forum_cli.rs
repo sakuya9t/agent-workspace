@@ -29,6 +29,8 @@ in it and with the user.
                          post in topic N; K is answer (default), question,
                          thought or proposal
   who                    the sessions in this workspace
+  pilot                  for a copilot: what the session it follows was asked,
+                         what it did, and what changed in its directory
 
 --body - reads the text from stdin, as does leaving --body out when stdin is
 not a terminal. Text is Markdown.";
@@ -63,6 +65,7 @@ pub fn run(args: Vec<String>) -> i32 {
         "post" | "new" => me.post(&rest),
         "reply" => me.reply(&rest),
         "who" => me.who(),
+        "pilot" => me.pilot(),
         other => Err(Failure::usage(format!("unknown command `{other}`"))),
     };
     match result {
@@ -351,6 +354,61 @@ impl Cli {
         }
         Ok(out)
     }
+
+    fn pilot(&self) -> Outcome {
+        let v = self.client.call("GET", "/api/agent/pilot", None)?;
+        Ok(pilot_text(&v, &self.program))
+    }
+}
+
+/// `pilot`'s report: the main session, then its own account of the work, then
+/// the state of the directory.
+fn pilot_text(v: &Value, program: &str) -> String {
+    let main = &v["main"];
+    let topic = int(&v["topic"]);
+    let state = match str_of(&main["attention_state"]) {
+        "activity" => "working".to_string(),
+        "idle" => "waiting for its user".to_string(),
+        "approval_needed" | "likely_blocked" => "blocked on a prompt for its user".to_string(),
+        "error" => "stopped on an error".to_string(),
+        _ => str_of(&main["status"]).to_string(),
+    };
+    let mut out = format!(
+        "Main session: {} ({}), {} since {}\nDirectory: {}{}\nYour review topic: #{topic} (`{program} read {topic}`)\n",
+        str_of(&main["label"]),
+        str_of(&main["agent"]),
+        state,
+        ago(int(&main["state_since"])),
+        str_of(&main["working_directory"]),
+        main["branch"]
+            .as_str()
+            .map(|b| format!(" (branch {b})"))
+            .unwrap_or_default(),
+    );
+    out += "\n## What it was asked and what it did (from its transcript)\n\n";
+    match v["digest"].as_str() {
+        Some(d) if !d.trim().is_empty() => out += d.trim_end(),
+        _ => out += "(Nothing on record yet: it hasn't been given a task.)",
+    }
+    out += "\n\n## Changes in its directory\n\n";
+    match v["changes"].as_object() {
+        None => out += "(Not a git checkout: read the files directly.)",
+        Some(c) => {
+            let status = str_of(&c["status"]).trim_end();
+            if status.is_empty() {
+                out += "No uncommitted changes. Its latest commits: `git log --stat -5`.";
+            } else {
+                out += status;
+                let stat = str_of(&c["stat"]).trim_end();
+                if !stat.is_empty() {
+                    out += "\n\n";
+                    out += stat;
+                }
+                out += "\n\nRead them with `git diff HEAD`, and read new (`??`) files directly.";
+            }
+        }
+    }
+    out
 }
 
 /// One post, as `read` and `unread` print it.
@@ -472,6 +530,30 @@ fn ago(at_ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pilot_reports_the_main_session_its_work_and_its_changes() {
+        let v = json!({
+            "main": {
+                "label": "claude (74b9ace0)", "agent": "claude", "status": "running",
+                "attention_state": "activity", "state_since": now_millis(),
+                "working_directory": "/w", "branch": "asm-session/74b9ace0",
+            },
+            "topic": 12,
+            "digest": "## Asked\n- fix the bug",
+            "changes": { "status": " M src/a.rs\n", "stat": " src/a.rs | 2 +-\n" },
+        });
+        let text = pilot_text(&v, "asm-daemon forum");
+        assert!(text.starts_with("Main session: claude (74b9ace0) (claude), working since just now"));
+        assert!(text.contains("(branch asm-session/74b9ace0)"));
+        assert!(text.contains("#12 (`asm-daemon forum read 12`)"));
+        assert!(text.contains("- fix the bug"));
+        assert!(text.contains(" M src/a.rs") && text.contains("git diff HEAD"));
+
+        let bare = json!({ "main": { "status": "running" }, "topic": 3, "digest": null, "changes": null });
+        let text = pilot_text(&bare, "f");
+        assert!(text.contains("hasn't been given a task") && text.contains("Not a git checkout"));
+    }
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()

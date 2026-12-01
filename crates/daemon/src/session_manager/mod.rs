@@ -42,12 +42,15 @@ use crate::plugins::{attention, AgentContext, AgentPlugin, PluginRegistry};
 use crate::util::now_millis;
 use crate::workspace;
 
+mod copilot;
 mod fork;
 mod monitor;
 mod resume;
 mod workspace_instructions;
 mod workspaces;
 
+pub use copilot::CopilotSpec;
+use copilot::CopilotSeat;
 pub use fork::ForkRequest;
 
 /// A destructive operation was refused because it would discard uncommitted or
@@ -127,6 +130,11 @@ pub struct CreateSessionRequest {
     /// Resolved by [`SessionManager::fork_session`] before the session exists,
     /// and applied here once the working directory is known.
     pub fork: Option<ForkPlan>,
+    /// Start a copilot beside this session ([`crate::copilot`]).
+    pub copilot: Option<CopilotSpec>,
+    /// Internal: this session *is* a copilot, and takes this seat's id and its
+    /// main session's directory. Set by the daemon only.
+    pub as_copilot: Option<CopilotSeat>,
 }
 
 /// A resolved decision about how a forked session picks up its origin's context.
@@ -168,6 +176,11 @@ struct Interaction {
     /// likely handed control to the agent, so its output *is* real work — not
     /// echo. Latched on submit, cleared when the session settles back to idle.
     submitted: AtomicBool,
+    /// The monitor's own reading of the session, mirrored for the copilot
+    /// coordinator: at a ready prompt, or working. Kept here rather than read
+    /// from the database because viewing a session resets its stored state.
+    idle: AtomicBool,
+    working: AtomicBool,
 }
 
 /// Owns session lifecycle: plugin resolution, backend spawn, persistence, and
@@ -197,6 +210,9 @@ pub struct SessionManager {
     /// How a session's own processes reach this daemon: set once the listener
     /// is bound. `None` (tests, or before then) launches sessions without it.
     agent_api: Mutex<Option<AgentApi>>,
+    /// Per-copilot coordinator state, keyed by the copilot's session id (see
+    /// `copilot.rs`).
+    copilot_watch: Mutex<HashMap<String, copilot::Watch>>,
 }
 
 /// Where the daemon answers its agents, and the binary that talks to it.
@@ -221,6 +237,8 @@ pub const ENV_AGENT_TOKEN: &str = "ASM_AGENT_TOKEN";
 struct AgentAccess {
     env: Vec<(String, String)>,
     forum: Option<workspace_instructions::ForumNote>,
+    /// Launch flags that keep a copilot from editing ([`crate::copilot`]).
+    restrict: Vec<String>,
 }
 
 impl SessionManager {
@@ -241,6 +259,7 @@ impl SessionManager {
             ready_tx: watch::channel(false).0,
             boot: BootInfo::current().clone(),
             agent_api: Mutex::new(None),
+            copilot_watch: Mutex::new(HashMap::new()),
         }
     }
 
@@ -253,7 +272,7 @@ impl SessionManager {
     /// The forum env and note for a session in `workspace_id`. Empty when the
     /// session has no workspace, or the daemon has no agent API yet; best-effort
     /// otherwise, since a session without its forum is still a working session.
-    fn agent_access(&self, session_id: &str, workspace_id: Option<&str>) -> AgentAccess {
+    fn agent_access(&self, session_id: &str, workspace_id: Option<&str>, agent: &str) -> AgentAccess {
         let Some(api) = self.agent_api.lock().clone() else {
             return AgentAccess::default();
         };
@@ -268,6 +287,8 @@ impl SessionManager {
                 return AgentAccess::default();
             }
         };
+        let command = copilot::forum_command(&api);
+        let (pair, restrict) = self.pair_access(session_id, agent, &command);
         AgentAccess {
             env: vec![
                 (ENV_DAEMON_URL.into(), api.url),
@@ -276,8 +297,10 @@ impl SessionManager {
             ],
             forum: Some(workspace_instructions::ForumNote {
                 workspace: workspace.name,
-                command: format!("{} forum", shell_word(&api.cli.to_string_lossy())),
+                command,
+                pair,
             }),
+            restrict,
         }
     }
 
@@ -335,7 +358,10 @@ impl SessionManager {
             .get(&req.agent_plugin_id)
             .ok_or_else(|| anyhow!("unknown agent plugin `{}`", req.agent_plugin_id))?;
 
-        let id = Uuid::new_v4().to_string();
+        let id = match &req.as_copilot {
+            Some(seat) => seat.id.clone(),
+            None => Uuid::new_v4().to_string(),
+        };
 
         let mut ctx = AgentContext {
             command: req.command.clone(),
@@ -366,8 +392,38 @@ impl SessionManager {
             }
         };
 
+        // A copilot is checked, and its pair's topic opened, before the main
+        // session exists: the main session's launch note names both.
+        let pair = match &req.copilot {
+            Some(spec) if req.as_copilot.is_none() => {
+                self.check_copilot(spec, req.workspace_id.as_deref())?;
+                let workspace = req.workspace_id.as_deref().unwrap_or_default();
+                Some((
+                    self.open_pair(&id, plugin.id(), workspace, &spec.agent_plugin_id)?,
+                    spec.clone(),
+                ))
+            }
+            _ => None,
+        };
+        let close_pair = || {
+            if let Some((pair, _)) = &pair {
+                self.close_pair(pair, req.workspace_id.as_deref().unwrap_or_default());
+            }
+        };
+
         // Resolve the working directory and (optionally) an isolated instance.
-        let (resolved_cwd, instance) = self.resolve_workspace(&id, &req)?;
+        // A copilot shares its main session's instead.
+        let resolved = match &req.as_copilot {
+            Some(seat) => self.copilot_instance(seat),
+            None => self.resolve_workspace(&id, &req),
+        };
+        let (resolved_cwd, instance) = match resolved {
+            Ok(r) => r,
+            Err(e) => {
+                close_pair();
+                return Err(e);
+            }
+        };
 
         // Past this point a worktree may exist on disk. Every failure from here
         // on has to put it back, so the fallible remainder runs as one unit and
@@ -382,9 +438,15 @@ impl SessionManager {
             instance.as_ref(),
         );
         match created {
-            Ok(session) => Ok(session),
+            Ok(session) => {
+                if let Some((pair, spec)) = pair {
+                    self.launch_copilot_soon(pair, spec, &session);
+                }
+                Ok(session)
+            }
             Err(e) => {
                 self.rollback_new_instance(instance.as_ref());
+                close_pair();
                 Err(e)
             }
         }
@@ -435,7 +497,7 @@ impl SessionManager {
         // Apply after both fresh and fork launches have been assembled, and
         // before persisting argv / spawning. A fork must use its destination's
         // branch, not instructions remembered from the origin conversation.
-        let access = self.agent_access(&id, req.workspace_id.as_deref());
+        let access = self.agent_access(&id, req.workspace_id.as_deref(), plugin.id());
         workspace_instructions::apply(
             plugin.id(),
             &mut launch,
@@ -447,6 +509,8 @@ impl SessionManager {
                 .join(".instructions")
                 .join(format!("{id}.md")),
         )?;
+        // Like the instructions, global flags: ahead of any subcommand.
+        launch.args.splice(0..0, access.restrict.iter().cloned());
 
         let now = now_millis();
         let session = Session {
@@ -1327,7 +1391,11 @@ mod tests {
         /// Canned rendered screen returned by `screen_text` (for screen-based
         /// attention tests); empty for the byte-stream mocks.
         screen: String,
+        /// Where `send_input` records what was typed, under the session's id.
+        input_log: Option<(String, InputLog)>,
     }
+
+    type InputLog = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 
     impl BackendSession for MockSession {
         fn attach(&self, _replay_cap: usize) -> (Snapshot, broadcast::Receiver<Arc<[u8]>>) {
@@ -1347,7 +1415,10 @@ mod tests {
         fn screen_text(&self) -> String {
             self.screen.clone()
         }
-        fn send_input(&self, _data: &[u8]) -> Result<()> {
+        fn send_input(&self, data: &[u8]) -> Result<()> {
+            if let Some((id, log)) = &self.input_log {
+                log.lock().push((id.clone(), data.to_vec()));
+            }
             Ok(())
         }
         fn resize(&self, _rows: u16, _cols: u16) -> Result<()> {
@@ -1376,6 +1447,7 @@ mod tests {
             status_rx,
             seq: AtomicU64::new(0),
             screen: String::new(),
+            input_log: None,
         })
     }
 
@@ -1417,6 +1489,8 @@ mod tests {
         respawn_fails: bool,
         /// Records `create` calls: what each new session's process was given.
         creates: Arc<Mutex<Vec<BackendSpawnSpec>>>,
+        /// Records what is typed into sessions `create` made.
+        inputs: InputLog,
     }
 
     impl SessionBackend for MockBackend {
@@ -1427,8 +1501,18 @@ mod tests {
             if self.create_fails {
                 bail!("mock spawn failure");
             }
+            let id = spec.session_id.clone();
             self.creates.lock().push(spec);
-            Ok(mock_session())
+            let (tx, _) = broadcast::channel(16);
+            let (status_tx, status_rx) = watch::channel(BackendStatus::Running);
+            Ok(Arc::new(MockSession {
+                tx,
+                status_tx,
+                status_rx,
+                seq: AtomicU64::new(0),
+                screen: String::new(),
+                input_log: Some((id, self.inputs.clone())),
+            }))
         }
         fn keep_sessions_on_shutdown(&self) -> bool {
             self.keep_on_shutdown
@@ -1566,6 +1650,8 @@ mod tests {
             options: vec![],
             model: None,
             fork: None,
+            copilot: None,
+            as_copilot: None,
         }
     }
 
@@ -2599,6 +2685,7 @@ mod tests {
             status_rx,
             seq: AtomicU64::new(0),
             screen: screen.to_string(),
+            input_log: None,
         })
     }
 
@@ -3403,5 +3490,274 @@ mod tests {
             r#""C:\Users\me\asm-daemon.exe""#
         );
         assert_eq!(shell_word("/x/a\"b"), "\"/x/a\\\"b\"");
+    }
+
+
+    // ---- copilots ----
+
+    /// `codex`, without needing Codex installed: a second agent to pair with.
+    struct FakeCodex;
+
+    impl crate::plugins::AgentPlugin for FakeCodex {
+        fn id(&self) -> &'static str {
+            "codex"
+        }
+        fn display_name(&self) -> &'static str {
+            "Fake Codex"
+        }
+        fn supported_platforms(&self) -> &'static [&'static str] {
+            &["linux", "macos", "windows"]
+        }
+        fn detect_binary(&self) -> Option<String> {
+            Some("fake-codex".into())
+        }
+        fn build_launch(&self, _ctx: &AgentContext) -> Result<crate::plugins::LaunchSpec> {
+            Ok(crate::plugins::LaunchSpec {
+                command: "fake-codex".into(),
+                args: vec![],
+                env: vec![],
+                requires_approval: false,
+            })
+        }
+    }
+
+    /// A manager whose registry has a shell, Claude and Codex, with the forum's
+    /// workspace registered.
+    fn pair_manager() -> (Arc<SessionManager>, Arc<MockBackend>, PathBuf, String) {
+        let backend = Arc::new(MockBackend::default());
+        let dir = std::env::temp_dir().join(format!("asm-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shell = PluginRegistry::with_builtins().get("shell").unwrap();
+        let manager = Arc::new(SessionManager::new(
+            Db::open(&dir.join("test.sqlite3")).unwrap(),
+            Arc::new(PluginRegistry::with_agents(vec![
+                shell,
+                Arc::new(FakeClaude),
+                Arc::new(FakeCodex),
+            ])),
+            backend.clone(),
+            dir.join("worktrees"),
+        ));
+        let root = forum_workspace(&manager, &dir).to_string_lossy().into_owned();
+        (manager, backend, dir, root)
+    }
+
+    fn with_copilot(root: &str, agent: &str) -> CreateSessionRequest {
+        CreateSessionRequest {
+            agent_plugin_id: "claude".into(),
+            cwd: root.into(),
+            workspace_id: Some("ws1".into()),
+            copilot: Some(CopilotSpec {
+                agent_plugin_id: agent.into(),
+                model: None,
+            }),
+            ..shell_req()
+        }
+    }
+
+    /// Start a Claude session with a Codex copilot; returns (main, copilot).
+    fn start_pair(manager: &Arc<SessionManager>, root: &str) -> (Session, Session) {
+        let main = manager.create_session(with_copilot(root, "codex")).unwrap();
+        let pair = manager.db.copilots_of(&main.id).unwrap().pop().unwrap();
+        let copilot = manager.get_session(&pair.copilot_id).unwrap().expect("launched at once");
+        (main, copilot)
+    }
+
+    fn typed_into(backend: &MockBackend, id: &str) -> Vec<String> {
+        backend
+            .inputs
+            .lock()
+            .iter()
+            .filter(|(to, _)| to == id)
+            .map(|(_, bytes)| String::from_utf8_lossy(bytes).into_owned())
+            .collect()
+    }
+
+    fn set_sig(manager: &SessionManager, id: &str, idle: bool, working: bool) {
+        let sigs = manager.interactions.lock();
+        let sig = sigs.get(id).expect("a live session has a signal");
+        sig.idle.store(idle, Ordering::Relaxed);
+        sig.working.store(working, Ordering::Relaxed);
+    }
+
+    #[tokio::test]
+    async fn a_session_can_start_with_a_copilot_that_reads_its_directory() {
+        let (manager, backend, dir, root) = pair_manager();
+        let (main, copilot) = start_pair(&manager, &root);
+        let pair = manager.db.copilot_seat(&copilot.id).unwrap().unwrap();
+        assert_eq!(pair.main_id, main.id);
+        assert_eq!(copilot.agent_plugin_id, "codex");
+        assert_eq!(copilot.workspace_id.as_deref(), Some("ws1"));
+
+        // It works in the main session's directory, sharing without owning it.
+        assert_eq!(copilot.working_directory, main.working_directory);
+        let inst = manager.db.get_instance_for_session(&copilot.id).unwrap().unwrap();
+        assert!(!inst.owns_worktree && !inst.owns_branch);
+
+        // The main agent is told about its copilot and where its reviews go…
+        let short = |id: &str| id[..8].to_string();
+        let main_note = main.args.iter().find(|a| a.contains("Workspace forum")).unwrap();
+        assert!(
+            main_note.contains(&format!("`codex copilot ({})` is this session's copilot", short(&copilot.id))),
+            "{main_note}"
+        );
+        assert!(main_note.contains(&format!("forum topic #{}", pair.thread_id)));
+        // …and the copilot about its role, with its editing taken away.
+        assert_eq!(&copilot.args[..2], ["--sandbox", "read-only"]);
+        let note = copilot.args.iter().find(|a| a.contains("Workspace forum")).unwrap();
+        assert!(note.contains(&format!("copilot of the session `claude ({})`", short(&main.id))));
+        assert!(note.contains("pilot`"));
+        // Both get the forum's environment.
+        let specs = backend.creates.lock().clone();
+        assert_eq!(specs.len(), 2);
+        assert_eq!(env_of(&specs[1].env, ENV_SESSION_ID), Some(copilot.id.as_str()));
+
+        // The pair's topic exists, opened by the copilot.
+        let (thread, posts) = manager
+            .db
+            .forum_thread("ws1", pair.thread_id, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(thread.title, format!("Copilot review: claude ({})", short(&main.id)));
+        assert_eq!(posts[0].author_label, format!("codex copilot ({})", short(&copilot.id)));
+
+        // A second copilot is refused while this one runs.
+        let again = manager.start_copilot(&main.id, CopilotSpec {
+            agent_plugin_id: "codex".into(),
+            model: None,
+        });
+        assert!(again.unwrap_err().to_string().contains("already has a copilot"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_copilot_request_that_cannot_work_starts_nothing() {
+        let (manager, backend, dir, root) = pair_manager();
+        // No workspace: no forum to review in.
+        let mut loose = with_copilot(&root, "codex");
+        loose.workspace_id = None;
+        let e = manager.create_session(loose).unwrap_err();
+        assert!(e.to_string().contains("needs a registered workspace"), "{e}");
+        // A shell takes no instructions.
+        let e = manager.create_session(with_copilot(&root, "shell")).unwrap_err();
+        assert!(e.to_string().contains("can't be a copilot"), "{e}");
+        assert!(backend.creates.lock().is_empty(), "the main session never started either");
+        assert!(manager.db.forum_threads("ws1", None).unwrap().is_empty(), "and no topic was left");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_copilot_is_asked_to_review_each_finished_turn_once_it_is_free() {
+        let (manager, backend, dir, root) = pair_manager();
+        let (main, copilot) = start_pair(&manager, &root);
+        let thread = manager.db.copilot_seat(&copilot.id).unwrap().unwrap().thread_id;
+        let t0 = now_millis();
+
+        // A turn ends while the copilot is busy: the request waits.
+        manager.copilot_turn_ended(&main.id);
+        set_sig(&manager, &copilot.id, false, true);
+        manager.copilot_tick(t0);
+        assert!(typed_into(&backend, &copilot.id).is_empty());
+        assert!(manager.copilot_defers_capture(&copilot.id), "no transcript of its own yet");
+
+        // Free: one request, then Enter on its own.
+        set_sig(&manager, &copilot.id, true, false);
+        manager.copilot_tick(t0 + 1_000);
+        let typed = typed_into(&backend, &copilot.id);
+        assert_eq!(typed.len(), 2, "{typed:?}");
+        assert!(typed[0].starts_with(&format!("[ASM] claude ({}) finished a turn", &main.id[..8])));
+        assert!(typed[0].contains(&format!("#{thread}")) && !typed[0].contains('\r'));
+        assert_eq!(typed[1], "\r");
+        assert!(typed_into(&backend, &main.id).is_empty(), "nothing is ever typed into the main agent");
+
+        // Owed nothing more, it is left alone.
+        manager.copilot_tick(t0 + 2_000);
+        assert_eq!(typed_into(&backend, &copilot.id).len(), 2);
+
+        // The user typing to the copilot holds the next request back.
+        manager.copilot_turn_ended(&main.id);
+        let typed_at = t0 + 10_000;
+        manager.interactions.lock()[&copilot.id]
+            .last_input_ms
+            .store(typed_at, Ordering::Relaxed);
+        manager.copilot_tick(typed_at + 3_000);
+        assert_eq!(typed_into(&backend, &copilot.id).len(), 2, "held while they type");
+        let grace = crate::copilot::USER_TYPING_GRACE.as_millis() as i64;
+        manager.copilot_tick(typed_at + grace);
+        assert_eq!(typed_into(&backend, &copilot.id).len(), 4, "delivered once they stop");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_long_turn_gets_a_checkpoint_review() {
+        let (manager, backend, dir, root) = pair_manager();
+        let (main, copilot) = start_pair(&manager, &root);
+        set_sig(&manager, &copilot.id, true, false);
+        set_sig(&manager, &main.id, false, true);
+        let t0 = now_millis();
+        let every = crate::copilot::CHECKPOINT_EVERY.as_millis() as i64;
+
+        manager.copilot_tick(t0);
+        manager.copilot_tick(t0 + every - 1_000);
+        assert!(typed_into(&backend, &copilot.id).is_empty(), "not yet");
+        manager.copilot_tick(t0 + every);
+        let typed = typed_into(&backend, &copilot.id);
+        assert_eq!(typed.len(), 2);
+        assert!(typed[0].contains("has been working for 10 minutes"), "{}", typed[0]);
+        // The clock restarts from that look.
+        manager.copilot_tick(t0 + every + 60_000);
+        assert_eq!(typed_into(&backend, &copilot.id).len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_copilot_ends_and_is_archived_with_its_session() {
+        let (manager, _backend, dir, root) = pair_manager();
+        let (main, copilot) = start_pair(&manager, &root);
+
+        manager.stop_session(&main.id, true).unwrap();
+        // The main session's monitor ends the copilot when it sees the exit.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let c = manager.get_session(&copilot.id).unwrap().unwrap();
+            if c.status.is_definitively_ended() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "copilot still {:?}", c.status);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // The pair's main session is now no copilot's: nothing to restart.
+        assert!(manager.current_copilot(&main.id).unwrap().is_none());
+
+        manager.archive_session(&main.id, false).unwrap();
+        let c = manager.get_session(&copilot.id).unwrap().unwrap();
+        assert_eq!(c.status, SessionStatus::Archived);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_relaunched_copilot_keeps_its_role_and_restrictions() {
+        let backend = fresh_holder();
+        let (manager, dir) = test_manager_booted(backend.clone(), rebooted());
+        let root = forum_workspace(&manager, &dir).to_string_lossy().into_owned();
+        for (id, agent) in [("main-1", "shell"), ("cop-1", "codex")] {
+            insert_with(&manager.db, id, agent, |s| {
+                s.workspace_id = Some("ws1".into());
+                s.working_directory = root.clone();
+            });
+            manager.db.set_boot_id(id, "boot-before").unwrap();
+        }
+        manager.db.insert_copilot("cop-1", "main-1", "codex", 5, 0).unwrap();
+
+        manager.startup_reconcile().unwrap();
+
+        let calls = backend.respawns.lock();
+        let Some((spec, _)) = calls.iter().find(|(s, _)| s.session_id == "cop-1") else {
+            return; // no `codex` on this host, so the copilot can't be relaunched here
+        };
+        assert_eq!(&spec.args[..2], ["--sandbox", "read-only"]);
+        assert!(spec.args.iter().any(|a| a.contains("copilot of the session `shell (main-1)`")));
+        drop(calls);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

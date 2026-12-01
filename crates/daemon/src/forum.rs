@@ -81,6 +81,14 @@ impl Author {
             label: format!("{agent} ({})", short_id(session_id)),
         }
     }
+
+    /// `codex copilot (ab12cd34)`: a copilot signs as one ([`crate::copilot`]).
+    pub fn copilot(session_id: &str, agent: &str) -> Author {
+        Author {
+            session_id: Some(session_id.into()),
+            label: crate::copilot::label(session_id, agent),
+        }
+    }
 }
 
 pub fn short_id(id: &str) -> &str {

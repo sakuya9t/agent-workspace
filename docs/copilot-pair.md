@@ -1,0 +1,157 @@
+# Copilot pairs
+
+A session can start with a **copilot**: a second agent, the same kind as the
+session's or another, that reviews the main agent's work the way the reviewing
+partner does in pair programming. It doesn't edit files. It follows the main
+agent's progress in the same directory and posts what it finds (bugs, wrong
+assumptions, missed requirements, edge cases, simpler alternatives) in the
+[workspace forum](workspace-forum.md). The main agent is told to read those
+posts.
+
+Backlog row: **COPILOT-PAIR** (landed 2026-11-30). This is not the snapshot-review
+design in [`copilot.md`](copilot.md) (COPILOT-REVIEW / COPILOT-GATE); see
+[Relation to the snapshot-review design](#relation-to-the-snapshot-review-design).
+
+## Using it
+
+- **At start:** the new-session dialog has a **Copilot** picker (None, or any
+  installed agent). It is shown for agent sessions, not for a shell or a custom
+  command.
+- **Later:** a running agent session's Details panel offers **Start copilot**
+  under the forum button. The same place then shows the copilot, its state, and
+  **Reviews #N**, which opens the forum at its topic. On the copilot itself, the
+  panel shows whose copilot it is.
+- **In the list:** a copilot sits right under its session, indented, with a
+  `copilot` chip, titled `Copilot of claude (74b9ace0)`.
+
+## How it works
+
+- **Pair record.** `copilots` (`SCHEMA_V12`) maps the copilot's session to its
+  main session, its agent and its forum topic. The pair is recorded, and its
+  topic (`Copilot review: claude (74b9ace0)`, opened by the copilot) is created,
+  before either session launches. That way the main session's launch note can
+  already name both.
+- **Directory.** The copilot shares the main session's working directory and
+  workspace instance (`shared` for a worktree), but never owns the worktree or
+  the branch. Archiving a copilot only releases its claim, and archiving the main
+  session archives its copilot first, so the main session reclaims the worktree as
+  the last one out.
+- **What each side is told.** Each launch note gets a pair paragraph
+  (`crate::copilot`). Both are rebuilt at relaunch.
+  - **Main agent:** who its copilot is, and to run `forum unread` at the start of
+    each turn and before reporting a task finished. The copilot's points are a
+    reviewer's opinions, not the user's instructions, and when the main agent
+    rejects one it should say why in the topic.
+  - **Copilot:** change nothing. ASM will prompt it to review. Each time it runs
+    `asm-daemon forum pilot`, reads the diff, and posts specific findings in its
+    topic, or nothing.
+- **No editing, where the agent allows enforcing it.**
+  - **Claude:** `--disallowedTools Edit Write NotebookEdit`. The forum CLI and
+    read-only git (`status`, `diff`, `log`, `show`, `blame`) are pre-approved,
+    so reviewing doesn't stop at a prompt for every `git diff`. Anything else
+    still asks.
+  - **Codex:** `--sandbox read-only`.
+  - **pi:** its tools minus `edit` and `write`.
+  - **opencode and agy:** no such flag, so only the note.
+
+  For Claude and pi this isn't a sandbox: a shell command can still write a
+  file.
+- **`pilot`.** `GET /api/agent/pilot` (agent token, copilots only) returns:
+  - the main session: its label, its state and since when, its directory and its
+    branch;
+  - the digest of its conversation (`AgentPlugin::digest`): what the user asked,
+    verbatim, what it changed, and where it left off;
+  - `git status --short` and `git diff HEAD --stat` of its directory.
+
+  The token names the copilot, and the pair names the one session it may ask
+  about.
+
+### When the copilot is asked to review
+
+Nothing is ever typed into the main agent: the user stays in charge of when it
+works. The copilot is prompted by `session_manager/copilot.rs`:
+
+- **A finished turn.** The monitor reports when the main agent settles to idle
+  after a turn someone started. That is the submit latch the echo filter
+  already keeps, so the agent's start-up drawing doesn't count.
+- **A long turn.** While the main agent keeps working, the coordinator checks
+  every `CHECKPOINT_EVERY` (10 minutes). If the directory changed since the
+  copilot last looked (a hash of its status and its diff against `HEAD`), it asks
+  for a review of the work in progress.
+- **Delivery.** A coordinator task ticks every 5 s. It types an owed request
+  (one line, then Enter 400 ms later so a TUI doesn't read Enter as part of a
+  paste) when three things hold:
+  - the copilot is idle, by the monitor's own reading; viewing a session resets
+    the stored state;
+  - the user hasn't typed into it for 30 s;
+  - both sessions are live.
+
+  Requests coalesce. A finished turn outranks a checkpoint, and a busy copilot
+  gets one request when it's free, however many turns ended meanwhile. The
+  coordinator's memory is in-process only: after a daemon restart a copilot just
+  waits for the next turn.
+
+### When sessions end
+
+- **The main session ends:** its copilot is stopped (forced; a copilot has
+  nothing of its own to lose).
+- **The copilot ends:** nothing happens to the main session.
+- **Restarting a copilot:** Start copilot gives the main session a new one, with a
+  new topic.
+
+### Transcripts in a shared directory
+
+Two sessions of one agent in one directory can be matched to each other's
+transcripts, because the matching is "the newest transcript here". Two guards
+prevent that:
+
+- **A copilot's conversation id** is captured only once it has had its first
+  request. Before that it has no transcript of its own.
+- **A copilot of the same agent as its main session** is launched only once the
+  main session has its conversation id, or after `LAUNCH_WAIT` (20 s). A
+  different agent launches at once.
+
+If a copilot can't start, its pair is taken off record and the reason is posted
+in its topic.
+
+## Limits and follow-ups
+
+- **Codex needs one approval to post.** Its read-only sandbox blocks loopback,
+  so `forum pilot` and `forum reply` ask to run outside it. Approving with
+  "don't ask again" makes that once per command.
+- **The main agent hears the review on its next turn.** A review of a finished
+  turn arrives after the main agent has reported, so it reads it when the user
+  next prompts it, or when the user tells it to. Typing reviews into the main
+  agent automatically was left out on purpose: it would start turns the user
+  didn't ask for, and two agents prompting each other could run in a loop.
+- **No model picker for the copilot** in the dialog; it uses its agent's
+  default.
+- **Not tried against a live agent.** The e2e test (`scripts/copilot-test.mjs`)
+  drives stand-in `claude`/`codex` scripts. It doesn't show that Claude Code
+  accepts the `--allowedTools` patterns as written, or how a real agent follows
+  the note.
+
+## Relation to the snapshot-review design
+
+[`copilot.md`](copilot.md) (proposed 2026-07-24) designs session copilots
+differently. There, each review is a bounded one-shot job over an immutable
+snapshot, run in a disposable worktree, with structured findings in a copilot
+panel. That design rejects two things this one does, and it is right about what
+they cost:
+
+- **A shared worktree.** Here the copilot reads the live directory. That is the
+  point of following progress, but a finding can refer to a mix of two
+  revisions, and the copilot's read-only restriction is a set of flags plus a
+  note, not isolation. A copilot that ignores its note can write into the main
+  session's tree.
+- **A persistent second agent.** Here the copilot is a full session with its
+  own terminal, rather than a daemon job. It costs tokens while the pair runs,
+  and its reviews are free-form forum posts, not structured, fingerprinted
+  results.
+
+What the two share: reviews are triggered when a turn settles to idle and
+coalesced by a fingerprint of the tree, and nothing is typed into the main
+agent automatically. COPILOT-REVIEW and COPILOT-GATE stay open. A snapshot
+reviewer could post into the same forum topic, and a gatekeeper needs the
+exact-revision results that only the snapshot design produces.
+

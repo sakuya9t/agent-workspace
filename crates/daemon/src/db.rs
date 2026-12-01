@@ -11,6 +11,8 @@ use crate::domain::{
     AttentionState, Device, Session, SessionStatus, SessionSummary, Workspace, WorkspaceInstance,
 };
 
+mod copilot;
+pub use copilot::CopilotPair;
 mod forum;
 
 /// Metadata store plus a handle to the high-volume terminal-event writer.
@@ -917,6 +919,11 @@ fn migrate(conn: &Connection) -> Result<()> {
         conn.pragma_update(None, "user_version", 11)?;
         tracing::info!("applied schema migration v11");
     }
+    if version < 12 {
+        conn.execute_batch(SCHEMA_V12)?;
+        conn.pragma_update(None, "user_version", 12)?;
+        tracing::info!("applied schema migration v12");
+    }
     Ok(())
 }
 
@@ -1136,6 +1143,21 @@ CREATE TABLE agent_tokens (
 );
 "#;
 
+/// v12: copilots ([`crate::copilot`]). One row per copilot session: the session
+/// it pairs with, and the forum topic its reviews go to. Rows are never
+/// cascaded from `sessions`, which keeps no foreign keys either; a pair whose
+/// sessions are archived stays on record, harmlessly, like their forum posts.
+const SCHEMA_V12: &str = r#"
+CREATE TABLE IF NOT EXISTS copilots (
+    session_id TEXT PRIMARY KEY,
+    main_session_id TEXT NOT NULL,
+    agent_plugin_id TEXT NOT NULL,
+    thread_id INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS copilots_by_main ON copilots(main_session_id);
+"#;
+
 /// Batches terminal events into transactions to keep write amplification low.
 fn event_writer_loop(mut conn: Connection, mut rx: UnboundedReceiver<EventMsg>) {
     // Block for the first event, then drain whatever else is queued.
@@ -1248,6 +1270,7 @@ mod tests {
                  DROP TABLE forum_posts;
                  DROP TABLE forum_reads;
                  DROP TABLE agent_tokens;
+                 DROP TABLE copilots;
                  PRAGMA user_version = 7;",
             )
             .unwrap();

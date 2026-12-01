@@ -19,6 +19,8 @@ interface Props {
   workspaceId: string;
   /** The session whose Details panel opened the forum, to mark its own posts. */
   sessionId: string;
+  /** Open at this topic rather than at the list (a copilot's reviews). */
+  initialThread?: number;
   onClose: () => void;
 }
 
@@ -33,11 +35,13 @@ const REFRESH_MS = 5000;
  * it through `asm-daemon forum`; this is the user's side of the same store,
  * where posts are written as `user`.
  */
-export function ForumModal({ target, workspaceId, sessionId, onClose }: Props) {
+export function ForumModal({ target, workspaceId, sessionId, initialThread, onClose }: Props) {
   const { t } = useTranslation();
   const qc = useQueryClient();
   const base = target.baseUrl;
-  const [pane, setPane] = useState<Pane>(null);
+  const [pane, setPane] = useState<Pane>(
+    initialThread != null ? { kind: "topic", id: initialThread } : null,
+  );
 
   // What was new when the forum opened stays marked while it is open, even
   // though opening it marks everything seen for the button's dot.

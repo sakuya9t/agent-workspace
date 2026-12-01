@@ -464,6 +464,17 @@
     "binary": "bin",
     "renamed": "{{from}} → {{to}}"
   },
+  "copilot": {
+    "label": "Copilot",
+    "none": "None",
+    "help": "A second agent that follows this one's work from the same directory without editing anything. ASM asks it to review each finished turn, and long turns as they go, and it posts what it finds in the workspace forum.",
+    "chip": "copilot",
+    "chipTitle": "A copilot: it reviews another session's work and posts in the workspace forum",
+    "of": "Copilot of",
+    "reviews": "Reviews #{{id}}",
+    "start": "Start copilot",
+    "starting": "Starting…"
+  },
   "forum": {
     "title": "Workspace forum",
     "button": "Forum",

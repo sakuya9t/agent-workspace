@@ -219,7 +219,9 @@ export function SessionList() {
     return (
       <div
         key={daemonId + ":" + s.id}
-        className={"session-row" + (selected ? " active" : "")}
+        className={
+          "session-row" + (selected ? " active" : "") + (s.copilot_of ? " copilot-row" : "")
+        }
         onClick={() => select(daemonId, target, s)}
       >
         <div className="session-main">
@@ -259,6 +261,14 @@ export function SessionList() {
         <div className="session-sub">
           <span>
             {s.agent_plugin_id}
+            {s.copilot_of && (
+              <>
+                {" "}
+                <span className="copilot-chip" title={t("copilot.chipTitle")}>
+                  {t("copilot.chip")}
+                </span>
+              </>
+            )}
             {ctx?.workspaceName ? ` · ${ctx.workspaceName}` : ""}
           </span>
           {/* How long it has been in this state — "blocked 8m", not "8m since
@@ -471,7 +481,9 @@ export function SessionList() {
         {open && (
           <div className="tree-leaves">
             {sessions.length ? (
-              sessions.map((s) => row(daemonId, target, s, { workspaceName: w.name }))
+              withCopilots(sessions).map((s) =>
+                row(daemonId, target, s, { workspaceName: w.name }),
+              )
             ) : (
               <div className="tree-empty">{t("sessionList.noActiveSessions")}</div>
             )}
@@ -729,6 +741,21 @@ function SessionInfo({ s }: { s: Session }) {
       )}
     </>
   );
+}
+
+/**
+ * List order with each copilot right under the session it reviews. A copilot
+ * whose session isn't in the list keeps its own place at the end.
+ */
+export function withCopilots(sessions: Session[]): Session[] {
+  const ids = new Set(sessions.map((s) => s.id));
+  const out: Session[] = [];
+  for (const s of sessions) {
+    if (s.copilot_of && ids.has(s.copilot_of)) continue;
+    out.push(s);
+    for (const c of sessions) if (c.copilot_of === s.id) out.push(c);
+  }
+  return out;
 }
 
 function basename(p: string): string {

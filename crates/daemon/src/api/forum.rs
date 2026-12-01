@@ -180,10 +180,18 @@ fn agent_context(
     Ok((session, ws))
 }
 
-fn me_json(session: &Session) -> Value {
+/// How `session` signs its posts: as a copilot when it is one.
+fn author_of(state: &AppState, session: &Session) -> Author {
+    match state.manager.db().copilot_seat(&session.id) {
+        Ok(Some(_)) => Author::copilot(&session.id, &session.agent_plugin_id),
+        _ => Author::session(&session.id, &session.agent_plugin_id),
+    }
+}
+
+fn me_json(state: &AppState, session: &Session) -> Value {
     json!({
         "session_id": session.id,
-        "label": Author::session(&session.id, &session.agent_plugin_id).label,
+        "label": author_of(state, session).label,
     })
 }
 
@@ -194,7 +202,7 @@ pub async fn agent_list(
     let (session, ws) = agent_context(&state, &caller)?;
     Ok(Json(json!({
         "workspace": workspace_json(&ws),
-        "me": me_json(&session),
+        "me": me_json(&state, &session),
         "threads": state.manager.db().forum_threads(&ws.id, Some(&session.id))?,
     })))
 }
@@ -215,7 +223,7 @@ pub async fn agent_unread(
         .collect();
     Ok(Json(json!({
         "workspace": workspace_json(&ws),
-        "me": me_json(&session),
+        "me": me_json(&state, &session),
         "threads": threads,
         "left": left,
         "topics": state.manager.db().forum_threads(&ws.id, None)?.len(),
@@ -234,7 +242,7 @@ pub async fn agent_read(
         .forum_thread(&ws.id, thread_id, Some(&session.id))?
         .ok_or_else(|| not_found("topic in this workspace's forum"))?;
     Ok(Json(
-        json!({ "me": me_json(&session), "thread": thread, "posts": posts }),
+        json!({ "me": me_json(&state, &session), "thread": thread, "posts": posts }),
     ))
 }
 
@@ -245,7 +253,7 @@ pub async fn agent_create_thread(
 ) -> Result<Json<Value>, AppError> {
     let (session, ws) = agent_context(&state, &caller)?;
     let (kind, title, text) = topic_parts(&body)?;
-    let author = Author::session(&session.id, &session.agent_plugin_id);
+    let author = author_of(&state, &session);
     let (thread, post) = state.manager.db().forum_create_thread(
         &ws.id,
         &author,
@@ -265,7 +273,7 @@ pub async fn agent_reply(
 ) -> Result<Json<Value>, AppError> {
     let (session, ws) = agent_context(&state, &caller)?;
     let (kind, text) = post_parts(&body)?;
-    let author = Author::session(&session.id, &session.agent_plugin_id);
+    let author = author_of(&state, &session);
     let (thread, post) = state
         .manager
         .db()
@@ -301,7 +309,8 @@ pub async fn agent_who(
                 let full = super::session_json(s, &state);
                 json!({
                     "session_id": s.id,
-                    "label": Author::session(&s.id, &s.agent_plugin_id).label,
+                    "label": author_of(&state, s).label,
+                    "copilot_of": full.get("copilot_of").cloned().unwrap_or(Value::Null),
                     "agent": s.agent_plugin_id,
                     "status": s.status.as_str(),
                     "attention": s.attention_state.as_str(),

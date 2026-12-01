@@ -18,6 +18,18 @@ type SessionTarget = { kind: "workspace"; id: string } | { kind: "path" };
  */
 export const FORKABLE_AGENTS = ["claude", "codex", "opencode", "pi", "agy"];
 
+/**
+ * The agents that can take part in a copilot pair, on either side: the ones the
+ * daemon can give instructions to and whose turns it can follow. Mirrors
+ * `crate::copilot::AGENTS`.
+ */
+export const COPILOT_AGENTS = FORKABLE_AGENTS;
+
+/** The agents on this host that could be a session's copilot. */
+export function copilotChoices(plugins: PluginInfo[] | undefined): PluginInfo[] {
+  return (plugins ?? []).filter((p) => p.available && COPILOT_AGENTS.includes(p.id));
+}
+
 /** Sentinel dropdown value that reveals the free-text model field. */
 const CUSTOM_MODEL = "__custom__";
 
@@ -56,6 +68,8 @@ export function NewSessionDialog() {
   const [wsPath, setWsPath] = useState("");
   const [picking, setPicking] = useState<null | "cwd" | "wsPath">(null);
   const [sameBranch, setSameBranch] = useState(false);
+  // "" = no copilot; otherwise the copilot's agent id.
+  const [copilotAgent, setCopilotAgent] = useState("");
 
   // Fork mode. A fork inherits the origin's place, so the dialog collapses to the
   // two choices a fork actually has: which agent, and same branch or a new one.
@@ -89,6 +103,7 @@ export function NewSessionDialog() {
     // one that can carry the whole conversation) and to a branch of its own,
     // which is the only choice that's safe while the origin is still running.
     setSameBranch(false);
+    setCopilotAgent("");
     if (forkSource) setPluginId(forkSource.agentPluginId);
   }, [show, presetDaemonId, presetWorkspaceId, forkSource]);
 
@@ -282,6 +297,7 @@ export function NewSessionDialog() {
         options: effectiveOptions,
         model: effModel,
         ...branchArgs,
+        ...(copilotOffered && copilotAgent ? { copilot: { agent_plugin_id: copilotAgent } } : {}),
       });
     },
     onSuccess: (session) => {
@@ -296,6 +312,10 @@ export function NewSessionDialog() {
 
   const selectedPlugin = plugins?.find((p) => p.id === pluginId);
   const isCustom = pluginId === "custom_command";
+  const copilots = copilotChoices(plugins);
+  // A copilot follows an agent's turns, so a shell or a custom command can't
+  // have one.
+  const copilotOffered = !isFork && COPILOT_AGENTS.includes(pluginId) && copilots.length > 0;
 
   const branchOk =
     !isolatedGit ||
@@ -409,6 +429,25 @@ export function NewSessionDialog() {
             {o.danger && <span className="danger-tag">{t("newSession.dangerous")}</span>}
           </label>
         ))}
+
+        {copilotOffered && (
+          <>
+            <label className="form-label">{t("copilot.label")}</label>
+            <select
+              className="input copilot-select"
+              value={copilotAgent}
+              onChange={(e) => setCopilotAgent(e.target.value)}
+            >
+              <option value="">{t("copilot.none")}</option>
+              {copilots.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.display_name}
+                </option>
+              ))}
+            </select>
+            <div className="dim small">{t("copilot.help")}</div>
+          </>
+        )}
 
         {isFork && (
           <>

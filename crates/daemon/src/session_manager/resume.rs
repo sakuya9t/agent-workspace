@@ -126,7 +126,7 @@ impl SessionManager {
         }
 
         let instance = self.db.get_instance_for_session(&sess.id)?;
-        let access = self.agent_access(&sess.id, sess.workspace_id.as_deref());
+        let access = self.agent_access(&sess.id, sess.workspace_id.as_deref(), plugin.id());
         workspace_instructions::apply(
             plugin.id(),
             &mut launch,
@@ -138,6 +138,7 @@ impl SessionManager {
                 .join(".instructions")
                 .join(format!("{}.md", sess.id)),
         )?;
+        launch.args.splice(0..0, access.restrict.iter().cloned());
 
         let LaunchSpec {
             command, args, env, ..

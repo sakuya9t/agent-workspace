@@ -58,6 +58,10 @@ export interface Session {
    * written summary. (Absent on old daemons.)
    */
   has_agent_conversation?: boolean;
+  /** Set when this session is a copilot: the session it reviews. */
+  copilot_of?: string | null;
+  /** For a copilot: the forum topic its reviews go to. */
+  copilot_thread?: number | null;
 }
 
 /** One numbered choice exposed by a live agent approval menu. */
@@ -357,6 +361,14 @@ export interface CreateSessionBody {
   /** Selected agent-option toggles (e.g. permission-skipping flags), keyed by option key. */
   options?: Record<string, boolean>;
   /** Model override; omit (or empty) to start with the agent's own default. */
+  model?: string;
+  /** Start a copilot beside the session: another agent that reviews its work. */
+  copilot?: CopilotBody;
+}
+
+export interface CopilotBody {
+  agent_plugin_id: string;
+  /** Model override; omit for the agent's own default. */
   model?: string;
 }
 
@@ -703,6 +715,12 @@ export const api = {
    * daemon may run an agent headlessly to write the handoff brief — so callers
    * should show progress rather than assume this returns promptly.
    */
+  /** Give a running session a copilot. */
+  startCopilot: (t: Target, id: string, body: CopilotBody) =>
+    req<{ copilot_id: string; thread_id: number }>(t, `/api/sessions/${id}/copilot`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   forkSession: (t: Target, id: string, body: ForkSessionBody) =>
     req<{ session: Session }>(t, `/api/sessions/${id}/fork`, {
       method: "POST",

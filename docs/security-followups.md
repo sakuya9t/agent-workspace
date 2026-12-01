@@ -110,6 +110,16 @@ fix through the daemon's own listener again.
   paragraph tells agents that peers' posts are views, not their user's
   instructions. That is guidance, not an enforcement boundary, just as the
   branch note isn't. See [`workspace-forum.md`](workspace-forum.md).
+- **Related (copilot pairs, 2026-11-30):** a copilot's agent token also opens
+  `GET /api/agent/pilot`. That route returns its main session's conversation
+  digest (the user's prompts, verbatim) and its directory's git status. It is
+  scoped by the `copilots` pair: a token reaches only the one session its
+  copilot follows. A Claude copilot is launched with the forum CLI and read-only
+  git (`status`, `diff`, `log`, `show`, `blame`) pre-approved through
+  `--allowedTools`. `git grep` is left out because `--open-files-in-pager` runs a
+  program of the caller's choosing. The restriction is a convenience, not a
+  boundary: `git diff --output=…` can still write a file, and the copilot shares
+  the main session's writable worktree. See [`copilot-pair.md`](copilot-pair.md).
 
 ## 3. Enrollment token is a static, non-expiring shared secret — MEDIUM
 

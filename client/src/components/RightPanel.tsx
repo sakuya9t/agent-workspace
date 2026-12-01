@@ -24,6 +24,7 @@ import { DiffModal, DiffMode } from "./DiffModal";
 import { CommitModal } from "./CommitModal";
 import { FileViewActions } from "./FileViewActions";
 import { ForumModal } from "./ForumModal";
+import { CopilotEntry } from "./CopilotEntry";
 import { ForumIcon } from "./icons";
 import { useForumSeen } from "../forumSeen";
 
@@ -200,6 +201,12 @@ export function RightPanel({ target, session, preparePrompt }: Props) {
   // forum refreshes itself faster.
   const workspaceId = session?.workspace_id ?? null;
   const [forumOpen, setForumOpen] = useState(false);
+  // The topic to open the forum at (a copilot's reviews), or null for its list.
+  const [forumTopic, setForumTopic] = useState<number | null>(null);
+  const openForum = (topic: number | null) => {
+    setForumTopic(topic);
+    setForumOpen(true);
+  };
   const { data: forum } = useQuery({
     queryKey: ["forum", base, workspaceId],
     queryFn: () => api.forum(target!, workspaceId!),
@@ -682,13 +689,13 @@ export function RightPanel({ target, session, preparePrompt }: Props) {
           <div className="forum-entry">
             <button
               className={"icon-btn forum-btn" + (forumHasNew ? " has-new" : "")}
-              onClick={() => setForumOpen(true)}
+              onClick={() => openForum(null)}
               title={t(forumHasNew ? "forum.buttonTitleNew" : "forum.buttonTitle")}
               aria-label={t(forumHasNew ? "forum.buttonTitleNew" : "forum.buttonTitle")}
             >
               <ForumIcon />
             </button>
-            <button className="forum-entry-label" onClick={() => setForumOpen(true)}>
+            <button className="forum-entry-label" onClick={() => openForum(null)}>
               {t("forum.button")}
               {forum && (
                 <span className="dim">
@@ -700,11 +707,15 @@ export function RightPanel({ target, session, preparePrompt }: Props) {
             </button>
           </div>
         )}
+        {workspaceId && target && (
+          <CopilotEntry target={target} session={session} onOpenTopic={openForum} />
+        )}
         {forumOpen && workspaceId && target && (
           <ForumModal
             target={target}
             workspaceId={workspaceId}
             sessionId={session.id}
+            initialThread={forumTopic ?? undefined}
             onClose={() => setForumOpen(false)}
           />
         )}
