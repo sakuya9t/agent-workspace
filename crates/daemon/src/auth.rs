@@ -42,6 +42,11 @@ pub enum ListenerKind {
     Tunnel,
 }
 
+/// Where a session process with no agent token in its environment asks for
+/// its own (see `SessionManager::claim_agent_access`). The one agent route
+/// that takes no token.
+pub const AGENT_CLAIM_ROUTE: &str = "/api/agent/claim";
+
 /// The single loopback-trust decision, computed once by [`require_auth`] and
 /// stamped on the request so loopback-only handlers (e.g. the enrollment-token
 /// endpoint) read it instead of re-deriving trust from the raw peer address.
@@ -74,6 +79,25 @@ pub async fn require_auth(State(state): State<AppState>, mut req: Request, next:
     let path = req.uri().path().to_string();
     if is_public(&path) {
         return next.run(req).await;
+    }
+
+    // A session process whose environment has no agent token asks for its
+    // own. It names its pid, so it must be on this host; the daemon then finds
+    // the session by the process's parents, never by anything the caller
+    // claims. Loopback callers already hold the whole client API, so this
+    // gives them nothing new.
+    if path == AGENT_CLAIM_ROUTE {
+        if trusted {
+            return next.run(req).await;
+        }
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "error": "unauthorized",
+                "hint": "a session's agent token can be claimed only from the daemon's own host"
+            })),
+        )
+            .into_response();
     }
 
     // The agent routes answer one session's own processes, and only to the

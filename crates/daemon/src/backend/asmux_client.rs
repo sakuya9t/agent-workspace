@@ -68,6 +68,8 @@ pub struct HolderSessionInfo {
     /// path; the current adopt seeds from cold history.
     #[allow(dead_code)]
     pub head_cursor: u64,
+    /// The session's root process (0 if the holder didn't say).
+    pub pid: u32,
 }
 
 /// The result of an `attach` attempt, distinguishing a recoverable ring gap.
@@ -738,6 +740,7 @@ fn record_to_info(rec: &wire::SessionRecordRef<'_>) -> Result<HolderSessionInfo>
         exit_code: rec.exit_code().unwrap_or(-1),
         exit_signal: rec.exit_signal().unwrap_or(0),
         head_cursor: rec.head_cursor().unwrap_or(0),
+        pid: u32::try_from(rec.pid().unwrap_or(0)).unwrap_or(0),
     })
 }
 

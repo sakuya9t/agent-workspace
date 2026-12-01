@@ -75,6 +75,9 @@ jobs:
           CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}
         run: node scripts/forum-test.mjs
 
+      - name: Test forum access for sessions started without a token
+        run: node scripts/forum-claim-test.mjs
+
       - name: Test copilots
         env:
           CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}

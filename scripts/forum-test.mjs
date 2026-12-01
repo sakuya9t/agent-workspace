@@ -96,8 +96,14 @@ async function main() {
 
   const bad = await runIn(a.id, `${cli} post --kind answer --title x --body y`);
   check("a bad post fails with the daemon's reason", bad.rc === 1 && /kind must be one of/.test(bad.out), bad.out.trim());
-  const outside = await runIn(a.id, `env -u ASM_AGENT_TOKEN ${cli} list`);
-  check("without the session's environment the CLI says why", outside.rc === 2 && /ASM_AGENT_TOKEN/.test(outside.out));
+  // A session process with no token (as one older than the forum has none)
+  // asks the daemon for its own; scripts/forum-claim-test.mjs covers the holder.
+  const stripped = await runIn(a.id, `env -u ASM_AGENT_TOKEN -u ASM_DAEMON_URL ${cli} list`);
+  check(
+    "without a token in its environment the CLI claims its session's",
+    stripped.rc === 0 && stripped.out.includes(`you are shell (${a.id.slice(0, 8)})`),
+    stripped.out.trim(),
+  );
 
   // ── the user's side ────────────────────────────────────────────────────────
   const chrome = await sb.startChrome();

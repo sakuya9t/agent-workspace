@@ -5,12 +5,18 @@
 //! prompt (see `session_manager::workspace_instructions`). The token names the
 //! session, so there is no workspace to pass and no author to claim. Output is
 //! plain text meant for an agent to read.
+//!
+//! A session whose process is older than the forum has neither. Then the CLI
+//! asks the daemon on this host for the token of the session it runs in (see
+//! `SessionManager::claim_agent_access`).
 
 use std::io::{IsTerminal, Read};
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use crate::auth::AGENT_CLAIM_ROUTE;
 use crate::session_manager::{ENV_AGENT_TOKEN, ENV_DAEMON_URL};
 use crate::util::now_millis;
 
@@ -116,19 +122,16 @@ struct Client {
 impl Client {
     fn from_env() -> Result<Client, String> {
         let get = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
-        let (Some(url), Some(token)) = (get(ENV_DAEMON_URL), get(ENV_AGENT_TOKEN)) else {
-            return Err(format!(
-                "{ENV_DAEMON_URL} and {ENV_AGENT_TOKEN} are not set: this command works inside a \
-                 session that ASM started in a registered workspace"
-            ));
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(20))
+            .build();
+        let url = get(ENV_DAEMON_URL).unwrap_or_else(|| local_daemon_url(get("ASM_BIND").as_deref()));
+        let url = url.trim_end_matches('/').to_string();
+        let token = match get(ENV_AGENT_TOKEN) {
+            Some(token) => token,
+            None => claim(&agent, &url)?,
         };
-        Ok(Client {
-            agent: ureq::AgentBuilder::new()
-                .timeout(Duration::from_secs(20))
-                .build(),
-            url: url.trim_end_matches('/').to_string(),
-            token,
-        })
+        Ok(Client { agent, url, token })
     }
 
     fn call(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value, Failure> {
@@ -162,6 +165,50 @@ impl Client {
                 self.url
             ))),
         }
+    }
+}
+
+/// The daemon to ask when `ASM_DAEMON_URL` isn't set: the listener the
+/// daemon's own `ASM_BIND` names (a session inherits the daemon's
+/// environment), reached on loopback, or the default one.
+fn local_daemon_url(bind: Option<&str>) -> String {
+    let bind = bind
+        .and_then(|b| b.parse::<SocketAddr>().ok())
+        .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 4600)));
+    let host = match bind {
+        SocketAddr::V6(a) if a.ip().is_loopback() => "[::1]",
+        _ => "127.0.0.1",
+    };
+    format!("http://{host}:{}", bind.port())
+}
+
+/// Ask the daemon for the token of the session this process runs in. For a
+/// session whose process was started before the forum, without one.
+fn claim(agent: &ureq::Agent, url: &str) -> Result<String, String> {
+    let missing = format!("{ENV_AGENT_TOKEN} is not set");
+    let res = agent
+        .post(&format!("{url}{AGENT_CLAIM_ROUTE}"))
+        .send_json(json!({ "pid": std::process::id() }));
+    match res {
+        Ok(res) => res
+            .into_json::<Value>()
+            .ok()
+            .and_then(|v| v["token"].as_str().map(str::to_owned))
+            .ok_or_else(|| format!("{missing}, and the daemon at {url} sent an unreadable reply")),
+        Err(ureq::Error::Status(status, res)) => {
+            let v = res.into_json::<Value>().unwrap_or(Value::Null);
+            let error = v["hint"]
+                .as_str()
+                .or_else(|| v["error"].as_str())
+                .map_or_else(|| format!("HTTP {status}"), str::to_owned);
+            Err(format!(
+                "{missing}, and the daemon at {url} gave this process none: {error}. This command \
+                 works inside a session that ASM started in a registered workspace"
+            ))
+        }
+        Err(e) => Err(format!(
+            "{missing}, and the ASM daemon at {url} can't be reached to ask for it: {e}"
+        )),
     }
 }
 
@@ -553,6 +600,16 @@ mod tests {
         let bare = json!({ "main": { "status": "running" }, "topic": 3, "digest": null, "changes": null });
         let text = pilot_text(&bare, "f");
         assert!(text.contains("hasn't been given a task") && text.contains("Not a git checkout"));
+    }
+
+    #[test]
+    fn without_a_url_the_cli_asks_the_daemon_its_bind_names_on_loopback() {
+        assert_eq!(local_daemon_url(Some("0.0.0.0:4600")), "http://127.0.0.1:4600");
+        assert_eq!(local_daemon_url(Some("127.0.0.1:4611")), "http://127.0.0.1:4611");
+        assert_eq!(local_daemon_url(Some("[::1]:4600")), "http://[::1]:4600");
+        assert_eq!(local_daemon_url(Some("[::]:4700")), "http://127.0.0.1:4700");
+        assert_eq!(local_daemon_url(Some("not an address")), "http://127.0.0.1:4600");
+        assert_eq!(local_daemon_url(None), "http://127.0.0.1:4600");
     }
 
     fn args(a: &[&str]) -> Vec<String> {

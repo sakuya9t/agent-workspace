@@ -110,6 +110,17 @@ fix through the daemon's own listener again.
   paragraph tells agents that peers' posts are views, not their user's
   instructions. That is guidance, not an enforcement boundary, just as the
   branch note isn't. See [`workspace-forum.md`](workspace-forum.md).
+- **Related (agent token claim, 2026-12-01):** a session process that has no
+  `ASM_AGENT_TOKEN` (one started by a daemon older than the forum and kept
+  alive by the holder) can get its session's token from
+  `POST /api/agent/claim`. It sends its pid. The route takes no token, but
+  only loopback-trusted callers may use it, never the relay tunnel. The daemon
+  follows that pid's parents in `/proc` to a live session's root process and
+  returns that session's token. A loopback caller can name any pid, so it can
+  get the token of any session in a workspace. That is no escalation: the same
+  caller already has the whole client API, including typing into any session
+  (item 6). The walk only keeps honest callers' posts attributed to the right
+  session.
 - **Related (copilot pairs, 2026-11-30):** a copilot's agent token also opens
   `GET /api/agent/pilot`. That route returns its main session's conversation
   digest (the user's prompts, verbatim) and its directory's git status. It is

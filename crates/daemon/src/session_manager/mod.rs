@@ -42,6 +42,7 @@ use crate::plugins::{attention, AgentContext, AgentPlugin, PluginRegistry};
 use crate::util::now_millis;
 use crate::workspace;
 
+mod agent_claim;
 mod copilot;
 mod fork;
 mod monitor;
@@ -49,6 +50,7 @@ mod resume;
 mod workspace_instructions;
 mod workspaces;
 
+pub use agent_claim::ClaimError;
 pub use copilot::CopilotSpec;
 use copilot::CopilotSeat;
 pub use fork::ForkRequest;
@@ -1629,6 +1631,7 @@ mod tests {
             alive,
             exit_code,
             exit_signal,
+            pid: 0,
         }
     }
 
@@ -3478,6 +3481,59 @@ mod tests {
         let s = manager.get_session("s-ws").unwrap().unwrap();
         assert!(!format!("{:?}", s.env).contains(&token), "not written back to the row");
         drop(calls);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A session the holder kept from before the forum has no token in its
+    /// environment. A process inside it gets the session's token by asking,
+    /// and only for the session it really runs in.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_process_in_a_session_without_a_token_claims_its_own() {
+        // This test's parent stands in for an old session's root process, so
+        // the test runs "inside" it. A child of the test is the root of a
+        // session outside any workspace.
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let backend = Arc::new(MockBackend {
+            keep_on_shutdown: true,
+            holder: vec![
+                HolderEntry {
+                    pid: std::os::unix::process::parent_id(),
+                    ..holder_entry("s-old", true, 0, 0)
+                },
+                HolderEntry {
+                    pid: child.id(),
+                    ..holder_entry("s-loose", true, 0, 0)
+                },
+            ],
+            adopt_ok: true,
+            ..Default::default()
+        });
+        let (manager, dir) = test_manager_with(backend);
+        let root = forum_workspace(&manager, &dir);
+        insert_with(&manager.db, "s-old", "claude", |s| {
+            s.workspace_id = Some("ws1".into());
+            s.working_directory = root.to_string_lossy().into_owned();
+        });
+        insert_running(&manager.db, "s-loose");
+        manager.startup_reconcile().unwrap();
+        assert!(manager.live_handle("s-old").is_some(), "adopted");
+
+        let claim = manager.claim_agent_access(std::process::id()).unwrap();
+        assert_eq!(claim.session_id, "s-old");
+        assert_eq!(
+            claim.token,
+            manager.db.agent_token("s-old", 0).unwrap(),
+            "minted on the first claim, and kept"
+        );
+        assert!(matches!(
+            manager.claim_agent_access(child.id()),
+            Err(ClaimError::NoWorkspace)
+        ));
+        assert!(matches!(manager.claim_agent_access(1), Err(ClaimError::NoSession)));
+
+        let _ = child.kill();
+        let _ = child.wait();
         let _ = std::fs::remove_dir_all(dir);
     }
 

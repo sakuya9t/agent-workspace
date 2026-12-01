@@ -110,6 +110,10 @@ pub struct HolderEntry {
     pub alive: bool,
     pub exit_code: i32,
     pub exit_signal: i32,
+    /// The session's root process, as the holder spawned it (0 if unknown).
+    /// Lets the daemon tell which session a process on this host belongs to
+    /// ([`crate::session_manager::SessionManager::claim_agent_access`]).
+    pub pid: u32,
 }
 
 /// How to end a live session's daemon-side stream during reconnect
@@ -615,6 +619,14 @@ pub trait BackendSession: Send + Sync {
     fn stop(&self) -> Result<()>;
     fn watch_status(&self) -> watch::Receiver<BackendStatus>;
     fn last_seq(&self) -> u64;
+
+    /// The session's root process, when this daemon spawned it in-process. A
+    /// holder-backed session reports `None`: its pid comes from
+    /// [`SessionBackend::holder_list`] instead, which stays right across
+    /// adopts.
+    fn pid(&self) -> Option<u32> {
+        None
+    }
 }
 
 #[cfg(test)]

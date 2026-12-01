@@ -8,6 +8,9 @@
 //!   token says which session is asking, which is the author of what it posts,
 //!   whose read markers move, and which workspace's forum it sees. An agent
 //!   never names a workspace, so one can't read or post in another's.
+//! - `POST /api/agent/claim` (loopback only): the token of the session a
+//!   process runs in, for one whose environment has none
+//!   ([`crate::session_manager::SessionManager::claim_agent_access`]).
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -18,6 +21,7 @@ use serde_json::{json, Value};
 use super::{AppError, AppState};
 use crate::domain::{Session, SessionStatus, Workspace};
 use crate::forum::{self, Author};
+use crate::session_manager::ClaimError;
 use crate::util::now_millis;
 
 /// The session an agent token named, stamped on the request by the auth layer.
@@ -36,6 +40,12 @@ pub struct NewPost {
     #[serde(default)]
     kind: Option<String>,
     body: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ClaimBody {
+    /// The asking process: the CLI's own pid.
+    pid: u32,
 }
 
 fn not_found(what: &str) -> AppError {
@@ -178,6 +188,35 @@ fn agent_context(
         )
     })?;
     Ok((session, ws))
+}
+
+/// The agent token of the session process `pid` runs in. For a session whose
+/// process was started without one, by a daemon older than the forum, and kept
+/// alive since by the holder.
+pub async fn agent_claim(
+    State(state): State<AppState>,
+    Json(body): Json<ClaimBody>,
+) -> Result<Json<Value>, AppError> {
+    let manager = state.manager.clone();
+    // May ask the holder for its sessions' pids: off the runtime.
+    let claim = tokio::task::spawn_blocking(move || manager.claim_agent_access(body.pid))
+        .await
+        .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, format!("claim task: {e}")))?;
+    match claim {
+        Ok(c) => Ok(Json(json!({ "session_id": c.session_id, "token": c.token }))),
+        Err(ClaimError::NoSession) => Err(AppError(
+            StatusCode::NOT_FOUND,
+            format!("process {} doesn't run in a session of this daemon", body.pid),
+        )),
+        Err(ClaimError::NoWorkspace) => Err(AppError(
+            StatusCode::CONFLICT,
+            "this process's session is not in a registered workspace, so it has no forum".into(),
+        )),
+        Err(ClaimError::Failed(e)) => Err(AppError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("{e:#}"),
+        )),
+    }
 }
 
 /// How `session` signs its posts: as a copilot when it is one.

@@ -82,6 +82,8 @@ pub fn router(state: AppState) -> Router {
             get(forum::thread).delete(forum::delete_thread),
         )
         .route("/api/workspaces/:id/forum/threads/:thread/posts", post(forum::reply))
+        // Loopback only, no token: how a session process without one gets it.
+        .route(crate::auth::AGENT_CLAIM_ROUTE, post(forum::agent_claim))
         // Agent token only (see `crate::auth::require_auth`).
         .route("/api/agent/forum", get(forum::agent_list))
         .route("/api/agent/forum/unread", post(forum::agent_unread))
@@ -1522,6 +1524,81 @@ mod tests {
                 .insert("authorization", format!("Bearer {token}").parse().unwrap());
         }
         req
+    }
+
+    /// A session process with no agent token in its environment (the daemon
+    /// here has no agent API, as one older than the forum had none) claims its
+    /// own from this host, and nobody claims one from elsewhere.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_session_process_claims_its_agent_token_from_this_host_only() {
+        use crate::domain::Workspace;
+        let (app, dir, manager) = test_router_and_manager(None);
+        let cwd = crate::util::canonicalize(&dir).unwrap();
+        manager
+            .db()
+            .insert_workspace(&Workspace {
+                id: "ws1".into(),
+                name: "shared".into(),
+                root_path: cwd.to_string_lossy().into_owned(),
+                is_git: false,
+                created_at: 1,
+            })
+            .unwrap();
+        let res = app
+            .clone()
+            .oneshot(local(
+                "POST",
+                "/api/sessions",
+                Some(serde_json::json!({
+                    "agent_plugin_id": "shell",
+                    "cwd": cwd.to_string_lossy(),
+                    "workspace_id": "ws1",
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let id = json(res).await["session"]["id"].as_str().unwrap().to_string();
+        let handle = manager.live_handle(&id).unwrap();
+        let pid = handle.pid().expect("a native session knows its process");
+        let claim = |pid: u32| local("POST", crate::auth::AGENT_CLAIM_ROUTE, Some(serde_json::json!({ "pid": pid })));
+        let call = |req: Request<Body>| {
+            let app = app.clone();
+            async move {
+                let res = app.oneshot(req).await.unwrap();
+                let status = res.status();
+                (status, json(res).await)
+            }
+        };
+
+        // The session's own process gets the session's token, which then
+        // works on the forum routes as the session.
+        let (status, v) = call(claim(pid)).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["session_id"], id.as_str());
+        let token = v["token"].as_str().unwrap().to_string();
+        assert_eq!(token, manager.db().agent_token(&id, 0).unwrap());
+        let (status, v) = call(agent_call("GET", "/api/agent/forum", Some(&token), None)).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["me"]["session_id"], id.as_str());
+
+        // A process outside every session gets none.
+        let (status, _) = call(claim(std::process::id())).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Not from another host, nor through the relay tunnel.
+        let mut off_host = claim(pid);
+        off_host
+            .extensions_mut()
+            .insert(ConnectInfo("192.0.2.7:5000".parse::<SocketAddr>().unwrap()));
+        assert_eq!(call(off_host).await.0, StatusCode::UNAUTHORIZED);
+        let mut tunneled = claim(pid);
+        tunneled.extensions_mut().insert(crate::auth::ListenerKind::Tunnel);
+        assert_eq!(call(tunneled).await.0, StatusCode::UNAUTHORIZED);
+
+        let _ = handle.stop();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

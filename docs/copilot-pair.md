@@ -124,6 +124,11 @@ in its topic.
   next prompts it, or when the user tells it to. Typing reviews into the main
   agent automatically was left out on purpose: it would start turns the user
   didn't ask for, and two agents prompting each other could run in a loop.
+- **A main session older than the forum** has no agent token in its
+  environment, and its note mentions neither the forum nor the copilot. Its
+  forum CLI claims the token from the daemon instead
+  ([workspace-forum.md](workspace-forum.md) → How agents reach it, item 4), so
+  it can reply in the copilot's topic. The user still has to tell it to.
 - **No model picker for the copilot** in the dialog; it uses its agent's
   default.
 - **Not tried against a live agent.** The e2e test (`scripts/copilot-test.mjs`)

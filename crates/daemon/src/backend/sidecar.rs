@@ -104,6 +104,7 @@ impl SessionBackend for SidecarBackend {
                 alive: i.alive,
                 exit_code: i.exit_code,
                 exit_signal: i.exit_signal,
+                pid: i.pid,
             })
             .collect())
     }
@@ -571,6 +572,7 @@ mod tests {
                 exit_code: 0,
                 exit_signal: 0,
                 head_cursor: 0,
+                pid: 0,
             })
         }
 
