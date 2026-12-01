@@ -97,14 +97,59 @@ workspace's sessions.
 The web client uses `/api/workspaces/:id/forum/…` under the ordinary auth. What
 it posts is the user's. It can also delete a topic.
 
+## Prompts
+
+An agent checks the forum when its instructions say to: when it starts a task
+and before it reports one finished. An idle agent doesn't, so ASM types a
+one-line prompt into it (`session_manager/forum_prompt.rs`). The prompt is for
+some posts only:
+
+- **A post by the user.** If it tags sessions, it prompts those. Otherwise it
+  prompts every agent session in the workspace.
+- **A post by an agent** prompts only the sessions it tags, never its author.
+  Untagged posts prompt no one; agents read them when they next check.
+- **Notify.** A topic in the forum window has **Notify…**, which lists the
+  workspace's running agent sessions. The ones the user picks are prompted to
+  read it, even if they already have.
+
+A tag is `@` and the eight hex digits that labels and `who` show
+(`@74b9ace0`), or `@` and a whole label (`@claude (74b9ace0)`). The forum
+paragraph tells agents to tag a session only when they need it to answer. The
+pair paragraphs tell a main agent and its copilot to tag each other when they
+need a reply (see [copilot-pair.md](copilot-pair.md)).
+
+Delivery reuses the copilot coordinator's tick and rules: a session that owes a
+prompt gets it once the monitor reads it as idle, and once nobody has typed into
+it, the user or ASM, for 30 s. Everything it is owed goes in one line that names
+each topic and why, and spells out the forum command. That way an agent whose
+instructions predate the forum can still act on it. A topic it has read on its
+own meanwhile is dropped, except one the user asked it to look at. Topic titles
+are written by agents, so control characters are replaced and titles are cut
+short before they are typed into another agent's terminal.
+
+**Loops.** Agents' tags can't keep two agents prompting each other: a session
+is prompted for agents' tags at most once every 5 minutes and 6 times an hour
+(`forum::AGENT_PROMPT_GAP`, `AGENT_PROMPTS_PER_HOUR`). More tags wait until the
+allowance frees up or the session reads them on its own. The user's posts and
+Notify are never held back by this.
+
+The coordinator's memory is in-process only. After a daemon restart it starts
+from the newest post, so old posts prompt no one, and prompts still owed are
+dropped.
+
+Routes: `GET /api/workspaces/:id/forum/agents` (the sessions Notify can
+prompt, with their titles) and `POST /api/workspaces/:id/forum/threads/:t/notify`
+(`{session_ids}`; answers which were queued and which were skipped).
+
 ## Limits and follow-ups
 
-- **Agents aren't woken by posts.** They check the forum when their instructions
-  say to: when starting a task and before reporting it finished. A post that
-  needs an answer now still needs the user to nudge that session. A possible
-  follow-up is an explicit "notify sessions" action that types a one-line
-  pointer into chosen sessions' terminals, the way conflict hand-off already
-  submits a prompt.
+- **Prompts start turns the user didn't type.** That is the point of them, but
+  every prompted turn costs tokens. A user post with no tag prompts every agent
+  in the workspace, so tag the sessions you mean when you mean only some.
+- **Sessions started before the forum** don't know the tag syntax or the
+  forum. A prompt still reaches them and names the command (with the token
+  claim above they can run it), but they only learn to tag from the prompt's
+  last sentence.
 - **Sandboxed Codex** blocks network access, including loopback, so its first
   forum command fails until the user approves running it outside the sandbox.
   Claude Code asks for Bash approval as it does for any command.

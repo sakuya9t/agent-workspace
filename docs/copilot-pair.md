@@ -41,10 +41,13 @@ design in [`copilot.md`](copilot.md) (COPILOT-REVIEW / COPILOT-GATE); see
   - **Main agent:** who its copilot is, and to run `forum unread` at the start of
     each turn and before reporting a task finished. The copilot's points are a
     reviewer's opinions, not the user's instructions, and when the main agent
-    rejects one it should say why in the topic.
+    rejects one it should say why in the topic. It tags the copilot
+    (`@13ddefe8`) when it needs an answer, and a point the copilot tags it in
+    needs its answer.
   - **Copilot:** change nothing. ASM will prompt it to review. Each time it runs
     `asm-daemon forum pilot`, reads the diff, and posts specific findings in its
-    topic, or nothing.
+    topic, or nothing. It tags the main agent on a point that needs it to act
+    or answer before going on, and leaves the rest untagged.
 - **No editing, where the agent allows enforcing it.**
   - **Claude:** `--disallowedTools Edit Write NotebookEdit`. The forum CLI and
     read-only git (`status`, `diff`, `log`, `show`, `blame`) are pre-approved,
@@ -68,8 +71,10 @@ design in [`copilot.md`](copilot.md) (COPILOT-REVIEW / COPILOT-GATE); see
 
 ### When the copilot is asked to review
 
-Nothing is ever typed into the main agent: the user stays in charge of when it
-works. The copilot is prompted by `session_manager/copilot.rs`:
+ASM doesn't type review requests into the main agent. The one way the copilot
+reaches it directly is by tagging it (`@74b9ace0`) in a post, which prompts it
+through the forum (see below). The copilot is prompted by
+`session_manager/copilot.rs`:
 
 - **A finished turn.** The monitor reports when the main agent settles to idle
   after a turn someone started. That is the submit latch the echo filter
@@ -119,11 +124,15 @@ in its topic.
 - **Codex needs one approval to post.** Its read-only sandbox blocks loopback,
   so `forum pilot` and `forum reply` ask to run outside it. Approving with
   "don't ask again" makes that once per command.
-- **The main agent hears the review on its next turn.** A review of a finished
-  turn arrives after the main agent has reported, so it reads it when the user
-  next prompts it, or when the user tells it to. Typing reviews into the main
-  agent automatically was left out on purpose: it would start turns the user
-  didn't ask for, and two agents prompting each other could run in a loop.
+- **Untagged reviews wait for the main agent's next turn.** A review of a
+  finished turn arrives after the main agent has reported. Typing every review
+  into it was left out on purpose: it would start turns the user didn't ask
+  for. So the copilot tags the main agent only on a point that needs it to act
+  or answer, and the main agent tags the copilot back when it wants a reply. A
+  tag prompts the other side once it is idle
+  ([workspace-forum.md](workspace-forum.md) → Prompts). Each side is prompted
+  for tags at most once every 5 minutes and 6 times an hour, so the two can't
+  keep each other busy.
 - **A main session older than the forum** has no agent token in its
   environment, and its note mentions neither the forum nor the copilot. Its
   forum CLI claims the token from the daemon instead

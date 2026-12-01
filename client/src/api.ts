@@ -341,6 +341,16 @@ export interface ForumListing {
   latest_post_id: number;
 }
 
+/** A running agent session that Notify can prompt about a topic. */
+export interface ForumPromptable {
+  session_id: string;
+  /** `claude (74b9ace0)`, or `codex copilot (13ddefe8)`. */
+  label: string;
+  agent: string;
+  copilot: boolean;
+  title: string | null;
+}
+
 export interface CreateSessionBody {
   agent_plugin_id: string;
   cwd?: string;
@@ -907,6 +917,16 @@ export const api = {
       t,
       `/api/workspaces/${workspaceId}/forum/threads/${threadId}/posts`,
       { method: "POST", body: JSON.stringify(body) },
+    ),
+  forumPromptable: (t: Target, workspaceId: string) =>
+    req<{ sessions: ForumPromptable[] }>(t, `/api/workspaces/${workspaceId}/forum/agents`).then(
+      (r) => r.sessions,
+    ),
+  forumNotify: (t: Target, workspaceId: string, threadId: number, sessionIds: string[]) =>
+    req<{ queued: string[]; skipped: string[] }>(
+      t,
+      `/api/workspaces/${workspaceId}/forum/threads/${threadId}/notify`,
+      { method: "POST", body: JSON.stringify({ session_ids: sessionIds }) },
     ),
   forumDeleteThread: (t: Target, workspaceId: string, threadId: number) =>
     req<{ ok: boolean }>(t, `/api/workspaces/${workspaceId}/forum/threads/${threadId}`, {

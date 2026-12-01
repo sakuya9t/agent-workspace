@@ -45,6 +45,7 @@ use crate::workspace;
 mod agent_claim;
 mod copilot;
 mod fork;
+mod forum_prompt;
 mod monitor;
 mod resume;
 mod workspace_instructions;
@@ -215,6 +216,8 @@ pub struct SessionManager {
     /// Per-copilot coordinator state, keyed by the copilot's session id (see
     /// `copilot.rs`).
     copilot_watch: Mutex<HashMap<String, copilot::Watch>>,
+    /// Forum posts owed to idle agents (see `forum_prompt.rs`).
+    forum_prompts: Mutex<forum_prompt::ForumPrompts>,
 }
 
 /// Where the daemon answers its agents, and the binary that talks to it.
@@ -262,6 +265,7 @@ impl SessionManager {
             boot: BootInfo::current().clone(),
             agent_api: Mutex::new(None),
             copilot_watch: Mutex::new(HashMap::new()),
+            forum_prompts: Mutex::new(Default::default()),
         }
     }
 
@@ -3634,6 +3638,218 @@ mod tests {
         let sig = sigs.get(id).expect("a live session has a signal");
         sig.idle.store(idle, Ordering::Relaxed);
         sig.working.store(working, Ordering::Relaxed);
+    }
+
+    /// An agent session in the forum workspace, idle at its prompt.
+    fn forum_agent(manager: &Arc<SessionManager>, root: &str, agent: &str) -> Session {
+        let s = manager
+            .create_session(CreateSessionRequest {
+                agent_plugin_id: agent.into(),
+                cwd: root.into(),
+                workspace_id: Some("ws1".into()),
+                ..shell_req()
+            })
+            .unwrap();
+        set_sig(manager, &s.id, true, false);
+        s
+    }
+
+    fn post(manager: &SessionManager, by: Option<&Session>, title: &str, body: &str) -> i64 {
+        let author = by.map_or_else(crate::forum::Author::user, |s| {
+            crate::forum::Author::session(&s.id, &s.agent_plugin_id)
+        });
+        let (thread, _) = manager
+            .db
+            .forum_create_thread("ws1", &author, "question", title, body, now_millis())
+            .unwrap();
+        thread.id
+    }
+
+    /// What was prompted into `id`: each line typed, without the Enter after it.
+    fn prompts(backend: &MockBackend, id: &str) -> Vec<String> {
+        let typed = typed_into(backend, id);
+        assert!(typed.iter().skip(1).step_by(2).all(|t| t == "\r"), "{typed:?}");
+        typed.into_iter().step_by(2).collect()
+    }
+
+    #[tokio::test]
+    async fn the_users_post_prompts_every_idle_agent_in_its_workspace() {
+        let (manager, backend, dir, root) = pair_manager();
+        let a = forum_agent(&manager, &root, "claude");
+        let b = forum_agent(&manager, &root, "codex");
+        let shell = forum_agent(&manager, &root, "shell");
+        let loose = manager
+            .create_session(CreateSessionRequest {
+                agent_plugin_id: "claude".into(),
+                cwd: root.clone(),
+                ..shell_req()
+            })
+            .unwrap();
+        set_sig(&manager, &loose.id, true, false);
+        // Posts from before the first look prompt no one: a restarted daemon
+        // doesn't replay the forum.
+        post(&manager, None, "Old news", "From before.");
+        let t0 = now_millis() + 60_000;
+        manager.forum_tick(t0);
+        assert!(backend.inputs.lock().is_empty());
+
+        let topic = post(&manager, None, "Training strategy", "What could we be overlooking?");
+        set_sig(&manager, &b.id, false, true);
+        manager.forum_tick(t0 + 5_000);
+        let got = prompts(&backend, &a.id);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(
+            got[0].starts_with(&format!(
+                "[ASM] Forum of workspace \"shared\": the user posted in #{topic} \"Training strategy\""
+            )),
+            "{}",
+            got[0]
+        );
+        assert!(got[0].contains("`\"/opt/asm dir/asm-daemon\" forum unread`"), "{}", got[0]);
+        assert!(prompts(&backend, &b.id).is_empty(), "busy: it waits");
+        assert!(typed_into(&backend, &shell.id).is_empty(), "a shell takes no prompts");
+        assert!(typed_into(&backend, &loose.id).is_empty(), "outside the workspace");
+
+        set_sig(&manager, &b.id, true, false);
+        manager.forum_tick(t0 + 10_000);
+        assert_eq!(prompts(&backend, &b.id).len(), 1, "free: its turn");
+        manager.forum_tick(t0 + 15_000);
+        assert_eq!(prompts(&backend, &a.id).len() + prompts(&backend, &b.id).len(), 2, "once each");
+
+        // A post by the user that tags a session is for that session only.
+        post(&manager, None, "Just you", &format!("{} can you check this?", crate::forum::tag(&b.id)));
+        manager.forum_tick(t0 + 60_000);
+        assert_eq!(prompts(&backend, &a.id).len(), 1);
+        assert_eq!(prompts(&backend, &b.id).len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_agents_post_prompts_only_the_sessions_it_tags_within_an_allowance() {
+        let (manager, backend, dir, root) = pair_manager();
+        let a = forum_agent(&manager, &root, "claude");
+        let b = forum_agent(&manager, &root, "claude");
+        let c = forum_agent(&manager, &root, "codex");
+        let t0 = now_millis() + 60_000;
+        manager.forum_tick(t0);
+        let tags = |ids: &[&Session]| {
+            ids.iter().map(|s| crate::forum::tag(&s.id)).collect::<Vec<_>>().join(" ")
+        };
+
+        // A tags B, and itself; C isn't tagged.
+        let topic = post(&manager, Some(&a), "Schema change", &format!("{} does this break you?", tags(&[&b, &a])));
+        manager.forum_tick(t0 + 1_000);
+        let got = prompts(&backend, &b.id);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].contains(&format!("claude ({}) tagged you in #{topic}", &a.id[..8])), "{}", got[0]);
+        assert!(typed_into(&backend, &a.id).is_empty() && typed_into(&backend, &c.id).is_empty());
+
+        // Tagged again a minute later: it waits out the gap between agents' prompts.
+        post(&manager, Some(&a), "Another", &tags(&[&b]));
+        manager.forum_tick(t0 + 61_000);
+        assert_eq!(prompts(&backend, &b.id).len(), 1, "too soon");
+        let gap = crate::forum::AGENT_PROMPT_GAP.as_millis() as i64;
+        manager.forum_tick(t0 + 1_000 + gap);
+        assert_eq!(prompts(&backend, &b.id).len(), 2, "after the gap");
+
+        // What it reads on its own isn't prompted.
+        post(&manager, Some(&c), "Read already", &tags(&[&b]));
+        manager.forum_tick(t0 + 2_000 + gap);
+        manager.db.forum_take_unread("ws1", &b.id, 40).unwrap();
+        manager.forum_tick(t0 + 1_000 + 2 * gap);
+        assert_eq!(prompts(&backend, &b.id).len(), 2, "it read the post itself");
+
+        // An hour holds a few such prompts, then they wait…
+        let mut now = t0 + 1_000 + 2 * gap;
+        for n in 0..crate::forum::AGENT_PROMPTS_PER_HOUR {
+            post(&manager, Some(&c), &format!("Ping {n}"), &tags(&[&b]));
+            now += gap;
+            manager.forum_tick(now);
+        }
+        let capped = prompts(&backend, &b.id).len();
+        assert!(capped < 2 + crate::forum::AGENT_PROMPTS_PER_HOUR, "the hour's allowance ran out");
+        // …but the user's post doesn't.
+        post(&manager, None, "From the user", &tags(&[&b]));
+        manager.forum_tick(now + 1_000);
+        let last = prompts(&backend, &b.id);
+        assert_eq!(last.len(), capped + 1);
+        assert!(last.last().unwrap().contains("the user posted in"), "{last:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn notify_prompts_the_chosen_sessions_even_about_what_they_read() {
+        let (manager, backend, dir, root) = pair_manager();
+        let a = forum_agent(&manager, &root, "claude");
+        let b = forum_agent(&manager, &root, "codex");
+        let shell = forum_agent(&manager, &root, "shell");
+        let t0 = now_millis() + 60_000;
+        manager.forum_tick(t0);
+        let topic = post(&manager, Some(&a), "Plan", "Untagged: nobody is prompted.");
+        manager.forum_tick(t0 + 1_000);
+        assert!(backend.inputs.lock().is_empty());
+        manager.db.forum_take_unread("ws1", &b.id, 40).unwrap();
+
+        let reachable: Vec<String> = manager
+            .forum_promptable("ws1")
+            .unwrap()
+            .into_iter()
+            .map(|p| p.session_id)
+            .collect();
+        assert!(reachable.contains(&a.id) && reachable.contains(&b.id) && !reachable.contains(&shell.id));
+
+        let out = manager
+            .forum_notify("ws1", topic, &[b.id.clone(), shell.id.clone(), "nope".into()])
+            .unwrap();
+        assert_eq!(out.queued, std::slice::from_ref(&b.id));
+        assert_eq!(out.skipped, [shell.id.clone(), "nope".to_string()]);
+        manager.forum_tick(t0 + 2_000);
+        let got = prompts(&backend, &b.id);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].contains(&format!("the user asks you to look at #{topic} \"Plan\"")), "{}", got[0]);
+        assert!(got[0].contains(&format!("(`read {topic}`)")), "{}", got[0]);
+        assert!(manager.forum_notify("ws1", 999, std::slice::from_ref(&b.id)).is_err(), "no such topic");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_copilot_and_its_main_session_prompt_each_other_by_tagging() {
+        let (manager, backend, dir, root) = pair_manager();
+        let (main, copilot) = start_pair(&manager, &root);
+        let thread = manager.db.copilot_seat(&copilot.id).unwrap().unwrap().thread_id;
+        set_sig(&manager, &main.id, true, false);
+        set_sig(&manager, &copilot.id, true, false);
+        let t0 = now_millis() + 60_000;
+        manager.forum_tick(t0);
+
+        // Both are told how to reach the other.
+        let note = |s: &Session| s.args.iter().find(|a| a.contains("Workspace forum")).cloned().unwrap();
+        assert!(note(&main).contains(&format!("Tag it (`@{}`)", &copilot.id[..8])));
+        assert!(note(&copilot).contains(&format!("tag it (`@{}`)", &main.id[..8])));
+
+        let author = |s: &Session| {
+            if s.id == copilot.id {
+                crate::forum::Author::copilot(&s.id, &s.agent_plugin_id)
+            } else {
+                crate::forum::Author::session(&s.id, &s.agent_plugin_id)
+            }
+        };
+        let reply = |by: &Session, body: String| {
+            manager
+                .db
+                .forum_reply("ws1", thread, &author(by), "thought", &body, now_millis())
+                .unwrap();
+        };
+        reply(&copilot, format!("@{} the parser drops the last line.", &main.id[..8]));
+        manager.forum_tick(t0 + 1_000);
+        let got = prompts(&backend, &main.id);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].contains(&format!("codex copilot ({}) tagged you in #{thread}", &copilot.id[..8])));
+
+        reply(&main, format!("Not a bug: see the test. @{}", &copilot.id[..8]));
+        manager.forum_tick(t0 + 2_000);
+        assert_eq!(prompts(&backend, &copilot.id).len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

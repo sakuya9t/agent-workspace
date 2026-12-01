@@ -43,6 +43,11 @@ pub struct NewPost {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct NotifyBody {
+    session_ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct ClaimBody {
     /// The asking process: the CLI's own pid.
     pid: u32,
@@ -162,6 +167,65 @@ pub async fn delete_thread(
         return Err(not_found("topic"));
     }
     Ok(Json(json!({ "ok": true })))
+}
+
+/// The sessions in this workspace that a forum prompt can reach: Notify's
+/// choices.
+pub async fn promptable(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, AppError> {
+    let ws = workspace(&state, &id)?;
+    // `session_json` reads agent transcripts for titles: off the runtime.
+    let sessions = tokio::task::spawn_blocking(move || {
+        let rows: Vec<Value> = state
+            .manager
+            .forum_promptable(&ws.id)?
+            .into_iter()
+            .map(|p| {
+                let title = state
+                    .manager
+                    .get_session(&p.session_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|s| super::session_json(&s, &state).get("title").cloned())
+                    .unwrap_or(Value::Null);
+                json!({
+                    "session_id": p.session_id,
+                    "label": p.label,
+                    "agent": p.agent,
+                    "copilot": p.copilot,
+                    "title": title,
+                })
+            })
+            .collect();
+        Ok::<_, anyhow::Error>(rows)
+    })
+    .await
+    .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, format!("forum task: {e}")))??;
+    Ok(Json(json!({ "sessions": sessions })))
+}
+
+/// Ask sessions to look at a topic: each is prompted once it is idle.
+pub async fn notify(
+    State(state): State<AppState>,
+    Path((id, thread_id)): Path<(String, i64)>,
+    Json(body): Json<NotifyBody>,
+) -> Result<Json<Value>, AppError> {
+    let ws = workspace(&state, &id)?;
+    if state.manager.db().forum_thread(&ws.id, thread_id, None)?.is_none() {
+        return Err(not_found("topic"));
+    }
+    if body.session_ids.is_empty() {
+        return Err(AppError(StatusCode::BAD_REQUEST, "name at least one session".into()));
+    }
+    let manager = state.manager.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        manager.forum_notify(&ws.id, thread_id, &body.session_ids)
+    })
+    .await
+    .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, format!("forum task: {e}")))??;
+    Ok(Json(json!(out)))
 }
 
 // ---------- agents ----------

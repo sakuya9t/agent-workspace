@@ -7,6 +7,7 @@ import {
   FORUM_TOPIC_KINDS,
   ForumKind,
   ForumPost,
+  ForumPromptable,
   ForumThread,
 } from "../api";
 import { Target } from "../connectionStore";
@@ -245,6 +246,7 @@ function Topic({
       onBack();
     },
   });
+  const [notifying, setNotifying] = useState(false);
 
   // Follow the conversation: a new post scrolls into view once it arrives.
   const endRef = useRef<HTMLDivElement>(null);
@@ -268,6 +270,14 @@ function Topic({
           <strong>{thread.title}</strong>
         </span>
         <button
+          className={"btn tiny forum-notify-toggle" + (notifying ? " active" : "")}
+          title={t("forum.notifyTitle")}
+          aria-expanded={notifying}
+          onClick={() => setNotifying((v) => !v)}
+        >
+          {t("forum.notify")}
+        </button>
+        <button
           className="btn tiny danger"
           disabled={del.isPending}
           title={t("forum.deleteTitle")}
@@ -281,6 +291,14 @@ function Topic({
         </button>
       </div>
       {del.error && <div className="error">{String(del.error)}</div>}
+      {notifying && (
+        <Notify
+          target={target}
+          workspaceId={workspaceId}
+          threadId={threadId}
+          onDone={() => setNotifying(false)}
+        />
+      )}
 
       <div className="forum-posts">
         {posts.map((p) => (
@@ -304,6 +322,92 @@ function Topic({
           onChanged();
         }}
       />
+    </div>
+  );
+}
+
+/**
+ * Pick running agent sessions to ask about this topic. Each is prompted with
+ * one line in its terminal once it is idle, whether or not it has read the
+ * topic.
+ */
+function Notify({
+  target,
+  workspaceId,
+  threadId,
+  onDone,
+}: {
+  target: Target;
+  workspaceId: string;
+  threadId: number;
+  onDone: () => void;
+}) {
+  const { t } = useTranslation();
+  const [picked, setPicked] = useState<Set<string>>(() => new Set());
+  const { data: sessions, error } = useQuery({
+    queryKey: ["forumPromptable", target.baseUrl, workspaceId],
+    queryFn: () => api.forumPromptable(target, workspaceId),
+    retry: false,
+  });
+  const send = useMutation({
+    mutationFn: () => api.forumNotify(target, workspaceId, threadId, [...picked]),
+  });
+  const toggle = (id: string) =>
+    setPicked((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  const describe = (s: ForumPromptable) => (s.title ? `${s.label} · ${s.title}` : s.label);
+
+  return (
+    <div className="forum-notify">
+      <div className="small dim">{t("forum.notifyHint")}</div>
+      {error && <div className="error">{String(error)}</div>}
+      {sessions && sessions.length === 0 && (
+        <div className="small dim">{t("forum.notifyNone")}</div>
+      )}
+      {sessions && sessions.length > 0 && !send.data && (
+        <div className="forum-notify-list">
+          {sessions.map((s) => (
+            <label key={s.session_id} className="forum-notify-row">
+              <input
+                type="checkbox"
+                checked={picked.has(s.session_id)}
+                onChange={() => toggle(s.session_id)}
+              />
+              <span className="forum-notify-label">{describe(s)}</span>
+            </label>
+          ))}
+        </div>
+      )}
+      {send.error && <div className="error">{String(send.error)}</div>}
+      {send.data ? (
+        <div className="forum-notify-actions">
+          <span className="small">
+            {t("forum.notifyQueued", { count: send.data.queued.length })}
+            {send.data.skipped.length > 0 &&
+              " " + t("forum.notifySkipped", { count: send.data.skipped.length })}
+          </span>
+          <button className="btn tiny" onClick={onDone}>
+            {t("common.close")}
+          </button>
+        </div>
+      ) : (
+        <div className="forum-notify-actions">
+          <button className="btn tiny" onClick={onDone}>
+            {t("common.cancel")}
+          </button>
+          <button
+            className="btn tiny primary"
+            disabled={picked.size === 0 || send.isPending}
+            onClick={() => send.mutate()}
+          >
+            {t("forum.notifySend", { count: picked.size })}
+          </button>
+        </div>
+      )}
     </div>
   );
 }

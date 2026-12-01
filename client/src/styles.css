@@ -4309,3 +4309,45 @@ body.col-resizing iframe {
 .copilot-error {
   flex-basis: 100%;
 }
+
+/* Notify: pick agent sessions to prompt about the open topic. */
+.forum-notify {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel-2);
+}
+.forum-notify-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+.forum-notify-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  min-width: 0;
+}
+.forum-notify-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.forum-notify-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.forum-notify-actions > .small {
+  flex: 1;
+}
+.forum-notify-toggle.active {
+  border-color: var(--accent);
+}

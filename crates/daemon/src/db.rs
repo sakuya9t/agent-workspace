@@ -14,6 +14,7 @@ use crate::domain::{
 
 mod copilot;
 pub use copilot::CopilotPair;
+pub use forum::PlacedPost;
 mod forum;
 
 /// Metadata store plus a handle to the high-volume terminal-event writer.

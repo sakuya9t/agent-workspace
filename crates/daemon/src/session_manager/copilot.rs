@@ -107,7 +107,8 @@ impl SessionManager {
     ) -> Result<CopilotPair> {
         let id = Uuid::new_v4().to_string();
         let now = now_millis();
-        let (title, body) = copilot::topic(&Author::session(main_id, main_agent).label);
+        let (title, body) =
+            copilot::topic(&Author::session(main_id, main_agent).label, &crate::forum::tag(&id));
         let (thread, _) = self.db.forum_create_thread(
             workspace_id,
             &Author::copilot(&id, copilot_agent),
@@ -302,7 +303,10 @@ impl SessionManager {
             };
             return (
                 Some(copilot::PairNote {
-                    role: copilot::PairRole::Copilot { main },
+                    role: copilot::PairRole::Copilot {
+                        main,
+                        tag: crate::forum::tag(&seat.main_id),
+                    },
                     thread: seat.thread_id,
                 }),
                 copilot::restriction_args(agent, forum_command),
@@ -313,6 +317,7 @@ impl SessionManager {
                 Some(copilot::PairNote {
                     role: copilot::PairRole::Main {
                         copilot: copilot::label(&pair.copilot_id, &pair.agent),
+                        tag: crate::forum::tag(&pair.copilot_id),
                     },
                     thread: pair.thread_id,
                 }),
@@ -426,8 +431,14 @@ impl SessionManager {
             loop {
                 tick.tick().await;
                 let manager = this.clone();
-                // Reads the database, runs git, and pauses before Enter.
-                let _ = tokio::task::spawn_blocking(move || manager.copilot_tick(now_millis())).await;
+                // Reads the database, runs git, and pauses before Enter. Forum
+                // prompts go second, so they see what a review request just
+                // typed and hold back.
+                let _ = tokio::task::spawn_blocking(move || {
+                    manager.copilot_tick(now_millis());
+                    manager.forum_tick(now_millis());
+                })
+                .await;
             }
         });
     }

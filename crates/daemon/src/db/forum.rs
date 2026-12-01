@@ -40,6 +40,14 @@ fn row_to_thread(row: &rusqlite::Row<'_>) -> rusqlite::Result<ForumThread> {
 /// A topic with some of its posts, oldest first.
 pub type ThreadPosts = (ForumThread, Vec<ForumPost>);
 
+/// A post with where it was written: what the forum prompter reads.
+#[derive(Debug, Clone)]
+pub struct PlacedPost {
+    pub workspace_id: String,
+    pub topic_title: String,
+    pub post: ForumPost,
+}
+
 const POST_COLUMNS: &str =
     "p.id, p.thread_id, p.kind, p.body, p.author_session_id, p.author_label, p.created_at";
 
@@ -134,6 +142,45 @@ impl Db {
             [workspace_id],
             |r| r.get(0),
         )?)
+    }
+
+    /// The id of the newest post in any workspace, 0 for none.
+    pub fn forum_max_post_id(&self) -> Result<i64> {
+        let conn = self.conn.lock();
+        Ok(conn.query_row("SELECT COALESCE(MAX(id), 0) FROM forum_posts", [], |r| r.get(0))?)
+    }
+
+    /// Up to `limit` posts newer than `after`, in any workspace, oldest first.
+    pub fn forum_posts_after(&self, after: i64, limit: usize) -> Result<Vec<PlacedPost>> {
+        let conn = self.conn.lock();
+        let sql = format!(
+            "SELECT {POST_COLUMNS}, p.workspace_id, t.title FROM forum_posts p
+             JOIN forum_threads t ON t.id = p.thread_id
+             WHERE p.id > ?1 ORDER BY p.id LIMIT ?2"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![after, limit as i64], |row| {
+            Ok(PlacedPost {
+                post: row_to_post(row)?,
+                workspace_id: row.get(7)?,
+                topic_title: row.get(8)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// The newest post of topic `thread_id` that `session_id` has read, 0 for
+    /// none.
+    pub fn forum_read_up_to(&self, session_id: &str, thread_id: i64) -> Result<i64> {
+        let conn = self.conn.lock();
+        Ok(conn
+            .query_row(
+                "SELECT last_read_post_id FROM forum_reads WHERE session_id = ?1 AND thread_id = ?2",
+                params![session_id, thread_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0))
     }
 
     /// One topic and all its posts, oldest first. With `reader`, the topic is

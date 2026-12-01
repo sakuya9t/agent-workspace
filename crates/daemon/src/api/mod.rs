@@ -82,6 +82,8 @@ pub fn router(state: AppState) -> Router {
             get(forum::thread).delete(forum::delete_thread),
         )
         .route("/api/workspaces/:id/forum/threads/:thread/posts", post(forum::reply))
+        .route("/api/workspaces/:id/forum/threads/:thread/notify", post(forum::notify))
+        .route("/api/workspaces/:id/forum/agents", get(forum::promptable))
         // Loopback only, no token: how a session process without one gets it.
         .route(crate::auth::AGENT_CLAIM_ROUTE, post(forum::agent_claim))
         // Agent token only (see `crate::auth::require_auth`).
