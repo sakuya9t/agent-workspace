@@ -6,6 +6,7 @@ use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use rusqlite::Connection;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio::sync::watch;
 
 use crate::domain::{
     AttentionState, Device, Session, SessionStatus, SessionSummary, Workspace, WorkspaceInstance,
@@ -20,6 +21,8 @@ use crate::domain::{
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
     events: EventSink,
+    /// Bumped by every write the session list shows (see [`Self::subscribe_changes`]).
+    changes: Arc<watch::Sender<u64>>,
 }
 
 /// A single terminal output event queued for persistence.
@@ -67,11 +70,26 @@ impl Db {
         Ok(Db {
             conn: Arc::new(Mutex::new(conn)),
             events: EventSink { tx },
+            changes: Arc::new(watch::channel(0).0),
         })
     }
 
     pub fn events(&self) -> EventSink {
         self.events.clone()
+    }
+
+    /// Wakes whenever something the session list shows has changed: a session
+    /// created, its status or attention state, its title or native id, its
+    /// workspace instance, or a workspace. A `watch`, so a burst of writes reads
+    /// as one change —
+    /// a subscriber re-fetches the list, it never needs each step. Activity that
+    /// leaves the state alone (output timestamps) deliberately does not fire.
+    pub fn subscribe_changes(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    fn touch(&self) {
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     // ---- session metadata ----
@@ -110,6 +128,7 @@ impl Db {
                 s.state_since,
             ],
         )?;
+        self.touch();
         Ok(())
     }
 
@@ -131,6 +150,9 @@ impl Db {
                )",
             rusqlite::params![id, native_id],
         )?;
+        if n > 0 {
+            self.touch();
+        }
         Ok(n > 0)
     }
 
@@ -162,6 +184,9 @@ impl Db {
             tx.execute("DELETE FROM session_titles WHERE session_id = ?1", [id])?;
         }
         tx.commit()?;
+        if n > 0 {
+            self.touch();
+        }
         Ok(n > 0)
     }
 
@@ -178,6 +203,7 @@ impl Db {
              SET title = excluded.title, updated_at = excluded.updated_at",
             rusqlite::params![id, title, updated_at],
         )?;
+        self.touch();
         Ok(())
     }
 
@@ -231,6 +257,7 @@ impl Db {
              WHERE id = ?1",
             rusqlite::params![id, status.as_str(), exit_code, updated_at],
         )?;
+        self.touch();
         Ok(())
     }
 
@@ -243,22 +270,37 @@ impl Db {
         attention_reason: Option<&str>,
     ) -> Result<()> {
         let conn = self.conn.lock();
-        conn.execute(
-            "UPDATE sessions
-             SET last_event_seq = ?2, last_activity_at = ?3, updated_at = ?3,
-                 attention_state = ?4, attention_reason = ?5,
-                 state_since = CASE WHEN state_kind = status || '/' || ?4
-                                    THEN state_since ELSE ?3 END,
-                 state_kind = status || '/' || ?4
-             WHERE id = ?1",
-            rusqlite::params![
-                id,
-                last_event_seq as i64,
-                last_activity_at,
-                attention.as_str(),
-                attention_reason,
-            ],
-        )?;
+        // This runs on every few hundred ms of output, so it only counts as a
+        // list change when the state actually moved — which is exactly when the
+        // CASE below restamps `state_since` to this write's time. (A previous
+        // move in the same millisecond reads as one more change: harmless.)
+        let moved = conn
+            .query_row(
+                "UPDATE sessions
+                 SET last_event_seq = ?2, last_activity_at = ?3, updated_at = ?3,
+                     attention_state = ?4, attention_reason = ?5,
+                     state_since = CASE WHEN state_kind = status || '/' || ?4
+                                        THEN state_since ELSE ?3 END,
+                     state_kind = status || '/' || ?4
+                 WHERE id = ?1
+                 RETURNING state_since = ?3",
+                rusqlite::params![
+                    id,
+                    last_event_seq as i64,
+                    last_activity_at,
+                    attention.as_str(),
+                    attention_reason,
+                ],
+                |r| r.get::<_, bool>(0),
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                e => Err(e),
+            })?;
+        if moved == Some(true) {
+            self.touch();
+        }
         Ok(())
     }
 
@@ -279,6 +321,7 @@ impl Db {
              WHERE id = ?1",
             rusqlite::params![id, attention.as_str(), reason, updated_at],
         )?;
+        self.touch();
         Ok(())
     }
 
@@ -293,11 +336,23 @@ impl Db {
     /// the original timestamp stands.
     pub fn clear_attention_for_view(&self, id: &str, updated_at: i64) -> Result<()> {
         let conn = self.conn.lock();
+        // Every terminal attach lands here, mostly with nothing to clear; only
+        // a badge that actually goes away is a change to the list.
+        let had_badge: bool = conn
+            .query_row(
+                "SELECT attention_state != 'none' FROM sessions WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
         conn.execute(
             "UPDATE sessions SET attention_state = 'none', attention_reason = NULL, updated_at = ?2
              WHERE id = ?1",
             rusqlite::params![id, updated_at],
         )?;
+        if had_badge {
+            self.touch();
+        }
         Ok(())
     }
 
@@ -425,6 +480,7 @@ impl Db {
              VALUES (?1,?2,?3,?4,?5)",
             rusqlite::params![w.id, w.name, w.root_path, w.is_git as i64, w.created_at],
         )?;
+        self.touch();
         Ok(())
     }
 
@@ -452,6 +508,9 @@ impl Db {
             "DELETE FROM workspaces WHERE id = ?1",
             rusqlite::params![id],
         )?;
+        if n > 0 {
+            self.touch();
+        }
         Ok(n > 0)
     }
 
@@ -461,6 +520,7 @@ impl Db {
             "UPDATE workspaces SET is_git = ?2 WHERE id = ?1",
             rusqlite::params![id, is_git as i64],
         )?;
+        self.touch();
         Ok(())
     }
 
@@ -486,6 +546,7 @@ impl Db {
                 i.owns_branch as i64,
             ],
         )?;
+        self.touch();
         Ok(())
     }
 
@@ -544,6 +605,7 @@ impl Db {
             "UPDATE workspace_instances SET status = ?2 WHERE id = ?1",
             rusqlite::params![id, status],
         )?;
+        self.touch();
         Ok(())
     }
 
@@ -771,6 +833,9 @@ impl Db {
              WHERE status IN ('starting','running')",
             rusqlite::params![now],
         )?;
+        if n > 0 {
+            self.touch();
+        }
         Ok(n)
     }
 }
@@ -1234,6 +1299,55 @@ mod tests {
             state_since: 1,
         })
         .unwrap();
+    }
+
+    /// The events socket turns these into "re-fetch the list" hints, so they
+    /// must fire on what the list shows — and stay quiet on the output stream,
+    /// which writes activity every few hundred ms without changing anything
+    /// the list would draw differently.
+    #[test]
+    fn list_visible_writes_signal_a_change_and_plain_activity_does_not() {
+        let (db, dir) = temp_db();
+        let mut rx = db.subscribe_changes();
+        let mut fired = || {
+            let changed = rx.has_changed().unwrap();
+            rx.borrow_and_update();
+            changed
+        };
+
+        seed_session(&db, "s1");
+        assert!(fired(), "a new session");
+
+        db.update_activity("s1", 1, 10, AttentionState::Activity, None).unwrap();
+        assert!(fired(), "none → working is a state change");
+        db.update_activity("s1", 2, 20, AttentionState::Activity, None).unwrap();
+        db.update_activity("s1", 3, 30, AttentionState::Activity, None).unwrap();
+        assert!(!fired(), "more output while still working changes nothing shown");
+        db.update_activity("s1", 4, 40, AttentionState::ApprovalNeeded, Some("y/n")).unwrap();
+        assert!(fired(), "working → blocked");
+        db.update_activity("missing", 1, 50, AttentionState::Idle, None).unwrap();
+        assert!(!fired(), "a write that matched no row");
+
+        db.set_attention("s1", AttentionState::Idle, None, 60).unwrap();
+        assert!(fired(), "attention set directly");
+        db.set_attention("s1", AttentionState::Idle, None, 65).unwrap();
+        fired();
+        db.clear_attention_for_view("s1", 70).unwrap();
+        assert!(fired(), "attention cleared by a view");
+        db.clear_attention_for_view("s1", 75).unwrap();
+        assert!(!fired(), "a view with no badge to clear (every terminal attach)");
+        db.update_status("s1", SessionStatus::Stopped, None, 80).unwrap();
+        assert!(fired(), "status");
+        db.set_session_title("s1", "named", 90).unwrap();
+        assert!(fired(), "title");
+        assert!(db.set_agent_session_id("s1", "native").unwrap());
+        assert!(fired(), "native conversation id");
+        assert!(!db.set_agent_session_id("s1", "other").unwrap());
+        assert!(!fired(), "a refused re-bind writes nothing");
+
+        db.set_size("s1", 30, 100, 100).unwrap();
+        assert!(!fired(), "terminal size is not on the list");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

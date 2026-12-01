@@ -9,6 +9,7 @@ use axum::response::Response;
 use futures::{SinkExt, StreamExt};
 use parking_lot::Mutex;
 use serde::Deserialize;
+use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::Notify;
 use tokio::time::{interval, MissedTickBehavior};
@@ -23,22 +24,27 @@ pub const CLOSE_SUPERSEDED: u16 = 4001;
 /// How often the daemon pings an attached client to prove the socket is still
 /// live. Browsers auto-answer pings with pongs, so a healthy client keeps its
 /// attachment fresh without any app-level cooperation.
-const PING_INTERVAL: Duration = Duration::from_secs(15);
+pub(super) const PING_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Release the attachment once this long passes with no frame at all from the
 /// client (not even a pong). Without it, a client that slept, backgrounded, or
 /// dropped its socket without a clean close leaves the session reading as
 /// "in use" until OS-level TCP keepalive reaps it — on the order of hours.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(40);
+pub(super) const IDLE_TIMEOUT: Duration = Duration::from_secs(40);
 
 /// Tracks the single live attacher per session (single-attacher with takeover):
 /// a new live attach supersedes the previous one, which is signalled to close.
 /// This mirrors the product rule "one session, one active client" at the
 /// daemon↔client boundary (asmux enforces the same at its own layer).
-#[derive(Default)]
+///
+/// It is also the source of the list's "in use" badge, so every change to the
+/// *set* of attached sessions is published on [`Self::subscribe`] — the events
+/// socket (`api/events.rs`) pushes it to clients the moment it happens instead
+/// of leaving them to notice on their next list poll.
 pub struct Attachments {
     map: Mutex<HashMap<String, Attach>>,
     next: AtomicU64,
+    changed: broadcast::Sender<()>,
 }
 
 struct Attach {
@@ -51,12 +57,30 @@ impl Attachments {
         Arc::new(Attachments {
             map: Mutex::new(HashMap::new()),
             next: AtomicU64::new(1),
+            // A subscriber only ever needs "it changed" — it re-reads the whole
+            // set — so a lagged receiver loses nothing and a small buffer is
+            // plenty.
+            changed: broadcast::channel(16).0,
         })
     }
 
     /// Is any client currently attached (live) to this session?
     pub fn is_attached(&self, session_id: &str) -> bool {
         self.map.lock().contains_key(session_id)
+    }
+
+    /// Every session a client is attached to right now.
+    pub fn attached_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.map.lock().keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
+    /// Fires whenever a session joins or leaves [`Self::attached_ids`]. A
+    /// takeover does not fire: the session stays attached, only the client
+    /// holding it changes.
+    pub fn subscribe(&self) -> broadcast::Receiver<()> {
+        self.changed.subscribe()
     }
 
     fn next_id(&self) -> u64 {
@@ -66,18 +90,31 @@ impl Attachments {
     /// Install `conn_id` as the sole attacher, returning the superseded one's
     /// cancel handle (to notify) if there was one.
     fn attach(&self, session_id: &str, conn_id: u64, cancel: Arc<Notify>) -> Option<Arc<Notify>> {
-        self.map
+        let prev = self
+            .map
             .lock()
             .insert(session_id.to_string(), Attach { conn_id, cancel })
-            .map(|a| a.cancel)
+            .map(|a| a.cancel);
+        if prev.is_none() {
+            let _ = self.changed.send(()); // no subscribers is fine
+        }
+        prev
     }
 
     /// Drop this connection's attachment iff it is still the current one (a
     /// later takeover by another connection must not be cleared by this one).
     fn release(&self, session_id: &str, conn_id: u64) {
-        let mut m = self.map.lock();
-        if m.get(session_id).map(|a| a.conn_id) == Some(conn_id) {
-            m.remove(session_id);
+        let released = {
+            let mut m = self.map.lock();
+            if m.get(session_id).map(|a| a.conn_id) == Some(conn_id) {
+                m.remove(session_id);
+                true
+            } else {
+                false
+            }
+        };
+        if released {
+            let _ = self.changed.send(());
         }
     }
 }
@@ -402,6 +439,33 @@ mod tests {
         // the first connection.
         superseded.notify_one();
         assert!(superseded.notified().now_or_never().is_some());
+    }
+
+    #[test]
+    fn publishes_changes_to_the_attached_set_but_not_takeovers() {
+        let attachments = Attachments::new();
+        let mut rx = attachments.subscribe();
+        let fired = |rx: &mut tokio::sync::broadcast::Receiver<()>| {
+            let mut n = 0;
+            while rx.try_recv().is_ok() {
+                n += 1;
+            }
+            n
+        };
+
+        attachments.attach("a", 1, Arc::new(Notify::new()));
+        assert_eq!(fired(&mut rx), 1, "a session became attached");
+        assert_eq!(attachments.attached_ids(), vec!["a".to_string()]);
+
+        attachments.attach("a", 2, Arc::new(Notify::new()));
+        assert_eq!(fired(&mut rx), 0, "a takeover leaves the set as it was");
+
+        attachments.release("a", 1);
+        assert_eq!(fired(&mut rx), 0, "a superseded client's late release changes nothing");
+
+        attachments.release("a", 2);
+        assert_eq!(fired(&mut rx), 1, "the session is no longer attached");
+        assert!(attachments.attached_ids().is_empty());
     }
 
     #[test]

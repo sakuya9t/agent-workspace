@@ -1,6 +1,17 @@
 import { keepPreviousData, useQueries } from "@tanstack/react-query";
 import { api, Health, PluginInfo, Session, Workspace } from "./api";
 import { DaemonConn, targetOf, useConnStore } from "./connectionStore";
+import { daemonQueryKey, useEventsStore } from "./useDaemonEvents";
+
+/** List poll for a daemon whose changes are not being pushed to us. */
+const POLL_MS = 1500;
+/**
+ * List poll while the daemon's events socket is open (useDaemonEvents). Pushes
+ * cover attachment, status, attention, titles and workspaces; this only
+ * catches what no push announces — an agent re-titling itself mid-run, the
+ * "last active" clock.
+ */
+const PUSHED_POLL_MS = 10_000;
 
 export interface DaemonBundle {
   health: Health;
@@ -22,9 +33,10 @@ export interface DaemonState {
  */
 export function useDaemonStates(): DaemonState[] {
   const daemons = useConnStore((s) => s.daemons);
+  const pushed = useEventsStore((s) => s.attached);
   const results = useQueries({
     queries: daemons.map((d) => ({
-      queryKey: ["daemon", d.id, d.baseUrl, d.token, d.relayKey ?? null],
+      queryKey: daemonQueryKey(d),
       queryFn: async (): Promise<DaemonBundle> => {
         const t = targetOf(d);
         const [health, sessions, workspaces] = await Promise.all([
@@ -36,7 +48,7 @@ export function useDaemonStates(): DaemonState[] {
       },
       // A disconnected host stays in the list but is not polled.
       enabled: d.connected,
-      refetchInterval: d.connected ? 1500 : (false as const),
+      refetchInterval: d.connected ? (pushed[d.id] ? PUSHED_POLL_MS : POLL_MS) : (false as const),
       // Keep polling while the tab is backgrounded — the tab alert (blinking
       // title + warning favicon, see useTabAlert) exists precisely to flag a
       // session that gets blocked while the user is browsing something else,
@@ -55,10 +67,32 @@ export function useDaemonStates(): DaemonState[] {
   });
   return daemons.map((d, i) => ({
     daemon: d,
-    data: results[i].data,
+    data: withAttached(results[i].data, pushed[d.id]),
     error: results[i].error,
     isLoading: results[i].isLoading,
   }));
+}
+
+const overlaid = new WeakMap<DaemonBundle, { ids: ReadonlySet<string>; out: DaemonBundle }>();
+
+/**
+ * The polled list with `attached` taken from the pushed set. The push is the
+ * fresher source: a poll that was already in flight when a client attached
+ * would otherwise put the stale value back. Memoized per (poll, push), so the
+ * many components reading this share one object until either changes.
+ */
+function withAttached(data: DaemonBundle | undefined, ids: ReadonlySet<string> | undefined) {
+  if (!data || !ids) return data;
+  const hit = overlaid.get(data);
+  if (hit && hit.ids === ids) return hit.out;
+  const out = {
+    ...data,
+    sessions: data.sessions.map((s) =>
+      !!s.attached === ids.has(s.id) ? s : { ...s, attached: ids.has(s.id) },
+    ),
+  };
+  overlaid.set(data, { ids, out });
+  return out;
 }
 
 /**

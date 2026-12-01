@@ -4,6 +4,7 @@ import { useUiStore } from "./store";
 import { useIsPhone } from "./useIsPhone";
 import { useActiveSession } from "./useActiveSession";
 import { useTabAlert } from "./useTabAlert";
+import { useDaemonEvents } from "./useDaemonEvents";
 import { DesktopShell } from "./components/DesktopShell";
 import { MobileShell } from "./components/MobileShell";
 import { NewSessionDialog } from "./components/NewSessionDialog";
@@ -23,6 +24,10 @@ export function App() {
   const { t } = useTranslation();
   const isPhone = useIsPhone();
   const deckMode = window.location.pathname.replace(/\/+$/, "").endsWith("/deck");
+
+  // One push socket per connected daemon, shared by every view (both shells
+  // and the deck): it is what keeps the session list current between polls.
+  useDaemonEvents();
 
   // Blink the tab title while any session is blocked and waiting on the user, so
   // it's noticeable even when this tab is in the background. Driven from the root

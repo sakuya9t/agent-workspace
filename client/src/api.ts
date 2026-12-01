@@ -1014,18 +1014,17 @@ export async function putUiServerConfig(body: ConfigUpdate): Promise<ConfigView>
 }
 
 /**
- * The session's terminal stream. `replayBytes` is this browser's replay budget
- * (terminalPrefs.ts): how much raw history the attach snapshot, or an ended
- * session's history frame, may carry. The daemon clamps it.
+ * A WebSocket URL on the daemon behind `t`. Preserves any path prefix (e.g.
+ * `/n/<node_id>` for a relayed daemon — dropping it would bypass the relay
+ * route), and carries the credentials as query params because browsers cannot
+ * set headers on a WebSocket.
  */
-export function streamUrl(t: Target, id: string, opts: { replayBytes?: number } = {}): string {
+function wsUrl(t: Target, path: string, extra: string[] = []): string {
   let base: string;
   if (t.baseUrl) {
     const u = new URL(t.baseUrl);
     const proto = u.protocol === "https:" ? "wss" : "ws";
-    // Preserve any path prefix (e.g. `/n/<node_id>` for a relayed daemon) —
-    // dropping it would bypass the relay route. Strip a trailing slash so we
-    // don't double it before `/api`.
+    // Strip a trailing slash so we don't double it before `/api`.
     const prefix = u.pathname.replace(/\/$/, "");
     base = `${proto}://${u.host}${prefix}`;
   } else {
@@ -1034,11 +1033,25 @@ export function streamUrl(t: Target, id: string, opts: { replayBytes?: number } 
   }
   const params: string[] = [];
   if (t.token) params.push(`access_token=${encodeURIComponent(t.token)}`);
-  // Browsers cannot set WS headers, so the relay key rides as a query param.
   if (t.relayKey) params.push(`relay_key=${encodeURIComponent(t.relayKey)}`);
-  if (opts.replayBytes) params.push(`replay=${Math.floor(opts.replayBytes)}`);
+  params.push(...extra);
   const query = params.length ? `?${params.join("&")}` : "";
-  return `${base}/api/sessions/${id}/stream${query}`;
+  return `${base}${path}${query}`;
+}
+
+/**
+ * The session's terminal stream. `replayBytes` is this browser's replay budget
+ * (terminalPrefs.ts): how much raw history the attach snapshot, or an ended
+ * session's history frame, may carry. The daemon clamps it.
+ */
+export function streamUrl(t: Target, id: string, opts: { replayBytes?: number } = {}): string {
+  const extra = opts.replayBytes ? [`replay=${Math.floor(opts.replayBytes)}`] : [];
+  return wsUrl(t, `/api/sessions/${id}/stream`, extra);
+}
+
+/** The daemon's session-list push channel (see useDaemonEvents.ts). */
+export function eventsUrl(t: Target): string {
+  return wsUrl(t, "/api/events");
 }
 
 /** One node the relay knows about (mirrors asm-relay's NodeEntry). */

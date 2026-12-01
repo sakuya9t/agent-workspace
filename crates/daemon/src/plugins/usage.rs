@@ -24,6 +24,7 @@ pub(crate) const SLACK_MS: i64 = 120_000;
 
 /// Inputs a plugin needs to locate its on-disk session transcript. Shared with
 /// [`super::conversation`], which renders the same file as Markdown.
+#[derive(Clone)]
 pub struct TranscriptContext {
     /// Working directory the session was launched in.
     pub cwd: PathBuf,
