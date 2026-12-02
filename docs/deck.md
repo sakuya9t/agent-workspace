@@ -51,3 +51,14 @@ particular agent renders approvals.
 Web keys expose stable `data-deck-action` values (`session:*`,
 `approval:option:*`, `page:*`, and summary/navigation actions). These are useful
 for automation and mirror the action names a hardware adapter should use.
+
+## Cardputer Zero
+
+`devices/cardputer-zero/` is a hardware controller built on this API for the
+M5Stack Cardputer Zero. That is a Pi CM0 handheld with a 320×170 LCD and a
+keyboard, running the vendor's APPLaunch launcher. Its list puts sessions that
+need you first, then working, then idle sessions (dimmed). The session screen
+shows `GET …/deck`, and digits `1`–`9` (or the cursor plus Enter) post
+`…/deck/respond`. It follows the list through `/api/events` instead of
+polling, because the full session list is large for a CM0. Install, keys and
+measurements: [`devices/cardputer-zero/README.md`](../devices/cardputer-zero/README.md).

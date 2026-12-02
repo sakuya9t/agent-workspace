@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=ASM Deck
+Exec=/usr/share/APPLaunch/bin/asm-deck
+Terminal=false
+Icon=share/images/asm-deck.png
+Type=Application
