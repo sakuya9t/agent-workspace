@@ -60,5 +60,7 @@ keyboard, running the vendor's APPLaunch launcher. Its list puts sessions that
 need you first, then working, then idle sessions (dimmed). The session screen
 shows `GET …/deck`, and digits `1`–`9` (or the cursor plus Enter) post
 `…/deck/respond`. It follows the list through `/api/events` instead of
-polling, because the full session list is large for a CM0. Install, keys and
-measurements: [`devices/cardputer-zero/README.md`](../devices/cardputer-zero/README.md).
+polling, because the full session list is large for a CM0. It logs in on the
+device itself: you type the daemon's `ip:port` and its enrollment token. Its
+header shows the device's battery. Install, login, keys and measurements:
+[`devices/cardputer-zero/README.md`](../devices/cardputer-zero/README.md).

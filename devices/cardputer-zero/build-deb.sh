@@ -8,7 +8,7 @@
 # /usr/share/APPLaunch, file names prefixed with the package name.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-VERSION="0.1.0"
+VERSION="0.2.0"
 OUT="${1:-$(mktemp -d)}"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT

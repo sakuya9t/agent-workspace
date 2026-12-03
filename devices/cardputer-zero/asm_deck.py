@@ -16,11 +16,15 @@ to option ids. It draws straight to the framebuffer (RGB565) and reads the
 keyboard through evdev, so it runs under the stock APPLaunch launcher with only
 the Python, Pillow and numpy the OS image already ships.
 
+Log in on the device: with no daemon configured (or after `L` in the list) it
+asks for the daemon's address (ip:port) and its enrollment token, enrolls, and
+keeps only the device token it gets back. From a shell instead:
+  asm_deck.py enroll ADDRESS ENROLLMENT_TOKEN|- [NAME]
+
 Config: ~/.config/asm-deck/config.json (override with ASM_DECK_CONFIG)
-  {"daemons": [{"name": "desktop", "url": "http://host:4600", "token": "..."}],
+  {"daemons": [{"name": "desktop", "url": "http://host:4600", "token": "...",
+                "server_id": "...", "device_id": "..."}],
    "sound": true}
-Enroll from the device itself:  asm_deck.py enroll URL ENROLLMENT_TOKEN|- [NAME]
-(devices/cardputer-zero/install.sh does this for you from the ASM host.)
 """
 
 import base64
@@ -75,9 +79,14 @@ STATE_LABEL = {
     "none": "quiet",
 }
 
+DEFAULT_PORT = 4600  # the daemon's own default, used when an address has none
+POWER_SUPPLY = "/sys/class/power_supply"
+BATTERY_READ_S = 20.0
+
 # Linux evdev key codes (linux/input-event-codes.h).
 KEY_ESC, KEY_BACKSPACE, KEY_ENTER, KEY_KPENTER, KEY_SPACE = 1, 14, 28, 96, 57
-KEY_Q, KEY_R, KEY_M, KEY_J, KEY_K = 16, 19, 50, 36, 37
+KEY_TAB, KEY_LEFTSHIFT, KEY_RIGHTSHIFT = 15, 42, 54
+KEY_Q, KEY_R, KEY_M, KEY_J, KEY_K, KEY_L = 16, 19, 50, 36, 37, 38
 KEY_F, KEY_X, KEY_Z, KEY_C = 33, 45, 44, 46
 KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT = 103, 108, 105, 106
 KEY_PAGEUP, KEY_PAGEDOWN = 104, 109
@@ -91,10 +100,69 @@ NAV = {
     KEY_RIGHT: "right", KEY_C: "right", KEY_PAGEDOWN: "right",
     KEY_ENTER: "enter", KEY_KPENTER: "enter", KEY_SPACE: "enter",
     KEY_ESC: "back", KEY_BACKSPACE: "back",
-    KEY_Q: "quit", KEY_R: "refresh", KEY_M: "mute",
+    KEY_Q: "quit", KEY_R: "refresh", KEY_M: "mute", KEY_L: "login",
 }
 # KEY_1..KEY_9 are 2..10.
 DIGITS = {code: code - 1 for code in range(2, 11)}
+
+# Text entry (the login screen). Letters, digits and punctuation by evdev code,
+# US layout, as any USB keyboard sends them.
+US_PLAIN, US_SHIFT = {}, {}
+for _first, _plain, _shifted in (
+    (2, "1234567890-=", "!@#$%^&*()_+"),
+    (16, "qwertyuiop[]", "QWERTYUIOP{}"),
+    (30, "asdfghjkl;'`", 'ASDFGHJKL:"~'),
+    (43, "\\zxcvbnm,./", "|ZXCVBNM<>?"),
+):
+    for _i, (_p, _s) in enumerate(zip(_plain, _shifted)):
+        US_PLAIN[_first + _i], US_SHIFT[_first + _i] = _p, _s
+
+# The built-in keyboard (tca8418) sends every symbol as its own key code, some
+# of them the codes a USB keyboard uses for other keys (26 is "!", not "["; 52
+# is "*", not "."). The launcher reads them from this file and falls back to
+# the same table built in (cp0_keyboard_keymap.c); so does this app.
+CARDPUTER_KEYMAP = "/usr/share/keymaps/tca8418_keypad_m5stack_keymap.map"
+KEYSYM_CHARS = {
+    "exclam": "!", "at": "@", "numbersign": "#", "dollar": "$", "percent": "%",
+    "asciicircum": "^", "ampersand": "&", "asterisk": "*", "parenleft": "(",
+    "parenright": ")", "asciitilde": "~", "grave": "`", "underscore": "_",
+    "minus": "-", "plus": "+", "equal": "=", "bracketleft": "[",
+    "bracketright": "]", "braceleft": "{", "braceright": "}", "semicolon": ";",
+    "colon": ":", "apostrophe": "'", "quotedbl": '"', "less": "<", "greater": ">",
+    "backslash": "\\", "bar": "|", "comma": ",", "period": ".", "slash": "/",
+    "question": "?",
+}
+CARDPUTER_SYMBOLS = {
+    26: "!", 27: "@", 39: "#", 40: "$", 41: "%", 43: "^", 51: "&", 52: "*",
+    53: "(", 94: ")", 55: "~", 69: "`", 70: "_", 71: "-", 72: "+", 73: "=",
+    74: "[", 75: "]", 76: "{", 77: "}", 79: ";", 80: ":", 81: "'", 82: '"',
+    83: "<", 85: ">", 86: "\\", 89: "|", 90: ",", 91: ".", 92: "/", 93: "?",
+}
+
+
+def load_cardputer_symbols(path=CARDPUTER_KEYMAP):
+    """The device's symbol table (`keycode N = keysym` lines), else the built-in
+    one. As in the launcher, a readable file replaces the built-in table."""
+    try:
+        with open(path) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return dict(CARDPUTER_SYMBOLS)
+    table = {}
+    for line in lines:
+        parts = line.split("#", 1)[0].split()
+        if len(parts) == 4 and parts[0] == "keycode" and parts[2] == "=" and parts[1].isdigit():
+            char = KEYSYM_CHARS.get(parts[3])
+            if char:
+                table[int(parts[1])] = char
+    return table or dict(CARDPUTER_SYMBOLS)
+
+
+def key_char(code, shift, builtin, symbols):
+    """The character a key types, or None."""
+    if builtin and code in symbols:
+        return symbols[code]
+    return (US_SHIFT if shift else US_PLAIN).get(code)
 
 LIST_GAP_S = 1.5  # at most one list fetch per this many seconds per daemon
 POLL_S = 30.0  # refetch even without a push hint, in case one was missed
@@ -131,11 +199,88 @@ def save_config(cfg):
     os.replace(tmp, CONFIG_PATH)
 
 
-def enroll(url, enrollment_token, name):
-    """Exchange the daemon's enrollment token for a device token and save it.
-    Keeps a saved token that still works, so re-running an install does not
-    pile up device records on the daemon. A token of "-" is read from stdin."""
-    url = url.rstrip("/")
+class LoginError(Exception):
+    pass
+
+
+def parse_address(text):
+    """"ip:port" (or a host, or an http(s) URL) as the daemon's base URL. A
+    missing port is the daemon's default, 4600."""
+    text = text.strip()
+    if not text:
+        raise LoginError("Enter the daemon's address, e.g. 192.168.1.20:4600")
+    u = urlsplit(text if "://" in text else "http://" + text)
+    try:
+        port = u.port
+    except ValueError:
+        raise LoginError(f"Bad port in {text}") from None
+    if u.scheme not in ("http", "https") or not u.hostname or u.username:
+        raise LoginError(f"Not an address: {text}")
+    if u.path not in ("", "/") or u.query or u.fragment:
+        raise LoginError("Only the address and port, no path")
+    host = f"[{u.hostname}]" if ":" in u.hostname else u.hostname
+    return f"{u.scheme}://{host}:{port or DEFAULT_PORT}"
+
+
+def display_address(url):
+    """The base URL as typed on the login screen: ip:port for plain http."""
+    return url[len("http://"):] if url.startswith("http://") else url
+
+
+def enroll_device(url, enrollment_token, name, cfg, replace=False):
+    """Trade the daemon's enrollment token for a device token, save it in cfg
+    and return the new entry. Only the device token is kept.
+
+    replace=True makes it the only daemon (the login screen); otherwise it
+    replaces the entries for the same daemon and keeps the rest. Logging in to
+    the same daemon again revokes this device's previous record there, so a
+    re-login does not leave a stale device behind."""
+    where = display_address(url)
+    try:
+        with urllib.request.urlopen(url + "/health", timeout=6) as r:
+            r.read()
+    except urllib.error.HTTPError:
+        pass  # something answered; the enroll call says what it thinks
+    except (OSError, ValueError) as e:
+        raise LoginError(f"Can't reach {where}: {short_error(e)}") from None
+    body = json.dumps(
+        {"enrollment_token": enrollment_token.strip(), "device_name": socket.gethostname()}
+    ).encode()
+    req = urllib.request.Request(
+        url + "/api/auth/enroll", data=body, headers={"Content-Type": "application/json"}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            reply = json.load(r)
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            raise LoginError("Wrong enrollment token") from None
+        raise LoginError(f"{where} answered HTTP {e.code}") from None
+    except (OSError, ValueError) as e:
+        raise LoginError(f"Can't reach {where}: {short_error(e)}") from None
+    token, server = reply["device_token"], reply.get("server_id")
+
+    def same_daemon(d):
+        return d.get("url", "").rstrip("/") == url or (server and d.get("server_id") == server)
+
+    for d in cfg["daemons"]:
+        if server and d.get("server_id") == server and d.get("device_id") and d.get("device_id") != reply.get("device_id"):
+            try:
+                http_json(url, token, "POST", f"/api/auth/devices/{d['device_id']}/revoke", timeout=5)
+            except (HttpError, OSError, ValueError):
+                pass  # best effort: an old record only clutters the device list
+    entry = {"name": name, "url": url, "token": token, "server_id": server, "device_id": reply.get("device_id")}
+    kept = [] if replace else [d for d in cfg["daemons"] if not same_daemon(d)]
+    cfg["daemons"] = kept + [entry]
+    save_config(cfg)
+    return entry
+
+
+def enroll(address, enrollment_token, name):
+    """The `enroll` command. Keeps a saved token that still works, so re-running
+    an install does not pile up device records on the daemon. A token of "-" is
+    read from stdin."""
+    url = parse_address(address)
     cfg = load_config()
     for d in cfg["daemons"]:
         if d.get("url", "").rstrip("/") == url and d.get("token"):
@@ -144,25 +289,17 @@ def enroll(url, enrollment_token, name):
             except HttpError as e:
                 if e.status != 401:
                     raise
+            except (OSError, ValueError):
+                pass  # unreachable: enroll_device says so
             else:
-                d["name"] = name
+                d["name"] = name or d.get("name")
                 save_config(cfg)
-                print(f"already enrolled with {url}; kept the saved token")
+                print(f"already enrolled with {display_address(url)}; kept the saved token")
                 return
     if enrollment_token == "-":
         enrollment_token = sys.stdin.readline().strip()
-    body = json.dumps(
-        {"enrollment_token": enrollment_token, "device_name": socket.gethostname()}
-    ).encode()
-    req = urllib.request.Request(
-        url + "/api/auth/enroll", data=body, headers={"Content-Type": "application/json"}
-    )
-    with urllib.request.urlopen(req, timeout=10) as r:
-        reply = json.load(r)
-    cfg["daemons"] = [d for d in cfg["daemons"] if d.get("url", "").rstrip("/") != url]
-    cfg["daemons"].append({"name": name, "url": url, "token": reply["device_token"]})
-    save_config(cfg)
-    print(f"enrolled as device {reply['device_id']}; saved {CONFIG_PATH}")
+    entry = enroll_device(url, enrollment_token, name or urlsplit(url).hostname, cfg)
+    print(f"enrolled as device {entry['device_id']}; saved {CONFIG_PATH}")
 
 
 # --------------------------------------------------------------------------
@@ -314,6 +451,12 @@ class Daemon(threading.Thread):
         self.error = "connecting"
         self.loaded = False
         self.refetch = threading.Event()
+        self.stopped = threading.Event()
+
+    def stop(self):
+        """Let the thread wind down (after a login replaced this daemon). It
+        may finish a request in flight, but it reports nothing more."""
+        self.stopped.set()
 
     def call(self, method, path, body=None, timeout=10):
         return http_json(self.base, self.token, method, path, body, timeout)
@@ -324,12 +467,16 @@ class Daemon(threading.Thread):
         if any(s.get("workspace_id") not in self.workspaces for s in live):
             ws = self.call("GET", "/api/workspaces")["workspaces"]
             self.workspaces = {w["id"]: w["name"] for w in ws}
+        if self.stopped.is_set():
+            return
         with self.lock:
             self.sessions = live
             self.online, self.error, self.loaded = True, "", True
         self.wake()
 
     def set_offline(self, error):
+        if self.stopped.is_set():
+            return
         with self.lock:
             changed = self.online or self.error != error
             self.online, self.error = False, error
@@ -338,7 +485,7 @@ class Daemon(threading.Thread):
 
     def run(self):
         backoff = 2.0
-        while True:
+        while not self.stopped.is_set():
             ws = None
             try:
                 self.fetch()
@@ -360,7 +507,7 @@ class Daemon(threading.Thread):
             finally:
                 if ws:
                     ws.close()
-            time.sleep(backoff)
+            self.stopped.wait(backoff)
             backoff = min(backoff * 2, 30.0)
 
     def listen(self, ws):
@@ -370,7 +517,7 @@ class Daemon(threading.Thread):
         poll = POLL_S if ws else 3.0
         if ws:
             ws.sock.settimeout(0.5)
-        while True:
+        while not self.stopped.is_set():
             if ws:
                 try:
                     frame = json.loads(ws.recv_text())
@@ -401,6 +548,10 @@ def short_error(e):
         return "connection refused"
     if isinstance(e, (socket.timeout, TimeoutError)):
         return "timed out"
+    if isinstance(e, socket.gaierror):
+        return "unknown host"
+    if isinstance(e, OSError) and e.strerror:
+        return e.strerror.lower()[:60]  # "no route to host", not "[Errno 113] ..."
     text = str(e) or type(e).__name__
     return text[:60]
 
@@ -441,17 +592,19 @@ class Framebuffer:
 
 
 EVIOCGBIT_KEY = 0x80604521  # EVIOCGBIT(EV_KEY, 96 bytes)
+EVIOCGNAME = 0x81004506  # EVIOCGNAME(256)
 EVENT = struct.Struct("llHHi")
 
 
 def open_keyboards():
-    """Every evdev device that has Esc and Enter (the built-in keyboard or a USB
-    one), or only $ASM_DECK_KEYBOARD when that is set."""
+    """{fd: builtin} for every evdev device that has Esc and Enter (the built-in
+    keyboard or a USB one), or only $ASM_DECK_KEYBOARD when that is set.
+    builtin marks the tca8418, whose symbol keys need the device's keymap."""
     only = os.environ.get("ASM_DECK_KEYBOARD")
     paths = [only] if only else [
         "/dev/input/" + n for n in sorted(os.listdir("/dev/input")) if n.startswith("event")
     ]
-    fds = []
+    fds = {}
     for path in paths:
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
@@ -464,15 +617,21 @@ def open_keyboards():
             os.close(fd)
             continue
         has = lambda code: bits[code // 8] >> (code % 8) & 1
-        if has(KEY_ESC) and has(KEY_ENTER):
-            fds.append(fd)
-        else:
+        if not (has(KEY_ESC) and has(KEY_ENTER)):
             os.close(fd)
+            continue
+        name = bytearray(256)
+        try:
+            fcntl.ioctl(fd, EVIOCGNAME, name)
+        except OSError:
+            pass
+        fds[fd] = b"tca8418" in bytes(name)
     return fds
 
 
 def read_keys(fd):
-    """(code, value) for key presses and auto-repeats waiting on fd."""
+    """(code, value) for the key events waiting on fd: 1 press, 2 auto-repeat,
+    0 release (needed for Shift)."""
     out = []
     try:
         data = os.read(fd, EVENT.size * 64)
@@ -482,7 +641,7 @@ def read_keys(fd):
         return None  # device went away
     for i in range(0, len(data) - EVENT.size + 1, EVENT.size):
         _, _, etype, code, value = EVENT.unpack_from(data, i)
-        if etype == EV_KEY and value in (1, 2):
+        if etype == EV_KEY and value in (0, 1, 2):
             out.append((code, value))
     return out
 
@@ -508,6 +667,48 @@ class Fonts:
             path = {"sans": FONT_SANS, "bold": FONT_BOLD, "mono": FONT_MONO, "cjk": FONT_CJK}[kind]
             self.cache[key] = self.load(path, size)
         return self.cache[key]
+
+
+class Battery:
+    """The fuel gauge's charge (the Cardputer Zero's bq27220), read from
+    sysfs at most every BATTERY_READ_S: each read is an I2C transaction."""
+
+    def __init__(self, root=POWER_SUPPLY):
+        self.path = None
+        try:
+            names = sorted(os.listdir(root))
+        except OSError:
+            names = []
+        for name in names:
+            try:
+                with open(os.path.join(root, name, "type")) as f:
+                    if f.read().strip() == "Battery":
+                        self.path = os.path.join(root, name)
+                        break
+            except OSError:
+                continue
+        self.read_at = -BATTERY_READ_S
+        self.value = None
+
+    def read(self):
+        """(percent, charging), or None without a battery."""
+        if not self.path:
+            return None
+        now = time.monotonic()
+        if now - self.read_at >= BATTERY_READ_S:
+            self.read_at = now
+            try:
+                with open(os.path.join(self.path, "capacity")) as f:
+                    pct = max(0, min(100, int(f.read().strip())))
+                try:
+                    with open(os.path.join(self.path, "status")) as f:
+                        status = f.read().strip()
+                except OSError:
+                    status = ""
+                self.value = (pct, status in ("Charging", "Full"))
+            except (OSError, ValueError):
+                pass  # keep the last reading through a failed I2C read
+        return self.value
 
 
 # --------------------------------------------------------------------------
@@ -573,6 +774,20 @@ class Item:
         return (self.daemon.base, self.session["id"])
 
 
+class Login:
+    """The login screen: the daemon's address and enrollment token, and the
+    attempt in flight."""
+
+    FIELDS = ("address", "token")
+
+    def __init__(self, address=""):
+        self.values = {"address": address, "token": ""}
+        self.focus = 1 if address else 0
+        self.busy = False
+        self.error = ""
+        self.result = None  # from the worker: ("ok", cfg, entry) | ("error", text)
+
+
 class App:
     ROW_H = 30
     HEAD_H = 20
@@ -605,6 +820,10 @@ class App:
         self.sending = False
         self.frame = None  # the last full frame, for spinner-only updates
         self.spinners = []  # (x, y, color, background) of each visible spinner
+        self.battery = Battery()
+        self.symbols = load_cardputer_symbols()
+        self.shift = False
+        self.login = None if self.daemons else Login()
 
     # ---- plumbing -------------------------------------------------------
 
@@ -763,6 +982,8 @@ class App:
             self.cursor = min(n - 1, self.cursor + self.visible_rows())
         elif action == "enter" and n:
             self.open(self.items[self.cursor])
+        elif action == "login":
+            self.open_login()
         elif action in ("back", "quit"):
             self.running = False
 
@@ -789,6 +1010,84 @@ class App:
         elif action == "enter":
             self.respond(ids[self.prompt_cursor])
 
+    # ---- login ----------------------------------------------------------
+
+    def open_login(self):
+        """The login screen, filled in with the current daemon's address."""
+        current = self.daemons[0].base if len(self.daemons) == 1 else ""
+        self.login = Login(display_address(current) if current else "")
+
+    def on_login_key(self, code, char):
+        lg = self.login
+        if lg.busy:
+            return
+        field = Login.FIELDS[lg.focus]
+        if code == KEY_ESC:
+            if self.daemons:
+                self.login = None  # keep the current connection
+            else:
+                self.running = False
+        elif code in (KEY_ENTER, KEY_KPENTER):
+            if lg.focus == 0:
+                lg.focus = 1
+            else:
+                self.submit_login()
+        elif code in (KEY_TAB, KEY_DOWN):
+            lg.focus = (lg.focus + 1) % len(Login.FIELDS)
+        elif code == KEY_UP:
+            lg.focus = (lg.focus - 1) % len(Login.FIELDS)
+        elif code == KEY_BACKSPACE:
+            lg.values[field] = lg.values[field][:-1]
+            lg.error = ""
+        elif char and not char.isspace() and len(lg.values[field]) < 128:
+            lg.values[field] += char
+            lg.error = ""
+
+    def submit_login(self):
+        lg = self.login
+        try:
+            url = parse_address(lg.values["address"])
+        except LoginError as e:
+            lg.error, lg.focus = str(e), 0
+            return
+        token = lg.values["token"].strip()
+        if not token:
+            lg.error, lg.focus = "Enter the daemon's enrollment token", 1
+            return
+        lg.busy, lg.error = True, ""
+        cfg = json.loads(json.dumps(self.cfg))  # the worker's own copy
+
+        def work():
+            try:
+                entry = enroll_device(url, token, urlsplit(url).hostname, cfg, replace=True)
+                lg.result = ("ok", cfg, entry)
+            except LoginError as e:
+                lg.result = ("error", str(e))
+            except (OSError, ValueError, KeyError) as e:
+                lg.result = ("error", short_error(e))
+            self.wake()
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def finish_login(self):
+        """Apply a finished login attempt. Main thread only."""
+        lg = self.login
+        if not lg or not lg.result:
+            return
+        result, lg.result, lg.busy = lg.result, None, False
+        if result[0] == "error":
+            lg.error = result[1]
+            return
+        _, self.cfg, entry = result
+        for d in self.daemons:
+            d.stop()
+        self.daemons = [Daemon(entry, self.wake)]
+        self.items, self.cursor, self.scroll, self.detail, self.seen_needy = [], 0, 0, None, None
+        self.login = None
+        for d in self.daemons:
+            d.start()
+        self.say(f"Logged in to {display_address(entry['url'])}", MINT, 3)
+
     # ---- drawing helpers ------------------------------------------------
 
     def fit(self, draw, text, font_kind, size, width):
@@ -803,6 +1102,17 @@ class App:
             else:
                 hi = mid - 1
         return text[:lo].rstrip() + "…", font
+
+    def fit_tail(self, draw, text, font_kind, size, width):
+        """The end of text that fits, after an ellipsis: what a text field
+        shows while typing past its width."""
+        font = self.fonts.get(font_kind, size, text)
+        if draw.textlength(text, font=font) <= width:
+            return text, font
+        lo = 0
+        while lo < len(text) and draw.textlength("…" + text[lo:], font=font) > width:
+            lo += 1
+        return "…" + text[lo:], font
 
     def text(self, draw, xy, text, font_kind, size, fill, width=None, anchor="la"):
         if width is not None:
@@ -842,8 +1152,8 @@ class App:
         draw = self.ImageDraw.Draw(img)
         self.spinners = []
         now = time.time()
-        if not self.daemons:
-            self.draw_setup(draw)
+        if self.login:
+            self.draw_login(draw)
         elif self.detail:
             self.draw_detail(draw, now)
         else:
@@ -868,12 +1178,31 @@ class App:
         # Four-square mark, as on the web deck's wordmark.
         for i, (dx, dy) in enumerate(((0, 0), (5, 0), (0, 5), (5, 5))):
             draw.rectangle([6 + dx, 5 + dy, 9 + dx, 8 + dy], fill=MINT if i != 3 else AMBER)
-        self.text(draw, (21, 10), title, "bold", 11, INK, width=150, anchor="lm")
-        x = W - 6
+        x = self.draw_battery(draw, W - 5)
+        font = self.fonts.get("sans", 10)
         for text, color in reversed(right):
-            font = self.fonts.get("sans", 10)
             draw.text((x, 10), text, font=font, fill=color, anchor="rm")
             x -= draw.textlength(text, font=font) + 7
+        self.text(draw, (21, 10), title, "bold", 11, INK, width=max(30, min(150, x - 21)), anchor="lm")
+
+    def draw_battery(self, draw, right):
+        """Charge at the header's right edge; returns the x left of it. Amber
+        at 20% or less, red at 10% or less, mint while charging."""
+        reading = self.battery.read()
+        if not reading:
+            return right
+        pct, charging = reading
+        color = MINT if charging else RED if pct <= 10 else AMBER if pct <= 20 else MUTED
+        x0, x1 = right - 18, right - 2  # body; the nub sits right of it
+        draw.rounded_rectangle([x0, 6, x1, 14], radius=2, outline=color, width=1)
+        draw.rectangle([x1 + 1, 8, x1 + 2, 12], fill=color)
+        level = round((x1 - x0 - 3) * pct / 100)
+        if level > 0:
+            draw.rectangle([x0 + 2, 8, x0 + 1 + level, 12], fill=color)
+        text = f"{pct}%"
+        font = self.fonts.get("sans", 10)
+        draw.text((x0 - 3, 10), text, font=font, fill=INK if color == MUTED else color, anchor="rm")
+        return x0 - 3 - draw.textlength(text, font=font) - 9
 
     def draw_counts(self):
         counts = [0, 0, 0]
@@ -903,7 +1232,8 @@ class App:
                 d = offline[0]
                 self.text(draw, (W // 2, 70), f"Can't reach {d.name_}", "bold", 14, RED, anchor="mm")
                 self.text(draw, (W // 2, 92), d.snapshot()[2], "sans", 11, MUTED, width=300, anchor="mm")
-                self.text(draw, (W // 2, 112), d.base, "mono", 10, DIM, width=300, anchor="mm")
+                self.text(draw, (W // 2, 112), display_address(d.base), "mono", 10, DIM, width=300, anchor="mm")
+                self.text(draw, (W // 2, 138), "L  log in again or change the daemon", "sans", 10, MUTED, anchor="mm")
             elif not all(d.snapshot()[3] for d in self.daemons):
                 self.text(draw, (W // 2, 92), "Connecting…", "sans", 13, MUTED, anchor="mm")
             else:
@@ -1021,19 +1351,41 @@ class App:
             self.text(draw, (28, oy + opt_h // 2 - 1), opt["label"], "sans", 11, INK if on else MUTED,
                       width=W - 40, anchor="lm")
 
-    def draw_setup(self, draw):
-        self.draw_header(draw, "ASM Deck", [("not set up", AMBER)])
-        lines = [
-            "No daemon configured.",
-            "On the ASM host, run:",
-            "  devices/cardputer-zero/install.sh",
-            "or on this device:",
-            "  asm-deck enroll URL TOKEN",
-        ]
-        for i, line in enumerate(lines):
-            kind = "mono" if line.startswith("  ") else "sans"
-            self.text(draw, (10, 34 + i * 20), line.strip() if kind == "sans" else line, kind, 11,
-                      INK if i == 0 else MUTED, width=W - 20)
+    def draw_login(self, draw):
+        lg = self.login
+        self.draw_header(draw, "Log in to ASM", [])
+        y = self.HEAD_H + 6
+        fields = (
+            ("Daemon address", "address", "ip:port, e.g. 192.168.1.20:4600"),
+            ("Enrollment token", "token", "from asm-daemon token on that host"),
+        )
+        for i, (label, key, placeholder) in enumerate(fields):
+            focused = lg.focus == i and not lg.busy
+            self.text(draw, (8, y), label, "sans", 10, INK if focused else MUTED)
+            y += 13
+            draw.rounded_rectangle([6, y, W - 7, y + 20], radius=4, fill=SURFACE, outline=BLUE if focused else EDGE)
+            value = lg.values[key]
+            end = 12
+            if value:
+                shown, font = self.fit_tail(draw, value, "mono", 12, W - 30)
+                draw.text((12, y + 10), shown, font=font, fill=INK, anchor="lm")
+                end += draw.textlength(shown, font=font)
+            else:
+                self.text(draw, (13, y + 10), placeholder, "sans", 11, DIM, width=W - 30, anchor="lm")
+            if focused:
+                draw.line([end + 1, y + 4, end + 1, y + 16], fill=MINT, width=1)
+            y += 27
+        if lg.busy:
+            msg, color = f"Connecting to {lg.values['address'].strip()}…", MUTED
+        elif lg.error:
+            msg, color = lg.error, RED
+        else:
+            msg, color = "The token: run asm-daemon token on the daemon's host, or see Connections in ASM.", MUTED
+        for i, line in enumerate(self.wrap(draw, msg, "sans", 10, W - 16, 2)):
+            self.text(draw, (8, y + i * 13), line, "sans", 10, color)
+        back = "back" if self.daemons else "quit"
+        hint = f"tab next · enter {'connect' if lg.focus else 'next'} · esc {back}"
+        self.text(draw, (8, H - 7), hint, "sans", 9, DIM, anchor="lm")
 
     def draw_toast(self, draw):
         if not self.toast:
@@ -1051,7 +1403,7 @@ class App:
     # ---- main loop ------------------------------------------------------
 
     def animating(self):
-        if self.detail:
+        if self.detail or self.login:
             return False
         rows = self.items[self.scroll:self.scroll + self.visible_rows()]
         return any(group(it.session) == 1 for it in rows)
@@ -1072,25 +1424,37 @@ class App:
             else:
                 timeout = 5.0
             try:
-                ready, _, _ = select.select(keyboards + [self.rfd], [], [], timeout)
+                ready, _, _ = select.select(list(keyboards) + [self.rfd], [], [], timeout)
             except InterruptedError:
                 continue
             dirty = False
             for fd in ready:
                 if fd == self.rfd:
                     self.drain_wake()
+                    self.finish_login()
                     self.refresh_items()
                     dirty = True
                     continue
                 keys = read_keys(fd)
                 if keys is None:
-                    keyboards.remove(fd)
+                    del keyboards[fd]
                     os.close(fd)
                     continue
                 for code, value in keys:
-                    if value == 2 and NAV.get(code) not in ("up", "down", "left", "right"):
+                    if code in (KEY_LEFTSHIFT, KEY_RIGHTSHIFT):
+                        self.shift = value != 0
                         continue
-                    self.on_key(code)
+                    if value == 0:
+                        continue
+                    if self.login:
+                        # Repeats would double a character on a stiff key.
+                        if value == 2 and code != KEY_BACKSPACE:
+                            continue
+                        self.on_login_key(code, key_char(code, self.shift, keyboards[fd], self.symbols))
+                    else:
+                        if value == 2 and NAV.get(code) not in ("up", "down", "left", "right"):
+                            continue
+                        self.on_key(code)
                     dirty = True
             now = time.monotonic()
             overlay = self.toast or now < self.flash_until
@@ -1106,8 +1470,11 @@ class App:
 
 def main(argv):
     if len(argv) >= 4 and argv[1] == "enroll":
-        name = argv[4] if len(argv) > 4 else urlsplit(argv[2]).hostname
-        enroll(argv[2], argv[3], name)
+        try:
+            enroll(argv[2], argv[3], argv[4] if len(argv) > 4 else "")
+        except LoginError as e:
+            print(f"asm-deck: {e}", file=sys.stderr)
+            return 1
         return 0
     if len(argv) > 1:
         print(__doc__)

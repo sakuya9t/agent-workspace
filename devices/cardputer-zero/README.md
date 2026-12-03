@@ -8,25 +8,50 @@ answers an agent's numbered approval menu with a key press.
 
 ## Install
 
-Run on the ASM host, with the daemon bound off-loopback (for example
-`scripts/start.sh --bind 0.0.0.0:4600`):
+From a machine with this repository and ssh access to the Cardputer:
 
 ```sh
 devices/cardputer-zero/install.sh pi@<cardputer-ip>
 ```
 
-It builds `asm-deck_<version>_all.deb`, copies it over, installs it with sudo
-(you are asked for the Cardputer's password), and enrolls the device with the
-daemon. The enrollment token comes from the daemon over loopback and reaches
-the device on stdin. "ASM Deck" then appears in the launcher. Re-running the
-script upgrades the app and keeps a working enrollment. Options: `--daemon URL`
-if the device reaches the daemon by another address, `--name NAME` for the
-label. Remove the app with `ssh pi@<cardputer-ip> sudo dpkg -r asm-deck`.
+It builds `asm-deck_<version>_all.deb`, copies it over and installs it with sudo
+(you are asked for the Cardputer's password). "ASM Deck" then appears in the
+launcher. Remove it with `ssh pi@<cardputer-ip> sudo dpkg -r asm-deck`.
 
-The device needs nothing beyond its stock image (Python 3, Pillow, numpy). It
-talks plain HTTP to the daemon on the LAN with its own device token, like any
-enrolled client. To cut it off, find its id with `GET /api/auth/devices` (it
-enrolls under the device's hostname) and `POST /api/auth/devices/<id>/revoke`.
+## Log in
+
+The daemon must listen off-loopback, for example
+`scripts/start.sh --bind 0.0.0.0:4600`. Open ASM Deck. With no daemon set up it
+asks for two things:
+
+- **Daemon address**: the daemon's `ip:port` as the Cardputer reaches it, for
+  example `192.168.1.20:4600`. A missing port means 4600. A full `http://` or
+  `https://` URL also works.
+- **Enrollment token**: run `asm-daemon token` (or `scripts/token.sh`) on the
+  daemon's host, or read it in the web client's Connections dialog.
+
+Enter connects. The app checks that the address answers, then trades the
+enrollment token for a device token of its own. It keeps only that device
+token; the enrollment token is not stored. A wrong token or an unreachable
+address is reported on the same screen.
+
+`L` in the list opens the login screen again, with the current address filled
+in: to point the device at another daemon, or to log in again after its token
+was revoked. Logging in replaces the configured daemon. Logging in to the same
+daemon again revokes this device's previous record there.
+
+To log in from the install instead, pass the address. You are asked for the
+token, or it is read from a pipe:
+
+```sh
+devices/cardputer-zero/install.sh --daemon 192.168.1.20:4600 pi@<cardputer-ip>
+scripts/token.sh | devices/cardputer-zero/install.sh --daemon 192.168.1.20:4600 pi@<cardputer-ip>
+```
+
+The device talks plain HTTP to the daemon on the LAN with its own device token,
+like any enrolled client. To cut it off, find its id with
+`GET /api/auth/devices` (it enrolls under the device's hostname) and
+`POST /api/auth/devices/<id>/revoke`.
 
 ## Keys
 
@@ -35,14 +60,22 @@ enrolls under the device's hostname) and `POST /api/auth/devices/<id>/revoke`.
 | List | `F`/`X` (or arrows, `K`/`J`) | move up / down |
 | List | `Z`/`C` | page up / down |
 | List | `Enter` | open the session |
+| List | `L` | log in: change the daemon, or log in again |
 | List | `Esc`, `Q` | quit (holding `Esc` also makes the launcher kill the app) |
 | Session | `1`–`9` | answer with that option |
 | Session | `F`/`X`, `Enter` | move the pointer, answer with it |
 | Session | `Esc`, `Z`, `Q` | back to the list |
 | Any | `M` | sound on/off for new "needs you" sessions |
 | Any | `R` | refresh now |
+| Login | `Tab`, `↑`/`↓` | switch field |
+| Login | `Enter` | next field, then connect |
+| Login | `Esc` | back to the list (quit when no daemon is set up) |
 
-`F`/`X`/`Z`/`C` are the launcher's own arrow aliases. Only the arrows repeat
+`F`/`X`/`Z`/`C` are the launcher's own arrow aliases; on the login screen they
+type letters. The built-in keyboard sends each symbol as its own key code (`:`
+is 80, `.` is 91). The app reads them from the device's keymap,
+`/usr/share/keymaps/tca8418_keypad_m5stack_keymap.map`, as the launcher does.
+A USB keyboard types the usual US layout. Only the arrows repeat
 while held: a held `Enter` or digit sends one answer, never a second one to the
 next prompt.
 
@@ -63,10 +96,14 @@ next prompt.
   gets HTTP 409 and the app re-reads the prompt. The daemon serves a prompt
   only while it rates the session as waiting for the user; otherwise the
   session screen says what the session is doing.
+- **Battery** is the fuel gauge's charge (`/sys/class/power_supply/bq27220-0`),
+  read every 20 s and shown at the right of every header: amber at 20% or
+  less, red at 10% or less, mint while charging.
 - **Config** is `~/.config/asm-deck/config.json` on the device (mode 0600):
-  `{"daemons": [{"name", "url", "token"}], "sound": true}`. List several
-  daemons to watch them all at once. `asm-deck enroll URL TOKEN|- [NAME]` adds
-  one from the device itself.
+  `{"daemons": [{"name", "url", "token", "server_id", "device_id"}], "sound": true}`.
+  The login screen manages one daemon. To watch several at once, add them from
+  a shell on the device: `asm-deck enroll ADDRESS TOKEN|- [NAME]` adds one and
+  keeps the others.
 
 Measured on the device against a daemon with 3 working and 14 idle sessions:
 about 50 MB RSS and 2.8% of one core on average over 38 s, start-up included.

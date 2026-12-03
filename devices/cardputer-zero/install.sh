@@ -1,53 +1,49 @@
 #!/usr/bin/env bash
-# Install ASM Deck on an M5Stack Cardputer Zero and enroll it with this host's
-# ASM daemon. Run it on the ASM host:
+# Install ASM Deck on an M5Stack Cardputer Zero.
 #
-#   devices/cardputer-zero/install.sh [--daemon URL] [--name NAME] [user@]HOST
+#   devices/cardputer-zero/install.sh [--daemon ADDRESS] [--name NAME] [user@]HOST
 #
-#   HOST           the Cardputer, e.g. pi@192.168.0.219
-#   --daemon URL   the daemon as the Cardputer reaches it. Default:
-#                  http://<this host's address toward HOST>:4600
-#   --name NAME    label for this daemon on the device (default: hostname)
+#   HOST              the Cardputer, e.g. pi@192.168.0.219
+#   --daemon ADDRESS  also log the device in to this daemon: its ip:port as the
+#                     Cardputer reaches it. You are asked for the daemon's
+#                     enrollment token (`asm-daemon token` on the daemon's
+#                     host). Piped in, it is read from stdin instead.
+#   --name NAME       label for that daemon on the device (default: its address)
 #
-# It builds the .deb, copies it over, installs it with sudo (you are asked for
-# the Cardputer's password), and enrolls the device. The enrollment token comes
-# from the daemon over loopback and goes to the device on stdin, never on a
-# command line. Re-running it upgrades the app and keeps a working enrollment.
-# Remove with:  ssh HOST sudo dpkg -r asm-deck
+# Without --daemon it only installs: open "ASM Deck" on the Cardputer and log in
+# there with the daemon's ip:port and enrollment token. Either way the token
+# reaches the device on stdin, never on a command line, and the device keeps
+# only the device token it is exchanged for. Re-running upgrades the app and
+# keeps a working login. Remove with:  ssh HOST sudo dpkg -r asm-deck
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-DAEMON_URL=""
-NAME="$(hostname)"
+DAEMON=""
+NAME=""
 HOST=""
+usage() { echo "usage: $0 [--daemon ADDRESS] [--name NAME] [user@]HOST" >&2; exit 2; }
 while [ $# -gt 0 ]; do
   case "$1" in
-    --daemon) DAEMON_URL="${2:?--daemon needs a URL}"; shift 2 ;;
+    --daemon) DAEMON="${2:?--daemon needs an address (ip:port)}"; shift 2 ;;
     --name) NAME="${2:?--name needs a value}"; shift 2 ;;
-    -h|--help) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-    -*) echo "unknown option: $1" >&2; exit 2 ;;
+    -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -*) echo "unknown option: $1" >&2; usage ;;
     *) HOST="$1"; shift ;;
   esac
 done
-[ -n "$HOST" ] || { echo "usage: $0 [--daemon URL] [--name NAME] [user@]HOST" >&2; exit 2; }
+[ -n "$HOST" ] || usage
+case "$DAEMON$NAME" in *"'"*) echo "quotes are not allowed in --daemon or --name" >&2; exit 2 ;; esac
 
-if [ -z "$DAEMON_URL" ]; then
-  target="$(getent ahostsv4 "${HOST#*@}" | awk 'NR==1 {print $1}')"
-  [ -n "$target" ] || { echo "can't resolve ${HOST#*@}" >&2; exit 1; }
-  src="$(ip -4 route get "$target" | sed -n 's/.* src \([0-9.]*\).*/\1/p')"
-  [ -n "$src" ] || { echo "no route to $target; pass --daemon URL" >&2; exit 1; }
-  DAEMON_URL="http://$src:4600"
-fi
-DAEMON_URL="${DAEMON_URL%/}"
-port="$(echo "$DAEMON_URL" | sed -n 's#^[a-z]*://[^/]*:\([0-9]*\).*#\1#p')"
-port="${port:-4600}"
-
-# The enrollment token is served only on loopback.
-token="$(curl -sf "http://127.0.0.1:$port/api/auth/enrollment-token" \
-  | python3 -c 'import json,sys; print(json.load(sys.stdin)["enrollment_token"])')" || {
-  echo "no ASM daemon answering on 127.0.0.1:$port (is it running here?)" >&2; exit 1; }
-if ! curl -s -o /dev/null --max-time 5 "$DAEMON_URL/health"; then
-  echo "warning: $DAEMON_URL does not answer from this host. The daemon must be" >&2
-  echo "bound off-loopback (e.g. scripts/start.sh --bind 0.0.0.0:$port) for the device to reach it." >&2
+token=""
+if [ -n "$DAEMON" ]; then
+  if [ -t 0 ]; then
+    read -rsp "Enrollment token for $DAEMON (asm-daemon token on its host): " token
+    echo
+  else
+    IFS= read -r token || true
+    # The rest (sudo's password prompt) needs the terminal back.
+    { exec </dev/tty; } 2>/dev/null || true
+  fi
+  [ -n "$token" ] || { echo "no enrollment token given" >&2; exit 2; }
 fi
 
 work="$(mktemp -d /tmp/asm-deck.XXXXXX)"
@@ -60,6 +56,11 @@ echo "copying $(basename "$deb") to $HOST"
 ssh_ "$HOST" 'cat > /tmp/asm-deck.deb' < "$deb"
 echo "installing (sudo on the device)"
 ssh_ -t "$HOST" 'sudo dpkg -i /tmp/asm-deck.deb && rm -f /tmp/asm-deck.deb'
-echo "enrolling with $DAEMON_URL as \"$NAME\""
-printf '%s\n' "$token" | ssh_ "$HOST" "/usr/share/APPLaunch/bin/asm-deck enroll '$DAEMON_URL' - '$NAME'"
-echo "done: open \"ASM Deck\" from the Cardputer's launcher."
+if [ -n "$DAEMON" ]; then
+  echo "logging in to $DAEMON"
+  printf '%s\n' "$token" | ssh_ "$HOST" "/usr/share/APPLaunch/bin/asm-deck enroll '$DAEMON' - '$NAME'"
+  echo "done: open \"ASM Deck\" from the Cardputer's launcher."
+else
+  echo "done: open \"ASM Deck\" on the Cardputer and log in with the daemon's ip:port"
+  echo "and its enrollment token (asm-daemon token on the daemon's host)."
+fi
