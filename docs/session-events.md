@@ -63,8 +63,11 @@ frames from server to client, each tagged by `t`:
   in `Db` (`subscribe_changes`). Each socket paces it to at most one per
   second: the first change after a quiet second goes out at once, and the rest
   fold into one trailing hint. Output that leaves the state unchanged never
-  fires it. `update_activity` fires only when `state_since` was restamped, and
-  a terminal attach's attention clear fires only if a badge was showing.
+  fires it. `update_activity` fires when `state_since` was restamped or the
+  shown attention state differs from what it writes. The second case is the
+  agent's state coming back after a terminal attach cleared it: the clear
+  keeps the row's clock, so nothing is restamped. A terminal attach's
+  attention clear fires only if a badge was showing.
 - Clients ignore unknown `t` values, so new frame types need no version bump.
   Bump `v` only for a change an old client would misread.
 - Anything the client sends only counts as a sign that it is still there. Pings

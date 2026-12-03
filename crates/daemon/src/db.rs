@@ -276,9 +276,27 @@ impl Db {
     ) -> Result<()> {
         let conn = self.conn.lock();
         // This runs on every few hundred ms of output, so it only counts as a
-        // list change when the state actually moved — which is exactly when the
+        // list change when the state actually moved — which is mostly when the
         // CASE below restamps `state_since` to this write's time. (A previous
         // move in the same millisecond reads as one more change: harmless.)
+        //
+        // The other move is the *return* after a view: `clear_attention_for_view`
+        // sets the shown state to `none` but keeps `state_kind`, so the agent's
+        // next classification puts the state back without restamping anything.
+        // That write changes what the list shows just as much. Without a hint
+        // for it, every client that re-fetched on the clear keeps the cleared
+        // row: a working session reads as quiet, a still-blocked one as answered.
+        let shown: Option<String> = conn
+            .query_row(
+                "SELECT attention_state FROM sessions WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                e => Err(e),
+            })?;
         let moved = conn
             .query_row(
                 "UPDATE sessions
@@ -303,7 +321,8 @@ impl Db {
                 rusqlite::Error::QueryReturnedNoRows => Ok(None),
                 e => Err(e),
             })?;
-        if moved == Some(true) {
+        let returned = moved.is_some() && shown.as_deref() != Some(attention.as_str());
+        if moved == Some(true) || returned {
             self.touch();
         }
         Ok(())
@@ -1408,6 +1427,24 @@ mod tests {
         assert!(!fired(), "more output while still working changes nothing shown");
         db.update_activity("s1", 4, 40, AttentionState::ApprovalNeeded, Some("y/n")).unwrap();
         assert!(fired(), "working → blocked");
+
+        // A view clears the shown state without moving the row's clock, and the
+        // agent's next classification puts it back. A client that re-fetched on
+        // the clear must hear about the return too, or it keeps the cleared row.
+        db.clear_attention_for_view("s1", 41).unwrap();
+        assert!(fired(), "a view clears the badge");
+        db.update_activity("s1", 5, 42, AttentionState::ApprovalNeeded, Some("y/n")).unwrap();
+        assert!(fired(), "an agent still blocked after the view");
+        db.update_activity("s1", 6, 43, AttentionState::Activity, None).unwrap();
+        fired();
+        db.clear_attention_for_view("s1", 44).unwrap();
+        assert!(fired(), "a view of a working session");
+        db.update_activity("s1", 7, 45, AttentionState::Activity, None).unwrap();
+        assert!(fired(), "an agent still working after the view");
+        db.update_activity("s1", 8, 46, AttentionState::Activity, None).unwrap();
+        assert!(!fired(), "…and only that first write");
+        assert_eq!(db.get_session("s1").unwrap().unwrap().state_since, 43, "the clock never moved");
+
         db.update_activity("missing", 1, 50, AttentionState::Idle, None).unwrap();
         assert!(!fired(), "a write that matched no row");
 
