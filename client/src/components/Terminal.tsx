@@ -488,6 +488,62 @@ export function TerminalView({
 
     const dataSub = term.onData(sendTyped);
 
+    // --- Text replaced in place (iOS dictation) ---
+    // xterm forwards an `insertText` input event's `data` as if it were newly
+    // typed, which assumes the text was appended. iOS dictation does not append.
+    // It streams its running guess, and WebKit swaps each new guess in for the
+    // previous one: it selects the old text in xterm's hidden textarea and
+    // inserts over it (WebPage::replaceDictatedText). These are plain
+    // beforeinput/input events with no composition events, so xterm sent every
+    // guess in full: dictating "test test 123" reached the pty as
+    // "tetesttest testtest test 12test test 123test test 123".
+    //
+    // So compare the textarea before and after each insertion. When it was a
+    // plain append, leave the event to xterm. Otherwise send what actually
+    // changed: one DEL per replaced character past the common prefix, then the
+    // new tail. The guesses then arrive as "te", "st", " test", " 12", "3", and
+    // the final guess (identical to the last one) adds nothing. The pty line
+    // ends with the replaced text, because xterm's textarea only ever gains
+    // what it also sent.
+    //
+    // Mirrors xterm's own condition for sending: a key held down means xterm
+    // leaves the event to its keydown/composition path, so we do too.
+    let keyHeld = false;
+    let beforeInsert: string | null = null;
+    const onKeyDownCapture = () => {
+      keyHeld = true;
+    };
+    const onKeyUpCapture = () => {
+      keyHeld = false;
+    };
+    const onBeforeInputCapture = (e: Event) => {
+      const ev = e as InputEvent;
+      const ta = term.textarea;
+      beforeInsert =
+        ta && ev.target === ta && ev.inputType === "insertText" && !ev.isComposing ? ta.value : null;
+    };
+    const onInputCapture = (e: Event) => {
+      const ev = e as InputEvent;
+      const before = beforeInsert;
+      beforeInsert = null;
+      const ta = term.textarea;
+      if (before === null || !ta || ev.target !== ta || ev.inputType !== "insertText") return;
+      if (!ev.data || ev.isComposing || keyHeld) return;
+      const after = ta.value;
+      if (after === before + ev.data) return; // appended: xterm's own path is right
+      // Capture phase on an ancestor, so xterm's listener on the textarea never
+      // runs. It would send the whole guess again.
+      e.stopPropagation();
+      let p = 0;
+      while (p < before.length && p < after.length && before[p] === after[p]) p++;
+      // Never split a surrogate pair: back up to the start of the character.
+      if (p > 0 && /[\uD800-\uDBFF]/.test(before[p - 1])) p--;
+      const removed = Array.from(before.slice(p)).length;
+      const out = "\x7f".repeat(removed) + after.slice(p);
+      glog("replace", `${JSON.stringify(before.slice(p))}→${JSON.stringify(after.slice(p))}`);
+      if (out) term.input(out, true);
+    };
+
     // --- Copy selection to the OS clipboard ---
     // Selection requires Shift+drag while a TUI holds the mouse (it captures
     // plain drags for its own mouse reporting); a plain shell selects on drag.
@@ -1091,6 +1147,10 @@ export function TerminalView({
     container.addEventListener("pointercancel", onPointerUp, true);
     container.addEventListener("touchmove", onTouchMove, { capture: true, passive: false });
     container.addEventListener("touchend", onTouchEnd, { capture: true, passive: false });
+    container.addEventListener("keydown", onKeyDownCapture, true);
+    container.addEventListener("keyup", onKeyUpCapture, true);
+    container.addEventListener("beforeinput", onBeforeInputCapture, true);
+    container.addEventListener("input", onInputCapture, true);
 
     const ro = new ResizeObserver(() => {
       safeFit(fit);
@@ -1131,6 +1191,10 @@ export function TerminalView({
       container.removeEventListener("pointercancel", onPointerUp, true);
       container.removeEventListener("touchmove", onTouchMove, { capture: true });
       container.removeEventListener("touchend", onTouchEnd, { capture: true });
+      container.removeEventListener("keydown", onKeyDownCapture, true);
+      container.removeEventListener("keyup", onKeyUpCapture, true);
+      container.removeEventListener("beforeinput", onBeforeInputCapture, true);
+      container.removeEventListener("input", onInputCapture, true);
       viewportEl?.removeEventListener("scroll", scheduleScrollCheck);
       hostLinks.dispose();
       scrollSub.dispose();

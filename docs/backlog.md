@@ -353,6 +353,19 @@ pick it up**.
   `scripts/soft-return-test.mjs` proves both halves: the frame on the wire (and
   that xterm's CR is swallowed, not sent alongside) and the ESC arriving at the
   pty, via a `cat -v` session where control bytes are visible.
+- **iOS dictation sent every guess** (2026-12-02, client-only): dictating
+  "test test 123" on an iPhone typed
+  "tetesttest testtest test 12test test 123test test 123". WebKit streams the
+  running guess into xterm's hidden textarea and replaces the previous guess in
+  place (it selects the old text and fires a plain `insertText` over it, with
+  no composition events). xterm forwards each `insertText`'s `data` as newly
+  typed text. `Terminal.tsx` now compares the textarea before and after an
+  insertion. A plain append still goes through xterm; a replacement sends one
+  DEL per replaced character past the common prefix, then the new tail. Run with
+  `?gesturelog=1`, the on-device overlay logs each replacement as `▸replace`.
+  `scripts/dictation-input-test.mjs` reproduces WebKit's sequence in Chrome
+  (setSelectionRange over the last guess + `Input.insertText`) and checks the
+  frames and the line the shell received.
 - **Client polish, uncredited:** `97cfe0d`/`3dad62e` two-level connection dialog
   (Existing/Add × Daemon/Relay); `f7c7640` app icons + blocked-session favicon
   blink and `d291a4e` tab-title blink (`f7c7640` also shipped most of MOB-PWA —
