@@ -21,6 +21,9 @@ asks for the daemon's address (ip:port) and its enrollment token, enrolls, and
 keeps only the device token it gets back. From a shell instead:
   asm_deck.py enroll ADDRESS ENROLLMENT_TOKEN|- [NAME]
 
+Log out (`O` in the list, or `asm_deck.py logout`): the device revokes its
+own record on the daemon and forgets its token.
+
 Config: ~/.config/asm-deck/config.json (override with ASM_DECK_CONFIG)
   {"daemons": [{"name": "desktop", "url": "http://host:4600", "token": "...",
                 "server_id": "...", "device_id": "..."}],
@@ -79,14 +82,13 @@ STATE_LABEL = {
     "none": "quiet",
 }
 
-DEFAULT_PORT = 4600  # the daemon's own default, used when an address has none
 POWER_SUPPLY = "/sys/class/power_supply"
 BATTERY_READ_S = 20.0
 
 # Linux evdev key codes (linux/input-event-codes.h).
 KEY_ESC, KEY_BACKSPACE, KEY_ENTER, KEY_KPENTER, KEY_SPACE = 1, 14, 28, 96, 57
 KEY_TAB, KEY_LEFTSHIFT, KEY_RIGHTSHIFT = 15, 42, 54
-KEY_Q, KEY_R, KEY_M, KEY_J, KEY_K, KEY_L = 16, 19, 50, 36, 37, 38
+KEY_Q, KEY_R, KEY_M, KEY_J, KEY_K, KEY_L, KEY_O = 16, 19, 50, 36, 37, 38, 24
 KEY_F, KEY_X, KEY_Z, KEY_C = 33, 45, 44, 46
 KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT = 103, 108, 105, 106
 KEY_PAGEUP, KEY_PAGEDOWN = 104, 109
@@ -101,6 +103,7 @@ NAV = {
     KEY_ENTER: "enter", KEY_KPENTER: "enter", KEY_SPACE: "enter",
     KEY_ESC: "back", KEY_BACKSPACE: "back",
     KEY_Q: "quit", KEY_R: "refresh", KEY_M: "mute", KEY_L: "login",
+    KEY_O: "logout",
 }
 # KEY_1..KEY_9 are 2..10.
 DIGITS = {code: code - 1 for code in range(2, 11)}
@@ -204,8 +207,8 @@ class LoginError(Exception):
 
 
 def parse_address(text):
-    """"ip:port" (or a host, or an http(s) URL) as the daemon's base URL. A
-    missing port is the daemon's default, 4600."""
+    """"ip:port" (or an http(s) URL with a port) as the daemon's base URL. The
+    port is required: there is no default to guess wrong."""
     text = text.strip()
     if not text:
         raise LoginError("Enter the daemon's address, e.g. 192.168.1.20:4600")
@@ -218,8 +221,10 @@ def parse_address(text):
         raise LoginError(f"Not an address: {text}")
     if u.path not in ("", "/") or u.query or u.fragment:
         raise LoginError("Only the address and port, no path")
+    if port is None:
+        raise LoginError(f"Add the daemon's port: {text}:<port>")
     host = f"[{u.hostname}]" if ":" in u.hostname else u.hostname
-    return f"{u.scheme}://{host}:{port or DEFAULT_PORT}"
+    return f"{u.scheme}://{host}:{port}"
 
 
 def display_address(url):
@@ -274,6 +279,37 @@ def enroll_device(url, enrollment_token, name, cfg, replace=False):
     cfg["daemons"] = kept + [entry]
     save_config(cfg)
     return entry
+
+
+LOGOUT_NOTES = {
+    "revoked": "device record revoked",
+    "already revoked": "its token was already revoked",
+    "unreachable": "couldn't reach it; revoke this device there",
+    "no device id": "no device id saved (an older login); revoke this device there",
+}
+
+
+def logout_all(cfg):
+    """Log out of every daemon: revoke this device's record with its own token
+    where the daemon answers, then forget the token either way. Returns
+    [(address, outcome)], outcome a key of LOGOUT_NOTES or "HTTP <code>"."""
+    results = []
+    for d in cfg["daemons"]:
+        where = display_address(d.get("url", "").rstrip("/"))
+        if not (d.get("device_id") and d.get("token") and d.get("url")):
+            results.append((where, "no device id"))
+            continue
+        try:
+            http_json(d["url"].rstrip("/"), d["token"], "POST",
+                      f"/api/auth/devices/{d['device_id']}/revoke", timeout=5)
+            results.append((where, "revoked"))
+        except HttpError as e:
+            results.append((where, "already revoked" if e.status == 401 else f"HTTP {e.status}"))
+        except (OSError, ValueError):
+            results.append((where, "unreachable"))
+    cfg["daemons"] = []
+    save_config(cfg)
+    return results
 
 
 def enroll(address, enrollment_token, name):
@@ -824,6 +860,8 @@ class App:
         self.symbols = load_cardputer_symbols()
         self.shift = False
         self.login = None if self.daemons else Login()
+        self.logout = None  # None | "confirm" | "busy"
+        self.logout_result = None  # from the worker: (cfg, results) | ("error", text)
 
     # ---- plumbing -------------------------------------------------------
 
@@ -954,6 +992,14 @@ class App:
 
     def on_key(self, code):
         action = NAV.get(code)
+        if self.logout:
+            # The confirmation takes Enter; anything else cancels it.
+            if self.logout == "confirm":
+                if action == "enter" and code != KEY_SPACE:
+                    self.start_logout()
+                else:
+                    self.logout = None
+            return
         if self.detail:
             self.on_detail_key(code, action)
         else:
@@ -984,6 +1030,8 @@ class App:
             self.open(self.items[self.cursor])
         elif action == "login":
             self.open_login()
+        elif action == "logout" and self.daemons:
+            self.logout = "confirm"
         elif action in ("back", "quit"):
             self.running = False
 
@@ -1088,6 +1136,41 @@ class App:
             d.start()
         self.say(f"Logged in to {display_address(entry['url'])}", MINT, 3)
 
+    def start_logout(self):
+        self.logout = "busy"
+        cfg = json.loads(json.dumps(self.cfg))  # the worker's own copy
+
+        def work():
+            try:
+                self.logout_result = (cfg, logout_all(cfg))
+            except OSError as e:
+                self.logout_result = ("error", short_error(e))
+            self.wake()
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def finish_logout(self):
+        """Apply a finished logout: back to the login screen. Main thread only."""
+        if not self.logout_result:
+            return
+        result, self.logout_result = self.logout_result, None
+        if result[0] == "error":
+            self.logout = None
+            self.say(f"Logout failed: {result[1]}", RED, 4)
+            return
+        self.cfg, outcomes = result
+        for d in self.daemons:
+            d.stop()
+        self.daemons = []
+        self.items, self.cursor, self.scroll, self.detail, self.seen_needy = [], 0, 0, None, None
+        self.logout = None
+        self.login = Login()
+        left = [where for where, outcome in outcomes if outcome not in ("revoked", "already revoked")]
+        if left:
+            self.say(f"Logged out. Revoke this device on {left[0]}", AMBER, 6)
+        else:
+            self.say("Logged out", MINT, 3)
+
     # ---- drawing helpers ------------------------------------------------
 
     def fit(self, draw, text, font_kind, size, width):
@@ -1158,6 +1241,8 @@ class App:
             self.draw_detail(draw, now)
         else:
             self.draw_list(draw, now)
+        if self.logout:
+            self.draw_logout(draw)
         self.draw_toast(draw)
         self.fb.show(img)
         self.frame = img
@@ -1233,7 +1318,7 @@ class App:
                 self.text(draw, (W // 2, 70), f"Can't reach {d.name_}", "bold", 14, RED, anchor="mm")
                 self.text(draw, (W // 2, 92), d.snapshot()[2], "sans", 11, MUTED, width=300, anchor="mm")
                 self.text(draw, (W // 2, 112), display_address(d.base), "mono", 10, DIM, width=300, anchor="mm")
-                self.text(draw, (W // 2, 138), "L  log in again or change the daemon", "sans", 10, MUTED, anchor="mm")
+                self.text(draw, (W // 2, 138), "L  log in again or change the daemon  ·  O  log out", "sans", 10, MUTED, anchor="mm")
             elif not all(d.snapshot()[3] for d in self.daemons):
                 self.text(draw, (W // 2, 92), "Connecting…", "sans", 13, MUTED, anchor="mm")
             else:
@@ -1387,6 +1472,19 @@ class App:
         hint = f"tab next · enter {'connect' if lg.focus else 'next'} · esc {back}"
         self.text(draw, (8, H - 7), hint, "sans", 9, DIM, anchor="lm")
 
+    def draw_logout(self, draw):
+        names = ", ".join(display_address(d.base) for d in self.daemons)
+        draw.rounded_rectangle([14, 34, W - 15, H - 22], radius=8, fill=(24, 31, 37), outline=AMBER)
+        self.text(draw, (W // 2, 52), f"Log out of {names}?", "bold", 12, INK, width=W - 50, anchor="mm")
+        lines = self.wrap(draw, "The device revokes its record on the daemon and forgets its token. "
+                                "Logging in again needs the enrollment token.", "sans", 10, W - 50, 3)
+        for i, line in enumerate(lines):
+            self.text(draw, (W // 2, 74 + i * 14), line, "sans", 10, MUTED, anchor="mm")
+        if self.logout == "busy":
+            self.text(draw, (W // 2, H - 36), "Logging out…", "sans", 10, MUTED, anchor="mm")
+        else:
+            self.text(draw, (W // 2, H - 36), "enter log out · any other key cancels", "sans", 10, AMBER, anchor="mm")
+
     def draw_toast(self, draw):
         if not self.toast:
             return
@@ -1403,7 +1501,8 @@ class App:
     # ---- main loop ------------------------------------------------------
 
     def animating(self):
-        if self.detail or self.login:
+        # Spinner patches would draw through the logout confirmation.
+        if self.detail or self.login or self.logout:
             return False
         rows = self.items[self.scroll:self.scroll + self.visible_rows()]
         return any(group(it.session) == 1 for it in rows)
@@ -1432,6 +1531,7 @@ class App:
                 if fd == self.rfd:
                     self.drain_wake()
                     self.finish_login()
+                    self.finish_logout()
                     self.refresh_items()
                     dirty = True
                     continue
@@ -1475,6 +1575,14 @@ def main(argv):
         except LoginError as e:
             print(f"asm-deck: {e}", file=sys.stderr)
             return 1
+        return 0
+    if argv[1:] == ["logout"]:
+        cfg = load_config()
+        if not cfg["daemons"]:
+            print("not logged in")
+            return 0
+        for where, outcome in logout_all(cfg):
+            print(f"logged out of {where}: {LOGOUT_NOTES.get(outcome, outcome)}")
         return 0
     if len(argv) > 1:
         print(__doc__)

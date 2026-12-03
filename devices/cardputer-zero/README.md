@@ -25,8 +25,8 @@ The daemon must listen off-loopback, for example
 asks for two things:
 
 - **Daemon address**: the daemon's `ip:port` as the Cardputer reaches it, for
-  example `192.168.1.20:4600`. A missing port means 4600. A full `http://` or
-  `https://` URL also works.
+  example `192.168.1.20:4600`. The port is required. A full `http://` or
+  `https://` URL with a port also works.
 - **Enrollment token**: run `asm-daemon token` (or `scripts/token.sh`) on the
   daemon's host, or read it in the web client's Connections dialog.
 
@@ -39,6 +39,12 @@ address is reported on the same screen.
 in: to point the device at another daemon, or to log in again after its token
 was revoked. Logging in replaces the configured daemon. Logging in to the same
 daemon again revokes this device's previous record there.
+
+`O` in the list logs out, after a confirmation (Enter; any other key cancels).
+The device revokes its own record on the daemon with its token, forgets the
+token and returns to the login screen. If the daemon can't be reached, the
+token is forgotten anyway and the app says to revoke the device on the daemon.
+From a shell on the device: `asm-deck logout`.
 
 To log in from the install instead, pass the address. You are asked for the
 token, or it is read from a pipe:
@@ -61,6 +67,7 @@ like any enrolled client. To cut it off, find its id with
 | List | `Z`/`C` | page up / down |
 | List | `Enter` | open the session |
 | List | `L` | log in: change the daemon, or log in again |
+| List | `O`, then `Enter` | log out |
 | List | `Esc`, `Q` | quit (holding `Esc` also makes the launcher kill the app) |
 | Session | `1`–`9` | answer with that option |
 | Session | `F`/`X`, `Enter` | move the pointer, answer with it |
