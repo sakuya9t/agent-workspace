@@ -7,6 +7,7 @@
 //!   doing, for `asm-daemon forum pilot`. The token names the copilot, and the
 //!   pair names the only session it can ask about.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use axum::extract::{Path, State};
@@ -27,6 +28,10 @@ pub struct CopilotBody {
     /// Model override; omit (or send `""`) for the agent's own default.
     #[serde(default)]
     model: Option<String>,
+    /// The copilot agent's option toggles (`AgentPlugin::options`), such as
+    /// skipping its permission prompts.
+    #[serde(default)]
+    options: HashMap<String, bool>,
 }
 
 impl CopilotBody {
@@ -34,6 +39,7 @@ impl CopilotBody {
         CopilotSpec {
             agent_plugin_id: self.agent_plugin_id,
             model: super::normalize_model(self.model),
+            options: self.options.into_iter().collect(),
         }
     }
 }

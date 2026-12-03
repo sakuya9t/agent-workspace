@@ -286,7 +286,14 @@ impl SessionManager {
     /// The forum env and note for a session in `workspace_id`. Empty when the
     /// session has no workspace, or the daemon has no agent API yet; best-effort
     /// otherwise, since a session without its forum is still a working session.
-    fn agent_access(&self, session_id: &str, workspace_id: Option<&str>, agent: &str) -> AgentAccess {
+    /// `risky`: the launch turns off one of the agent's guardrails ([`risky`]).
+    fn agent_access(
+        &self,
+        session_id: &str,
+        workspace_id: Option<&str>,
+        agent: &str,
+        risky: bool,
+    ) -> AgentAccess {
         let Some(api) = self.agent_api.lock().clone() else {
             return AgentAccess::default();
         };
@@ -302,7 +309,7 @@ impl SessionManager {
             }
         };
         let command = copilot::forum_command(&api);
-        let (pair, restrict) = self.pair_access(session_id, agent, &command);
+        let (pair, restrict) = self.pair_access(session_id, agent, &command, risky);
         AgentAccess {
             env: vec![
                 (ENV_DAEMON_URL.into(), api.url),
@@ -497,12 +504,7 @@ impl SessionManager {
             bail!("launch requires explicit approval (custom command)");
         }
 
-        // A session is "risky" if it enabled any of the plugin's danger toggles
-        // (e.g. skip-permissions / bypass-sandbox), so the UI can badge it.
-        let risky = plugin
-            .options()
-            .iter()
-            .any(|o| o.danger && ctx.opt(&o.key));
+        let risky = risky(plugin.as_ref(), ctx);
 
         if !Path::new(resolved_cwd).is_dir() {
             bail!("working directory does not exist: {resolved_cwd}");
@@ -511,7 +513,7 @@ impl SessionManager {
         // Apply after both fresh and fork launches have been assembled, and
         // before persisting argv / spawning. A fork must use its destination's
         // branch, not instructions remembered from the origin conversation.
-        let access = self.agent_access(&id, req.workspace_id.as_deref(), plugin.id());
+        let access = self.agent_access(&id, req.workspace_id.as_deref(), plugin.id(), risky);
         workspace_instructions::apply(
             plugin.id(),
             &mut launch,
@@ -1220,6 +1222,13 @@ impl SessionManager {
             sig.reset.store(true, Ordering::Relaxed);
         }
     }
+}
+
+/// Whether a launch turns on any of its plugin's danger toggles (skip-permissions,
+/// bypass-sandbox, …): the session is badged for it, and a copilot's no-editing
+/// flags take it into account ([`crate::copilot::restriction_args`]).
+fn risky(plugin: &dyn AgentPlugin, ctx: &AgentContext) -> bool {
+    plugin.options().iter().any(|o| o.danger && ctx.opt(&o.key))
 }
 
 /// Whether input submits a line: it holds a CR or LF.
@@ -3613,10 +3622,30 @@ mod tests {
         fn detect_binary(&self) -> Option<String> {
             Some("fake-codex".into())
         }
-        fn build_launch(&self, _ctx: &AgentContext) -> Result<crate::plugins::LaunchSpec> {
+        fn options(&self) -> Vec<crate::plugins::AgentOption> {
+            vec![crate::plugins::AgentOption {
+                key: "bypass_approvals".into(),
+                label: "Bypass approvals & sandbox".into(),
+                description: String::new(),
+                danger: true,
+                default: false,
+            }]
+        }
+        fn option_args(&self, key: &str) -> Vec<String> {
+            match key {
+                "bypass_approvals" => vec!["--dangerously-bypass-approvals-and-sandbox".into()],
+                _ => Vec::new(),
+            }
+        }
+        fn build_launch(&self, ctx: &AgentContext) -> Result<crate::plugins::LaunchSpec> {
             Ok(crate::plugins::LaunchSpec {
                 command: "fake-codex".into(),
-                args: vec![],
+                args: ctx
+                    .options
+                    .iter()
+                    .filter(|(_, on)| *on)
+                    .flat_map(|(key, _)| self.option_args(key))
+                    .collect(),
                 env: vec![],
                 requires_approval: false,
             })
@@ -3652,6 +3681,7 @@ mod tests {
             copilot: Some(CopilotSpec {
                 agent_plugin_id: agent.into(),
                 model: None,
+                options: Vec::new(),
             }),
             ..shell_req()
         }
@@ -4041,8 +4071,51 @@ mod tests {
         let again = manager.start_copilot(&main.id, CopilotSpec {
             agent_plugin_id: "codex".into(),
             model: None,
+            options: Vec::new(),
         });
         assert!(again.unwrap_err().to_string().contains("already has a copilot"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_copilot_can_start_without_its_permission_prompts() {
+        let (manager, _backend, dir, root) = pair_manager();
+        let mut req = with_copilot(&root, "codex");
+        req.copilot.as_mut().unwrap().options = vec![("bypass_approvals".into(), true)];
+        let main = manager.create_session(req).unwrap();
+        let pair = manager.db.copilots_of(&main.id).unwrap().pop().unwrap();
+        let copilot = manager.get_session(&pair.copilot_id).unwrap().unwrap();
+
+        // The toggle is the copilot's alone, and it is badged for it.
+        assert!(copilot.args.iter().any(|a| a == "--dangerously-bypass-approvals-and-sandbox"));
+        assert!(copilot.risky && !main.risky);
+        assert!(!main.args.iter().any(|a| a.starts_with("--dangerously")));
+        // Codex's bypass replaces its sandbox, so no read-only flag claims one,
+        // and the note still tells it to change nothing.
+        assert!(!copilot.args.iter().any(|a| a == "--sandbox"), "{:?}", copilot.args);
+        let note = copilot.args.iter().find(|a| a.contains("Workspace forum")).unwrap();
+        assert!(note.contains("Change nothing"));
+
+        // Started later, from the Details panel, it takes the toggle too.
+        manager.stop_session(&copilot.id, true).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !manager.get_session(&copilot.id).unwrap().unwrap().status.is_terminal() {
+            assert!(std::time::Instant::now() < deadline, "the copilot didn't stop");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let later = manager
+            .start_copilot(
+                &main.id,
+                CopilotSpec {
+                    agent_plugin_id: "codex".into(),
+                    model: None,
+                    options: vec![("bypass_approvals".into(), true)],
+                },
+            )
+            .unwrap();
+        let later = manager.get_session(&later.copilot_id).unwrap().unwrap();
+        assert!(later.risky);
+        assert!(!later.args.iter().any(|a| a == "--sandbox"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -4163,7 +4236,19 @@ mod tests {
             });
             manager.db.set_boot_id(id, "boot-before").unwrap();
         }
+        // A second pair, whose copilot was started skipping its approvals.
+        for (id, agent) in [("main-2", "shell"), ("cop-2", "codex")] {
+            insert_with(&manager.db, id, agent, |s| {
+                s.workspace_id = Some("ws1".into());
+                s.working_directory = root.clone();
+                if id == "cop-2" {
+                    s.args = vec!["--dangerously-bypass-approvals-and-sandbox".into()];
+                }
+            });
+            manager.db.set_boot_id(id, "boot-before").unwrap();
+        }
         manager.db.insert_copilot("cop-1", "main-1", "codex", 5, 0).unwrap();
+        manager.db.insert_copilot("cop-2", "main-2", "codex", 6, 0).unwrap();
 
         manager.startup_reconcile().unwrap();
 
@@ -4173,6 +4258,12 @@ mod tests {
         };
         assert_eq!(&spec.args[..2], ["--sandbox", "read-only"]);
         assert!(spec.args.iter().any(|a| a.contains("copilot of the session `shell (main-1)`")));
+        // The one started without approvals comes back so, and without the
+        // sandbox flag its bypass would override.
+        let (spec, _) = calls.iter().find(|(s, _)| s.session_id == "cop-2").unwrap();
+        assert!(spec.args.iter().any(|a| a == "--dangerously-bypass-approvals-and-sandbox"));
+        assert!(!spec.args.iter().any(|a| a == "--sandbox"), "{:?}", spec.args);
+        assert!(spec.args.iter().any(|a| a.contains("copilot of the session `shell (main-2)`")));
         drop(calls);
         let _ = std::fs::remove_dir_all(dir);
     }

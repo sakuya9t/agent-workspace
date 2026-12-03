@@ -4301,13 +4301,10 @@ body.col-resizing iframe {
 .copilot-link:hover {
   text-decoration: underline;
 }
-.copilot-entry .copilot-select {
-  width: auto;
-  padding: 2px 6px;
-  font-size: 12px;
-}
-.copilot-error {
-  flex-basis: 100%;
+/* What a copilot's danger toggle leaves of its no-editing restriction. */
+.copilot-unguarded {
+  color: #e0af68;
+  margin-bottom: 6px;
 }
 
 /* Notify: pick agent sessions to prompt about the open topic. */

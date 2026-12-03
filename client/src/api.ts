@@ -380,6 +380,8 @@ export interface CopilotBody {
   agent_plugin_id: string;
   /** Model override; omit for the agent's own default. */
   model?: string;
+  /** The copilot agent's option toggles (e.g. skipping its permission prompts), keyed by option key. */
+  options?: Record<string, boolean>;
 }
 
 /**

@@ -126,7 +126,12 @@ impl SessionManager {
         }
 
         let instance = self.db.get_instance_for_session(&sess.id)?;
-        let access = self.agent_access(&sess.id, sess.workspace_id.as_deref(), plugin.id());
+        let access = self.agent_access(
+            &sess.id,
+            sess.workspace_id.as_deref(),
+            plugin.id(),
+            risky(plugin.as_ref(), &ctx),
+        );
         workspace_instructions::apply(
             plugin.id(),
             &mut launch,

@@ -67,16 +67,24 @@ pub fn label(session_id: &str, agent: &str) -> String {
 ///
 /// - **claude** loses its file-writing tools, and is pre-approved for the
 ///   forum CLI and read-only git, so reviewing doesn't stop at a permission
-///   prompt for every `git diff`. Anything else it runs still asks.
+///   prompt for every `git diff`. Anything else it runs still asks, unless it
+///   was started skipping permission prompts: then nothing asks, and the
+///   file-writing tools are still gone.
 /// - **codex** runs in its read-only sandbox. That sandbox also blocks
-///   loopback, so its first forum command asks to run outside it.
+///   loopback, so its first forum command asks to run outside it. Started
+///   with the bypass (`risky`), it gets no sandbox flag at all: codex lets the
+///   bypass override `--sandbox read-only` (0.170 runs `danger-full-access`),
+///   so the flag would only make the launch line claim a sandbox it hasn't got.
 /// - **pi** keeps its tools minus `edit` and `write`.
 ///
 /// opencode and agy have no such flag, so for them it's the instructions alone.
 /// None of this is a sandbox for the claude and pi cases: a shell command can
 /// still write a file (even a pre-approved `git diff --output=…` can). It
 /// removes the easy way to, and the note forbids it.
-pub fn restriction_args(agent: &str, forum_command: &str) -> Vec<String> {
+///
+/// `risky`: the launch turns one of the agent's guardrails off (its danger
+/// option, such as skipping permission prompts).
+pub fn restriction_args(agent: &str, forum_command: &str, risky: bool) -> Vec<String> {
     match agent {
         "claude" => {
             let mut args: Vec<String> = ["--disallowedTools", "Edit", "Write", "NotebookEdit"]
@@ -91,6 +99,7 @@ pub fn restriction_args(agent: &str, forum_command: &str) -> Vec<String> {
             }
             args
         }
+        "codex" if risky => Vec::new(),
         "codex" => vec!["--sandbox".into(), "read-only".into()],
         "pi" => vec!["--tools".into(), "read,grep,find,ls,bash".into()],
         _ => Vec::new(),
@@ -267,7 +276,7 @@ mod tests {
 
     #[test]
     fn claude_loses_its_editing_tools_but_keeps_the_forum_and_git_reads() {
-        let args = restriction_args("claude", CMD);
+        let args = restriction_args("claude", CMD, false);
         let deny = args.iter().position(|a| a == "--disallowedTools").unwrap();
         let allow = args.iter().position(|a| a == "--allowedTools").unwrap();
         assert_eq!(&args[deny + 1..allow], ["Edit", "Write", "NotebookEdit"]);
@@ -281,12 +290,25 @@ mod tests {
 
     #[test]
     fn codex_and_pi_are_restricted_and_the_rest_rely_on_the_note() {
-        assert_eq!(restriction_args("codex", CMD), ["--sandbox", "read-only"]);
-        let pi = restriction_args("pi", CMD);
+        assert_eq!(restriction_args("codex", CMD, false), ["--sandbox", "read-only"]);
+        let pi = restriction_args("pi", CMD, false);
         assert_eq!(pi[0], "--tools");
         assert!(pi[1].contains("bash") && !pi[1].contains("edit") && !pi[1].contains("write"));
-        assert!(restriction_args("opencode", CMD).is_empty());
-        assert!(restriction_args("agy", CMD).is_empty());
+        assert!(restriction_args("opencode", CMD, false).is_empty());
+        assert!(restriction_args("agy", CMD, false).is_empty());
+    }
+
+    #[test]
+    fn skipping_permissions_keeps_claudes_editing_tools_away_but_ends_codexs_sandbox() {
+        // Claude skipping its prompts still has no tool to edit with.
+        assert_eq!(
+            restriction_args("claude", CMD, true),
+            restriction_args("claude", CMD, false)
+        );
+        // Codex's bypass overrides `--sandbox read-only`: don't pass a flag
+        // that the launch line would claim and codex would drop.
+        assert!(restriction_args("codex", CMD, true).is_empty());
+        assert_eq!(restriction_args("pi", CMD, true), restriction_args("pi", CMD, false));
     }
 
     #[test]

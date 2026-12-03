@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { api, Session } from "../api";
 import { Target } from "../connectionStore";
@@ -8,6 +8,7 @@ import { isLive } from "../status";
 import { useActiveSession } from "../useActiveSession";
 import { useUiStore } from "../store";
 import { COPILOT_AGENTS, copilotChoices } from "./NewSessionDialog";
+import { StartCopilotDialog } from "./StartCopilotDialog";
 
 interface Props {
   target: Target;
@@ -26,15 +27,15 @@ function agentLabel(s: Pick<Session, "id" | "agent_plugin_id">): string {
  *
  * - On a copilot: whose copilot it is, and its review topic.
  * - On a session with a copilot: the copilot, its state, and the topic.
- * - On a running agent session without one: start one.
+ * - On a running agent session without one: a button that opens the
+ *   Start copilot dialog.
  */
 export function CopilotEntry({ target, session, onOpenTopic }: Props) {
   const { t } = useTranslation();
-  const qc = useQueryClient();
   const { active, activeState } = useActiveSession();
   const setActive = useUiStore((s) => s.setActive);
   const sessions = activeState?.data?.sessions ?? [];
-  const [agent, setAgent] = useState("");
+  const [starting, setStarting] = useState(false);
 
   const offerable =
     !session.copilot_of &&
@@ -46,12 +47,6 @@ export function CopilotEntry({ target, session, onOpenTopic }: Props) {
     enabled: offerable,
   });
   const choices = copilotChoices(plugins);
-  const chosen = agent || choices[0]?.id || "";
-
-  const start = useMutation({
-    mutationFn: () => api.startCopilot(target, session.id, { agent_plugin_id: chosen }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["daemon"] }),
-  });
 
   const open = (s: Session) => {
     if (active) setActive({ daemonId: active.daemonId, sessionId: s.id });
@@ -106,27 +101,17 @@ export function CopilotEntry({ target, session, onOpenTopic }: Props) {
   return (
     <div className="copilot-entry">
       <span className="dim">{t("copilot.label")}</span>
-      <select
-        className="input copilot-select"
-        value={chosen}
-        onChange={(e) => setAgent(e.target.value)}
-        aria-label={t("copilot.label")}
-      >
-        {choices.map((p) => (
-          <option key={p.id} value={p.id}>
-            {p.display_name}
-          </option>
-        ))}
-      </select>
-      <button
-        className="btn tiny"
-        disabled={!chosen || start.isPending}
-        title={t("copilot.help")}
-        onClick={() => start.mutate()}
-      >
-        {start.isPending ? t("copilot.starting") : t("copilot.start")}
+      <button className="btn tiny" title={t("copilot.help")} onClick={() => setStarting(true)}>
+        {t("copilot.open")}
       </button>
-      {start.error && <div className="error copilot-error">{String(start.error)}</div>}
+      {starting && (
+        <StartCopilotDialog
+          target={target}
+          session={session}
+          choices={choices}
+          onClose={() => setStarting(false)}
+        />
+      )}
     </div>
   );
 }

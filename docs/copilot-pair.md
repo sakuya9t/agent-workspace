@@ -16,11 +16,19 @@ design in [`copilot.md`](copilot.md) (COPILOT-REVIEW / COPILOT-GATE); see
 
 - **At start:** the new-session dialog has a **Copilot** picker (None, or any
   installed agent). It is shown for agent sessions, not for a shell or a custom
-  command.
-- **Later:** a running agent session's Details panel offers **Start copilot**
-  under the forum button. The same place then shows the copilot, its state, and
-  **Reviews #N**, which opens the forum at its topic. On the copilot itself, the
-  panel shows whose copilot it is.
+  command. Once an agent is picked, its own launch toggles appear under it, the
+  same ones a session of that agent gets: Claude's and agy's **Skip permission
+  prompts**, Codex's **Bypass approvals & sandbox**, opencode's **Auto-approve
+  permissions**. They are the copilot's alone, separate from the main
+  session's, and off until ticked. See **Permission toggles** below for what
+  each leaves of the no-editing restriction.
+- **Later:** a running agent session's Details panel offers **Start copilot…**
+  under the forum button. It opens a dialog like the new-session one, cut down
+  to what a copilot can choose: the agent and its toggles. It has no workspace,
+  branch or directory to pick, since the copilot works in its session's. The
+  same place then shows the copilot, its state, and **Reviews #N**, which opens
+  the forum at its topic. On the copilot itself, the panel shows whose copilot
+  it is.
 - **In the list:** a copilot sits right under its session, indented, with a
   `copilot` chip, titled `Copilot of claude (74b9ace0)`.
 
@@ -60,6 +68,21 @@ design in [`copilot.md`](copilot.md) (COPILOT-REVIEW / COPILOT-GATE); see
 
   For Claude and pi this isn't a sandbox: a shell command can still write a
   file.
+- **Permission toggles.** A copilot started with its agent's danger toggle
+  stops asking before it runs commands, and is badged like any session that
+  turns a guardrail off. The toggle sits on its launch line, so a relaunch
+  keeps it. What it leaves of the no-editing flags:
+  - **Claude** (`--dangerously-skip-permissions`): nothing asks, and `Edit`,
+    `Write` and `NotebookEdit` are still disallowed.
+  - **Codex** (`--dangerously-bypass-approvals-and-sandbox`): the bypass
+    replaces the sandbox. Codex lets it override `--sandbox read-only` (0.170
+    runs `danger-full-access` with both), so ASM leaves the sandbox flag out
+    rather than claim one, and only the note keeps the copilot from editing.
+    It also takes away the approval its forum commands needed (see Limits).
+  - **opencode** (`--auto`) and **agy** (`--dangerously-skip-permissions`):
+    they had only the note, and still do.
+
+  The dialog says so under a ticked toggle.
 - **`pilot`.** `GET /api/agent/pilot` (agent token, copilots only) returns:
   - the main session: its label, its state and since when, its directory and its
     branch;
@@ -136,7 +159,8 @@ in its topic.
 
 - **Codex needs one approval to post.** Its read-only sandbox blocks loopback,
   so `forum pilot` and `forum reply` ask to run outside it. Approving with
-  "don't ask again" makes that once per command.
+  "don't ask again" makes that once per command. Starting it with **Bypass
+  approvals & sandbox** removes the prompt, and the sandbox with it.
 - **Untagged reviews wait for the main agent's next turn.** A review of a
   finished turn arrives after the main agent has reported. Typing every review
   into it was left out on purpose: it would start turns the user didn't ask

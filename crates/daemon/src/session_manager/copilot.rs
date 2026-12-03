@@ -40,6 +40,12 @@ pub struct CopilotSpec {
     pub agent_plugin_id: String,
     /// Model override; `None` starts the agent on its own default.
     pub model: Option<String>,
+    /// The copilot agent's option toggles, as a session's
+    /// ([`CreateSessionRequest::options`]). A danger toggle, such as skipping
+    /// permission prompts, stops it asking before it runs a command; what it
+    /// does to the copilot's no-editing flags is up to
+    /// [`copilot::restriction_args`].
+    pub options: Vec<(String, bool)>,
 }
 
 /// Set by the daemon, never a client, on the request that launches a copilot.
@@ -99,6 +105,7 @@ impl SessionManager {
         // A missing binary fails here, not later in the background.
         plugin.build_launch(&AgentContext {
             model: spec.model.clone(),
+            options: spec.options.clone(),
             ..Default::default()
         })?;
         Ok(plugin)
@@ -236,7 +243,7 @@ impl SessionManager {
                 branch: None,
                 create_branch: false,
                 base_ref: None,
-                options: Vec::new(),
+                options: spec.options.clone(),
                 model: spec.model.clone(),
                 fork: None,
                 copilot: None,
@@ -297,12 +304,15 @@ impl SessionManager {
     }
 
     /// The pair note and launch restrictions for `session_id`, if it is in a
-    /// pair. A main session hears about its current copilot only.
+    /// pair. A main session hears about its current copilot only. `risky`: the
+    /// launch turns one of its agent's guardrails off (see
+    /// [`copilot::restriction_args`]).
     pub(super) fn pair_access(
         &self,
         session_id: &str,
         agent: &str,
         forum_command: &str,
+        risky: bool,
     ) -> (Option<copilot::PairNote>, Vec<String>) {
         if let Ok(Some(seat)) = self.db.copilot_seat(session_id) {
             let main = match self.db.get_session(&seat.main_id) {
@@ -317,7 +327,7 @@ impl SessionManager {
                     },
                     thread: seat.thread_id,
                 }),
-                copilot::restriction_args(agent, forum_command),
+                copilot::restriction_args(agent, forum_command, risky),
             );
         }
         match self.current_copilot(session_id) {

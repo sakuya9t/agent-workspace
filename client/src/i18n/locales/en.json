@@ -473,7 +473,12 @@
     "of": "Copilot of",
     "reviews": "Reviews #{{id}}",
     "start": "Start copilot",
-    "starting": "Starting…"
+    "open": "Start copilot…",
+    "dialogTitle": "Start a copilot",
+    "starting": "Starting…",
+    "unguarded": "The copilot won't stop to ask before it runs a command. It is still told to change nothing.",
+    "unguardedClaude": "Its file-editing tools stay removed, but a shell command could still write.",
+    "unguardedCodex": "This also lifts Codex's read-only sandbox: only its instructions keep it from editing."
   },
   "forum": {
     "title": "Workspace forum",

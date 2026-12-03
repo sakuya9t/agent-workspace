@@ -220,11 +220,39 @@ async function main() {
       agent.dispatchEvent(new Event('change', { bubbles: true }));
       return true;
     })()`);
-  await pickAgent("claude");
-  check("the new-session dialog offers a copilot for an agent", await waitFor("!!document.querySelector('.modal .copilot-select')"));
   await pickAgent("shell");
-  check("…but not for a shell", await waitFor("!document.querySelector('.modal .copilot-select')"));
-  await evalJs("document.querySelector('.modal-backdrop').click(), true");
+  check("the new-session dialog offers no copilot for a shell", await waitFor("!document.querySelector('.modal .copilot-select')"));
+  await pickAgent("claude");
+  check("…but does for an agent", await waitFor("!!document.querySelector('.modal .copilot-select')"));
+  check("…with no copilot toggles until one is picked", await evalJs("!document.querySelector('.modal .copilot-options')"));
+  await pickSelect(evalJs, ".modal .copilot-select", "codex");
+  const bypass = (scope) =>
+    `[...document.querySelectorAll('${scope} .copilot-options .checkbox')].find((l) => l.textContent.includes('Bypass approvals'))`;
+  check("picking Codex offers its permission override for the copilot", await waitFor(`!!${bypass(".modal")}`));
+  await evalJs(`${bypass(".modal")}.querySelector('input').click(), true`);
+  check(
+    "…and says turning it on lifts the read-only sandbox",
+    await waitFor("document.querySelector('.modal .copilot-options').textContent.includes(\"read-only sandbox\")"),
+  );
+  await screenshot(S, "dialog-copilot-bypass.png");
+  await evalJs("[...document.querySelectorAll('.modal .modal-actions .btn.primary')].pop().click(), true");
+  const before = new Set([main.id, copilot.id]);
+  const started = await until(async () =>
+    (await sessions()).find((s) => s.copilot_of && !before.has(s.id) && s.copilot_of !== main.id),
+  );
+  check("the dialog starts a session with that copilot", !!started && started.agent_plugin_id === "codex");
+  const startedArgv = JSON.parse((started && (await until(() => logOf(started.id, "argv")))) || "[]");
+  check(
+    "…launched with the bypass and no read-only sandbox flag",
+    startedArgv.includes("--dangerously-bypass-approvals-and-sandbox") && !startedArgv.includes("--sandbox"),
+    startedArgv.filter((a) => a.startsWith("--")).join(" "),
+  );
+  const startedMain = started && (await sessions()).find((s) => s.id === started.copilot_of);
+  check(
+    "…while the toggle stays the copilot's: it is badged risky, its session isn't",
+    started?.risky === true && startedMain?.risky === false,
+  );
+  if (startedMain) await sb.api(`/api/sessions/${startedMain.id}/stop?force=true`, { method: "POST" });
 
   // ── a running session can be given one later ──────────────────────────────
   const { session: solo } = await sb.api("/api/sessions", {
@@ -238,18 +266,36 @@ async function main() {
     rows.find((r) => !r.classList.contains('copilot-row') && !r.nextElementSibling?.classList.contains('copilot-row')).click();
     return true;
   })()`);
-  check("a session without one offers to start a copilot", await waitFor("!!document.querySelector('.copilot-entry .copilot-select')"));
-  await evalJs(`(() => {
-    const sel = document.querySelector('.copilot-entry .copilot-select');
-    const set = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
-    set.call(sel, 'codex');
-    sel.dispatchEvent(new Event('change', { bubbles: true }));
-    return true;
-  })()`);
-  await sleep(100);
+  check("a session without one offers to start a copilot", await waitFor("!!document.querySelector('.copilot-entry .btn')"));
   await evalJs("document.querySelector('.copilot-entry .btn').click(), true");
+  check("…in a dialog of its own", await waitFor("!!document.querySelector('.copilot-dialog .copilot-select')"));
+  check(
+    "…that asks only for the agent and its toggles: no workspace, branch or directory",
+    await evalJs(`(() => {
+      const d = document.querySelector('.copilot-dialog');
+      const labels = [...d.querySelectorAll('.form-label')].map((l) => l.textContent.trim());
+      return d.querySelectorAll('select').length === 1 && labels.length === 1 && labels[0] === 'Agent'
+        && !d.querySelector('.seg, input[type=text], input:not([type])');
+    })()`),
+  );
+  await pickSelect(evalJs, ".copilot-dialog .copilot-select", "codex");
+  check("…with the copilot's permission override", await waitFor(`!!${bypass(".copilot-dialog")}`));
+  await evalJs(`${bypass(".copilot-dialog")}.querySelector('input').click(), true`);
+  check(
+    "…and the same warning as the new-session dialog",
+    await waitFor("document.querySelector('.copilot-dialog .copilot-options').textContent.includes(\"read-only sandbox\")"),
+  );
+  await screenshot(S, "start-copilot-dialog.png");
+  await evalJs("document.querySelector('.copilot-dialog .modal-actions .btn.primary').click(), true");
+  check("starting it closes the dialog", await waitFor("!document.querySelector('.copilot-dialog')"));
   const late = await until(async () => (await sessions()).find((s) => s.copilot_of === solo.id));
   check("…which starts one", !!late && late.agent_plugin_id === "codex");
+  const lateArgv = JSON.parse((late && (await until(() => logOf(late.id, "argv")))) || "[]");
+  check(
+    "…skipping its approvals, as the toggle asked",
+    lateArgv.includes("--dangerously-bypass-approvals-and-sandbox") && late?.risky === true,
+    lateArgv.filter((a) => a.startsWith("--")).join(" "),
+  );
   check(
     "…and the panel then shows it",
     await waitFor(`!!document.querySelector('.copilot-entry') && document.querySelector('.copilot-entry').textContent.includes('codex (${(late?.id ?? "").slice(0, 8)})')`),
@@ -265,6 +311,17 @@ async function main() {
   await sb.api(`/api/sessions/${main.id}/archive?force=true`, { method: "POST" });
   const archived = (await sessions()).find((s) => s.id === copilot.id);
   check("archiving the session archives its copilot", archived?.status === "archived", archived?.status);
+}
+
+/** Pick `value` in the `<select>` at `selector`, the way React sees a user do it. */
+function pickSelect(evalJs, selector, value) {
+  return evalJs(`(() => {
+    const sel = document.querySelector(${JSON.stringify(selector)});
+    const set = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+    set.call(sel, ${JSON.stringify(value)});
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  })()`);
 }
 
 async function screenshot(S, name) {
