@@ -269,16 +269,40 @@ async function main() {
   check("a session without one offers to start a copilot", await waitFor("!!document.querySelector('.copilot-entry .btn')"));
   await evalJs("document.querySelector('.copilot-entry .btn').click(), true");
   check("…in a dialog of its own", await waitFor("!!document.querySelector('.copilot-dialog .copilot-select')"));
+  await pickSelect(evalJs, ".copilot-dialog .copilot-select", "codex");
+  // Codex lists its models through its app-server, which the stand-in isn't:
+  // the list comes back empty once that gives up, and the dropdown still offers
+  // the default and Custom….
+  const dialogModel =
+    "[...document.querySelectorAll('.copilot-dialog select')].find((s) => [...s.options].some((o) => o.value === '__custom__'))";
+  check("…with the agent's Model dropdown", await waitFor(`!!${dialogModel}`, 25000));
   check(
-    "…that asks only for the agent and its toggles: no workspace, branch or directory",
+    "…and nothing else to set up: no workspace, branch or directory",
     await evalJs(`(() => {
       const d = document.querySelector('.copilot-dialog');
       const labels = [...d.querySelectorAll('.form-label')].map((l) => l.textContent.trim());
-      return d.querySelectorAll('select').length === 1 && labels.length === 1 && labels[0] === 'Agent'
+      return d.querySelectorAll('select').length === 2 && labels.join() === 'Agent,Model'
         && !d.querySelector('.seg, input[type=text], input:not([type])');
     })()`),
   );
-  await pickSelect(evalJs, ".copilot-dialog .copilot-select", "codex");
+  await evalJs(`(() => {
+    const sel = ${dialogModel};
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(sel, '__custom__');
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  })()`);
+  const startBtn = "document.querySelector('.copilot-dialog .modal-actions .btn.primary')";
+  check(
+    "Custom… asks for a model id, and Start waits for one",
+    (await waitFor("!!document.querySelector('.copilot-dialog input.input.mono')")) && (await evalJs(`${startBtn}.disabled`)),
+  );
+  await evalJs(`(() => {
+    const input = document.querySelector('.copilot-dialog input.input.mono');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'gpt-test');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  })()`);
+  check("…then lets it start", await waitFor(`!${startBtn}.disabled`));
   check("…with the copilot's permission override", await waitFor(`!!${bypass(".copilot-dialog")}`));
   await evalJs(`${bypass(".copilot-dialog")}.querySelector('input').click(), true`);
   check(
@@ -295,6 +319,11 @@ async function main() {
     "…skipping its approvals, as the toggle asked",
     lateArgv.includes("--dangerously-bypass-approvals-and-sandbox") && late?.risky === true,
     lateArgv.filter((a) => a.startsWith("--")).join(" "),
+  );
+  check(
+    "…on the model picked in the dialog",
+    lateArgv.some((a, i) => a === "-m" && lateArgv[i + 1] === "gpt-test"),
+    lateArgv.filter((a) => !a.includes(" ")).join(" "),
   );
   check(
     "…and the panel then shows it",

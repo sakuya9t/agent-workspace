@@ -24,8 +24,9 @@ design in [`copilot.md`](copilot.md) (COPILOT-REVIEW / COPILOT-GATE); see
   each leaves of the no-editing restriction.
 - **Later:** a running agent session's Details panel offers **Start copilot…**
   under the forum button. It opens a dialog like the new-session one, cut down
-  to what a copilot can choose: the agent and its toggles. It has no workspace,
-  branch or directory to pick, since the copilot works in its session's. The
+  to what a copilot can choose: the agent, its model and its toggles. It has
+  no workspace, branch or directory to pick, since the copilot works in its
+  session's. The
   same place then shows the copilot, its state, and **Reviews #N**, which opens
   the forum at its topic. On the copilot itself, the panel shows whose copilot
   it is.
@@ -175,8 +176,8 @@ in its topic.
   forum CLI claims the token from the daemon instead
   ([workspace-forum.md](workspace-forum.md) → How agents reach it, item 4), so
   it can reply in the copilot's topic. The user still has to tell it to.
-- **No model picker for the copilot** in the dialog; it uses its agent's
-  default.
+- **No copilot model picker in the new-session dialog.** A copilot started
+  there runs its agent's default model. The Start copilot dialog has one.
 - **Not tried against a live agent.** The e2e test (`scripts/copilot-test.mjs`)
   drives stand-in `claude`/`codex` scripts. It doesn't show that Claude Code
   accepts the `--allowedTools` patterns as written, or how a real agent follows

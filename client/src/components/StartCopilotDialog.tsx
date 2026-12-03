@@ -4,6 +4,14 @@ import { useTranslation } from "react-i18next";
 import { api, type PluginInfo, type Session } from "../api";
 import { Target } from "../connectionStore";
 import { CopilotOptionToggles, effectiveOptions } from "./AgentOptionToggles";
+import {
+  DEFAULT_MODEL,
+  launchModel,
+  modelChoiceOk,
+  ModelPicker,
+  useAgentModels,
+  type ModelChoice,
+} from "./ModelPicker";
 
 interface Props {
   target: Target;
@@ -16,9 +24,9 @@ interface Props {
 
 /**
  * Give a running session a copilot: the new-session dialog cut down to what a
- * copilot can choose, its agent and that agent's launch toggles (such as
- * skipping its permission prompts). It has no workspace or branch to pick:
- * it works in its session's directory, which it never owns.
+ * copilot can choose, its agent, model and launch toggles (such as skipping
+ * its permission prompts). It has no workspace or branch to pick: it works in
+ * its session's directory, which it never owns.
  */
 export function StartCopilotDialog({ target, session, choices, onClose }: Props) {
   const { t } = useTranslation();
@@ -26,12 +34,15 @@ export function StartCopilotDialog({ target, session, choices, onClose }: Props)
   const [agent, setAgent] = useState(choices[0]?.id ?? "");
   // The toggles the user changed; the rest are at their default.
   const [options, setOptions] = useState<Record<string, boolean>>({});
+  const [model, setModel] = useState<ModelChoice>(DEFAULT_MODEL);
   const plugin = choices.find((p) => p.id === agent);
+  const modelInfo = useAgentModels(target, agent, true);
 
   const start = useMutation({
     mutationFn: () =>
       api.startCopilot(target, session.id, {
         agent_plugin_id: agent,
+        model: launchModel(model),
         options: effectiveOptions(plugin?.options, options),
       }),
     onSuccess: () => {
@@ -61,9 +72,11 @@ export function StartCopilotDialog({ target, session, choices, onClose }: Props)
           className="input copilot-select"
           value={agent}
           onChange={(e) => {
-            // Toggles are per agent: a danger one never carries over.
+            // Toggles and models are per agent: a danger toggle never carries
+            // over, and a Claude alias means nothing to Codex.
             setAgent(e.target.value);
             setOptions({});
+            setModel(DEFAULT_MODEL);
           }}
         >
           {choices.map((p) => (
@@ -73,6 +86,8 @@ export function StartCopilotDialog({ target, session, choices, onClose }: Props)
           ))}
         </select>
         {plugin?.binary_path && <div className="dim small mono">{plugin.binary_path}</div>}
+
+        <ModelPicker info={modelInfo} value={model} onChange={setModel} />
 
         <div className="dim small">{t("copilot.help")}</div>
         <CopilotOptionToggles plugin={plugin} values={options} onChange={setOptions} />
@@ -85,7 +100,7 @@ export function StartCopilotDialog({ target, session, choices, onClose }: Props)
           </button>
           <button
             className="btn primary"
-            disabled={!agent || start.isPending}
+            disabled={!agent || !modelChoiceOk(modelInfo, model) || start.isPending}
             onClick={() => start.mutate()}
           >
             {start.isPending ? t("copilot.starting") : t("copilot.start")}
