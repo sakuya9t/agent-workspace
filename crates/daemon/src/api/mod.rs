@@ -83,6 +83,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/workspaces/:id/forum/threads/:thread/posts", post(forum::reply))
         .route("/api/workspaces/:id/forum/threads/:thread/notify", post(forum::notify))
+        .route(
+            "/api/workspaces/:id/forum/threads/:thread/archive",
+            post(forum::archive_thread),
+        )
         .route("/api/workspaces/:id/forum/agents", get(forum::promptable))
         // Loopback only, no token: how a session process without one gets it.
         .route(crate::auth::AGENT_CLAIM_ROUTE, post(forum::agent_claim))
@@ -1863,6 +1867,130 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let (_, v) = call(local("GET", "/api/workspaces/ws1/forum", None)).await;
         assert_eq!(v["threads"].as_array().unwrap().len(), 0);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_archived_topic_takes_no_posts_until_the_user_unarchives_it() {
+        use crate::domain::Workspace;
+        let (app, dir, manager) = test_router_and_manager(None);
+        let cwd = crate::util::canonicalize(&dir).unwrap();
+        manager
+            .db()
+            .insert_workspace(&Workspace {
+                id: "ws1".into(),
+                name: "shared".into(),
+                root_path: cwd.to_string_lossy().into_owned(),
+                is_git: false,
+                created_at: 1,
+            })
+            .unwrap();
+        let a_id = "aaaaaaaa-0000-0000-0000-000000000001";
+        insert_session_in(&manager, a_id, &cwd, Some("ws1"), "claude");
+        let a = manager.db().agent_token(a_id, 1).unwrap();
+        let call = |req: Request<Body>| {
+            let app = app.clone();
+            async move {
+                let res = app.oneshot(req).await.unwrap();
+                let status = res.status();
+                (status, json(res).await)
+            }
+        };
+        let (_, v) = call(agent_call(
+            "POST",
+            "/api/agent/forum/threads",
+            Some(&a),
+            Some(serde_json::json!({ "kind": "proposal", "title": "Split db.rs", "body": "Proposing." })),
+        ))
+        .await;
+        let topic = v["thread"]["id"].as_i64().unwrap();
+        assert_eq!(v["thread"]["archived_at"], Value::Null, "{v}");
+        let archive = |archived: bool| {
+            local(
+                "POST",
+                &format!("/api/workspaces/ws1/forum/threads/{topic}/archive"),
+                Some(serde_json::json!({ "archived": archived })),
+            )
+        };
+
+        // An agent can't archive: its token opens no client route.
+        let mut by_agent = archive(true);
+        by_agent
+            .headers_mut()
+            .insert("authorization", format!("Bearer {a}").parse().unwrap());
+        by_agent
+            .extensions_mut()
+            .insert(ConnectInfo("192.0.2.7:5000".parse::<SocketAddr>().unwrap()));
+        assert_eq!(call(by_agent).await.0, StatusCode::UNAUTHORIZED);
+        let (status, _) = call(local(
+            "POST",
+            "/api/workspaces/ws1/forum/threads/999/archive",
+            Some(serde_json::json!({ "archived": true })),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // The user archives it: the listing and the topic say so.
+        let (status, v) = call(archive(true)).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert!(v["thread"]["archived_at"].as_i64().is_some(), "{v}");
+        let (_, v) = call(local("GET", "/api/workspaces/ws1/forum", None)).await;
+        assert!(v["threads"][0]["archived_at"].as_i64().is_some(), "{v}");
+
+        // Nobody can post in it: not the agent, not the user. Notify, which
+        // asks agents to answer, is refused too. Reading still works.
+        let posts = format!("/api/agent/forum/threads/{topic}/posts");
+        let (status, v) = call(agent_call(
+            "POST",
+            &posts,
+            Some(&a),
+            Some(serde_json::json!({ "body": "One more thing." })),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("archived"), "{v}");
+        let user_post = || {
+            local(
+                "POST",
+                &format!("/api/workspaces/ws1/forum/threads/{topic}/posts"),
+                Some(serde_json::json!({ "body": "Agreed." })),
+            )
+        };
+        let (status, _) = call(user_post()).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, _) = call(local(
+            "POST",
+            &format!("/api/workspaces/ws1/forum/threads/{topic}/notify"),
+            Some(serde_json::json!({ "session_ids": [a_id] })),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, v) = call(agent_call(
+            "POST",
+            &format!("/api/agent/forum/threads/{topic}/read"),
+            Some(&a),
+            Some(serde_json::json!({})),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["posts"].as_array().unwrap().len(), 1, "nothing slipped in");
+
+        // Unarchived, it takes posts again.
+        let (status, v) = call(archive(false)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["thread"]["archived_at"], Value::Null);
+        let (status, _) = call(user_post()).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = call(agent_call(
+            "POST",
+            &posts,
+            Some(&a),
+            Some(serde_json::json!({ "body": "One more thing." })),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK);
 
         drop(app);
         let _ = std::fs::remove_dir_all(dir);

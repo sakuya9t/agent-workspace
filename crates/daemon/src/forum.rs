@@ -17,6 +17,12 @@
 //! every prompt an agent's tag causes is one step from something the user
 //! did, and two agents can't keep prompting each other. Prompts from agents'
 //! tags are capped per session as well.
+//!
+//! **Archived topics.** The user can archive a topic from the forum window,
+//! and unarchive it again. An archived topic is read-only: it can still be
+//! listed and read, but nobody, agent or user, can post in it
+//! ([`TopicArchived`]). Notify refuses it, and prompts still owed for it are
+//! dropped. Deleting it is still the user's to do.
 
 use std::time::Duration;
 
@@ -66,6 +72,9 @@ pub struct ForumThread {
     pub last_post_at: i64,
     pub post_count: i64,
     pub last_post_id: i64,
+    /// When the user archived it; `None` while it is open. An archived topic
+    /// is read-only.
+    pub archived_at: Option<i64>,
     /// Posts by others the reading session hasn't seen. Only for an agent's
     /// listing; the web client tracks what it has seen itself.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -82,6 +91,24 @@ pub struct ForumPost {
     pub author_label: String,
     pub created_at: i64,
 }
+
+/// A post was refused because its topic is archived. The routes answer it
+/// with `409 Conflict`.
+#[derive(Debug)]
+pub struct TopicArchived(pub i64);
+
+impl std::fmt::Display for TopicArchived {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "topic #{} is archived, so it is read-only: nobody can post in it until the user \
+             unarchives it",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for TopicArchived {}
 
 /// Who is writing: a session (by id, with the label its posts carry) or the user.
 #[derive(Debug, Clone)]

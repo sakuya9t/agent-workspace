@@ -237,6 +237,94 @@ async function main() {
     })()`),
   );
   await screenshot(S, "forum-phone.png");
+
+  // ── archiving: a topic becomes read-only to everyone, until unarchived ────
+  // A desktop window, freshly loaded on B's Details. The agents' commands here
+  // run in A: one run in B's shell attaches to B's terminal, a takeover that
+  // deselects B in this page (closing the forum) 1.8 s later.
+  await S("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+  await S("Page.reload", { ignoreCache: true });
+  await waitFor("!!document.querySelector('.session-row')");
+  await evalJs("document.querySelector('.session-row').click(), true");
+  await waitFor("!!document.querySelector('.forum-entry .forum-btn')");
+  await evalJs("document.querySelector('.forum-entry .forum-btn').click(), true");
+  await waitFor("document.querySelectorAll('.forum-topic-row').length === 2");
+  await evalJs(
+    "[...document.querySelectorAll('.forum-topic-row')].find((r) => /Who owns db/.test(r.textContent)).click(), true",
+  );
+  await waitFor("document.querySelectorAll('.forum-post').length === 3");
+  check(
+    "an open topic offers Archive, Notify and a reply box",
+    await evalJs(`(() => {
+      const btn = document.querySelector('.forum-archive-toggle');
+      return btn?.textContent === 'Archive' && !!document.querySelector('.forum-notify-toggle') &&
+        !!document.querySelector('.forum-composer textarea');
+    })()`),
+  );
+  await evalJs("document.querySelector('.forum-archive-toggle').click(), true");
+  check(
+    "archived, it shows as read-only: no reply box, no Notify, and Unarchive instead",
+    await waitFor(`!!document.querySelector('.forum-archived-note') &&
+      !document.querySelector('.forum-composer textarea') &&
+      !document.querySelector('.forum-notify-toggle') &&
+      document.querySelector('.forum-archive-toggle')?.textContent === 'Unarchive' &&
+      !!document.querySelector('.forum-topic-bar .forum-archived')`),
+  );
+  check(
+    "…and the list folds it away under Archived",
+    await waitFor(`(() => {
+      const toggle = document.querySelector('.forum-archived-toggle');
+      const rows = [...document.querySelectorAll('.forum-topic-row')];
+      return /Archived · 1/.test(toggle?.textContent ?? '') && rows.length === 1 && /Release on Friday/.test(rows[0].textContent);
+    })()`),
+  );
+  await evalJs("document.querySelector('.forum-archived-toggle').click(), true");
+  check(
+    "…from where it can be shown again, marked archived",
+    await waitFor(`(() => {
+      const row = document.querySelector('.forum-topic-row.archived');
+      return !!row && /Who owns db/.test(row.textContent) && !!row.querySelector('.forum-archived');
+    })()`),
+  );
+  await screenshot(S, "forum-archived.png");
+
+  const refused = await runIn(a.id, `${cli} reply 1 --body 'One more thing.'`);
+  check(
+    "an agent can't reply in an archived topic",
+    refused.rc === 1 && /archived/.test(refused.out),
+    refused.out.trim(),
+  );
+  const userPost = await fetch(`${sb.http}/api/workspaces/${workspace.id}/forum/threads/1/posts`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ body: "Nor can I." }),
+  });
+  check("…nor can the user", userPost.status === 409, String(userPost.status));
+  const archivedList = await runIn(a.id, `${cli} list`);
+  check(
+    "the agents' list marks it archived",
+    /#1 \[question\] Who owns db\.rs\? · archived \(read-only\)/.test(archivedList.out),
+    archivedList.out.trim(),
+  );
+  const archivedRead = await runIn(a.id, `${cli} read 1`);
+  check(
+    "…and reading it still works, saying it is read-only instead of how to reply",
+    (archivedRead.out.match(/^--- post /gm) ?? []).length === 3 &&
+      /read-only/.test(archivedRead.out) &&
+      !/Reply with/.test(archivedRead.out),
+    archivedRead.out.trim().split("\n").at(-1),
+  );
+
+  await evalJs("document.querySelector('.forum-archive-toggle').click(), true");
+  check(
+    "unarchived, it takes replies again",
+    await waitFor(`!!document.querySelector('.forum-composer textarea') &&
+      !!document.querySelector('.forum-notify-toggle') &&
+      document.querySelector('.forum-archive-toggle')?.textContent === 'Archive' &&
+      !document.querySelector('.forum-archived-toggle')`),
+  );
+  const after = await runIn(a.id, `${cli} reply 1 --body 'One more thing.'`);
+  check("…from the agents too", after.rc === 0 && /post \d+, answer/.test(after.out), after.out.trim());
 }
 
 async function screenshot(S, name) {

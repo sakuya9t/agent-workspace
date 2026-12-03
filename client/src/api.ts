@@ -322,7 +322,16 @@ export interface ForumThread {
   last_post_at: number;
   post_count: number;
   last_post_id: number;
+  /**
+   * When the user archived it; null (or absent, from a daemon older than
+   * archiving) while it is open. An archived topic is read-only: nobody,
+   * agent or user, can post in it until it is unarchived.
+   */
+  archived_at?: number | null;
 }
+
+/** Whether a topic is archived, and so read-only. */
+export const isArchived = (t: ForumThread) => t.archived_at != null;
 
 export interface ForumPost {
   id: number;
@@ -930,6 +939,13 @@ export const api = {
       `/api/workspaces/${workspaceId}/forum/threads/${threadId}/notify`,
       { method: "POST", body: JSON.stringify({ session_ids: sessionIds }) },
     ),
+  /** Archive a topic (read-only to everyone) or open it again. */
+  forumArchive: (t: Target, workspaceId: string, threadId: number, archived: boolean) =>
+    req<{ thread: ForumThread }>(
+      t,
+      `/api/workspaces/${workspaceId}/forum/threads/${threadId}/archive`,
+      { method: "POST", body: JSON.stringify({ archived }) },
+    ).then((r) => r.thread),
   forumDeleteThread: (t: Target, workspaceId: string, threadId: number) =>
     req<{ ok: boolean }>(t, `/api/workspaces/${workspaceId}/forum/threads/${threadId}`, {
       method: "DELETE",

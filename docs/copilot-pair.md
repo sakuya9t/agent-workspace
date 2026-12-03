@@ -120,6 +120,11 @@ through the forum (see below). The copilot is prompted by
   gets one request when it's free, however many turns ended meanwhile. The
   coordinator's memory is in-process only: after a daemon restart a copilot just
   waits for the next turn.
+- **An archived topic.** While the user has the copilot's topic archived, the
+  copilot can't post there, so it is asked for no reviews: what it was owed is
+  dropped, and the next finished turn after the topic is unarchived is
+  reviewed as usual (see [workspace-forum.md](workspace-forum.md) → Model,
+  **Archived**).
 - **Whose review it is.** A review takes after the main agent's turns it
   covers. If one of them was the user's, so is the review, and its tags prompt
   the main agent. If only the copilot's tags started them, the review is on the

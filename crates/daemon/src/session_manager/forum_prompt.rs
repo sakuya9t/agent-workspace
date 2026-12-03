@@ -16,7 +16,8 @@
 //! session is owed waits until it is idle and nobody has typed into it for
 //! [`copilot::USER_TYPING_GRACE`]. Then one line names every topic it is owed.
 //! A topic it has read meanwhile is dropped, except one the user asked it to
-//! look at. A prompt owed only to agents' tags waits for that session's
+//! look at. So is one archived (or deleted) meanwhile, since nobody can answer
+//! in it. A prompt owed only to agents' tags waits for that session's
 //! allowance ([`forum::AGENT_PROMPT_GAP`], [`forum::AGENT_PROMPTS_PER_HOUR`]).
 //!
 //! **Answers end the exchange.** A prompt owed only to agents' tags starts a
@@ -186,7 +187,8 @@ impl SessionManager {
     }
 
     /// The user asks `sessions` to look at topic `thread_id`. Each is prompted
-    /// once it is idle, whether or not it has read the topic.
+    /// once it is idle, whether or not it has read the topic. Refused with
+    /// [`forum::TopicArchived`] for an archived topic, which nobody can answer in.
     pub fn forum_notify(
         &self,
         workspace_id: &str,
@@ -197,6 +199,9 @@ impl SessionManager {
             .db
             .forum_thread(workspace_id, thread_id, None)?
             .ok_or_else(|| anyhow!("no such topic in this workspace's forum"))?;
+        if thread.archived_at.is_some() {
+            return Err(forum::TopicArchived(thread.id).into());
+        }
         let reachable: HashSet<String> = self
             .forum_promptable(workspace_id)?
             .into_iter()
@@ -285,7 +290,8 @@ impl SessionManager {
             return Ok(());
         };
 
-        // Drop what it has read on its own since.
+        // Drop what it has read on its own since, and what nobody can answer
+        // in any more: a topic archived or deleted since.
         let owed = self
             .forum_prompts
             .lock()
@@ -296,7 +302,11 @@ impl SessionManager {
         let mut due: Vec<(i64, Owed)> = Vec::new();
         let mut read: Vec<(i64, i64)> = Vec::new();
         for (thread, o) in owed {
-            if o.why == PromptWhy::Asked || self.db.forum_read_up_to(session, thread)? < o.post {
+            if !self.db.forum_topic_open(thread)? {
+                read.push((thread, o.post));
+            } else if o.why == PromptWhy::Asked
+                || self.db.forum_read_up_to(session, thread)? < o.post
+            {
                 due.push((thread, o));
             } else {
                 read.push((thread, o.post));

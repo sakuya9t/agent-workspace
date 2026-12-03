@@ -9,6 +9,7 @@ import {
   ForumPost,
   ForumPromptable,
   ForumThread,
+  isArchived,
 } from "../api";
 import { Target } from "../connectionStore";
 import { forumSeen, markForumSeen } from "../forumSeen";
@@ -56,6 +57,11 @@ export function ForumModal({ target, workspaceId, sessionId, initialThread, onCl
     retry: false,
   });
   const threads = listing?.threads ?? [];
+  // Archived topics are read-only and done with: they sit apart, folded away
+  // unless asked for.
+  const openThreads = threads.filter((th) => !isArchived(th));
+  const archivedThreads = threads.filter(isArchived);
+  const [showArchived, setShowArchived] = useState(false);
 
   useEffect(() => {
     if (listing) markForumSeen(base, workspaceId, listing.latest_post_id);
@@ -107,7 +113,7 @@ export function ForumModal({ target, workspaceId, sessionId, initialThread, onCl
             {listing && threads.length === 0 && (
               <div className="dim small forum-empty">{t("forum.empty")}</div>
             )}
-            {threads.map((th) => (
+            {openThreads.map((th) => (
               <TopicRow
                 key={th.id}
                 thread={th}
@@ -117,6 +123,27 @@ export function ForumModal({ target, workspaceId, sessionId, initialThread, onCl
                 onOpen={() => setPane({ kind: "topic", id: th.id })}
               />
             ))}
+            {archivedThreads.length > 0 && (
+              <button
+                className="forum-archived-toggle"
+                aria-expanded={showArchived}
+                title={t("forum.archivedSectionTitle")}
+                onClick={() => setShowArchived((v) => !v)}
+              >
+                {showArchived ? "▾" : "▸"} {t("forum.archivedSection", { n: archivedThreads.length })}
+              </button>
+            )}
+            {showArchived &&
+              archivedThreads.map((th) => (
+                <TopicRow
+                  key={th.id}
+                  thread={th}
+                  selected={openId === th.id}
+                  isNew={th.last_post_id > seenAtOpen}
+                  sessionId={sessionId}
+                  onOpen={() => setPane({ kind: "topic", id: th.id })}
+                />
+              ))}
           </div>
 
           <div className="forum-pane">
@@ -156,6 +183,11 @@ export function ForumModal({ target, workspaceId, sessionId, initialThread, onCl
   );
 }
 
+function ArchivedChip() {
+  const { t } = useTranslation();
+  return <span className="forum-archived">{t("forum.archived")}</span>;
+}
+
 function KindChip({ kind }: { kind: ForumKind }) {
   const { t } = useTranslation();
   // A newer daemon may know kinds this client doesn't: show those as they are.
@@ -192,14 +224,21 @@ function TopicRow({
 }) {
   const { t } = useTranslation();
   const author = useAuthor(sessionId);
+  const archived = isArchived(thread);
   return (
     <button
-      className={"forum-topic-row" + (selected ? " selected" : "") + (isNew ? " is-new" : "")}
+      className={
+        "forum-topic-row" +
+        (selected ? " selected" : "") +
+        (isNew ? " is-new" : "") +
+        (archived ? " archived" : "")
+      }
       onClick={onOpen}
     >
       <span className="forum-topic-head">
         <KindChip kind={thread.kind} />
         <span className="forum-topic-id dim mono">#{thread.id}</span>
+        {archived && <ArchivedChip />}
         {isNew && <span className="forum-new">{t("forum.new")}</span>}
       </span>
       <span className="forum-topic-title">{thread.title}</span>
@@ -247,6 +286,16 @@ function Topic({
     },
   });
   const [notifying, setNotifying] = useState(false);
+  const archive = useMutation({
+    mutationFn: (archived: boolean) => api.forumArchive(target, workspaceId, threadId, archived),
+    onSuccess: (updated) => {
+      qc.setQueryData<{ thread: ForumThread; posts: ForumPost[] }>(key, (old) =>
+        old ? { ...old, thread: updated } : old,
+      );
+      if (isArchived(updated)) setNotifying(false);
+      onChanged();
+    },
+  });
 
   // Follow the conversation: a new post scrolls into view once it arrives.
   const endRef = useRef<HTMLDivElement>(null);
@@ -258,6 +307,7 @@ function Topic({
   if (error) return <div className="error">{String(error)}</div>;
   if (!data) return <div className="dim small">{t("forum.loading")}</div>;
   const { thread, posts } = data;
+  const archived = isArchived(thread);
 
   return (
     <div className="forum-topic">
@@ -268,14 +318,31 @@ function Topic({
         <span className="forum-topic-bar-title">
           <KindChip kind={thread.kind} /> <span className="dim mono">#{thread.id}</span>{" "}
           <strong>{thread.title}</strong>
+          {archived && (
+            <>
+              {" "}
+              <ArchivedChip />
+            </>
+          )}
         </span>
+        {/* Notify asks agents to answer, which an archived topic can't take. */}
+        {!archived && (
+          <button
+            className={"btn tiny forum-notify-toggle" + (notifying ? " active" : "")}
+            title={t("forum.notifyTitle")}
+            aria-expanded={notifying}
+            onClick={() => setNotifying((v) => !v)}
+          >
+            {t("forum.notify")}
+          </button>
+        )}
         <button
-          className={"btn tiny forum-notify-toggle" + (notifying ? " active" : "")}
-          title={t("forum.notifyTitle")}
-          aria-expanded={notifying}
-          onClick={() => setNotifying((v) => !v)}
+          className="btn tiny forum-archive-toggle"
+          disabled={archive.isPending}
+          title={archived ? t("forum.unarchiveTitle") : t("forum.archiveTitle")}
+          onClick={() => archive.mutate(!archived)}
         >
-          {t("forum.notify")}
+          {archived ? t("forum.unarchive") : t("forum.archive")}
         </button>
         <button
           className="btn tiny danger"
@@ -291,7 +358,8 @@ function Topic({
         </button>
       </div>
       {del.error && <div className="error">{String(del.error)}</div>}
-      {notifying && (
+      {archive.error && <div className="error">{String(archive.error)}</div>}
+      {notifying && !archived && (
         <Notify
           target={target}
           workspaceId={workspaceId}
@@ -317,6 +385,7 @@ function Topic({
         target={target}
         workspaceId={workspaceId}
         threadId={threadId}
+        archived={archived}
         onPosted={() => {
           void qc.invalidateQueries({ queryKey: key });
           onChanged();
@@ -435,15 +504,22 @@ function submitOnModEnter(e: KeyboardEvent, submit: () => void) {
   }
 }
 
+/**
+ * The reply box, or, for an archived topic, why there is none. It stays
+ * mounted either way, so a draft survives the topic being archived and
+ * unarchived again.
+ */
 function Composer({
   target,
   workspaceId,
   threadId,
+  archived,
   onPosted,
 }: {
   target: Target;
   workspaceId: string;
   threadId: number;
+  archived: boolean;
   onPosted: () => void;
 }) {
   const { t } = useTranslation();
@@ -460,6 +536,9 @@ function Composer({
   const submit = () => {
     if (body.trim() && !reply.isPending) reply.mutate();
   };
+  if (archived) {
+    return <div className="forum-archived-note small dim">{t("forum.archivedNote")}</div>;
+  }
   return (
     <div className="forum-composer">
       <textarea

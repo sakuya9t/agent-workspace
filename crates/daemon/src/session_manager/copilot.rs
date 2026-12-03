@@ -493,6 +493,15 @@ impl SessionManager {
         let (Some(main_sig), Some(copilot_sig)) = sigs else {
             return Ok(());
         };
+        // The user archived its topic: the copilot couldn't post a review there,
+        // so it is owed none until the topic is open again.
+        if !self.db.forum_topic_open(pair.thread_id)? {
+            if let Some(watch) = self.copilot_watch.lock().get_mut(&pair.copilot_id) {
+                watch.pending = None;
+                watch.for_user = false;
+            }
+            return Ok(());
+        }
         let Some(main) = self.db.get_session(&pair.main_id)? else {
             return Ok(());
         };

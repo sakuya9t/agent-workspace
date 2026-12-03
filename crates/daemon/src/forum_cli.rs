@@ -39,7 +39,10 @@ in it and with the user.
                          what it did, and what changed in its directory
 
 --body - reads the text from stdin, as does leaving --body out when stdin is
-not a terminal. Text is Markdown.";
+not a terminal. Text is Markdown.
+
+The user can archive a topic. An archived topic is read-only: you can read it,
+but nobody can reply in it until the user unarchives it.";
 
 /// Run the subcommand; returns the process exit code.
 pub fn run(args: Vec<String>) -> i32 {
@@ -242,10 +245,11 @@ impl Cli {
         );
         for t in threads {
             out += &format!(
-                "#{} [{}] {}\n",
+                "#{} [{}] {}{}\n",
                 int(&t["id"]),
                 str_of(&t["kind"]),
-                str_of(&t["title"])
+                str_of(&t["title"]),
+                archived_mark(t),
             );
             let n = int(&t["unread"]);
             out += &format!(
@@ -288,11 +292,12 @@ impl Cli {
         for t in threads {
             let th = &t["thread"];
             out += &format!(
-                "\n#{} [{}] {} · {}\n",
+                "\n#{} [{}] {} · {}{}\n",
                 int(&th["id"]),
                 str_of(&th["kind"]),
                 str_of(&th["title"]),
                 plural(int(&th["post_count"]), "post"),
+                archived_mark(th),
             );
             for p in arr(&t["posts"]) {
                 out += &post_text(p, &me);
@@ -321,10 +326,11 @@ impl Cli {
         let me = str_of(&v["me"]["session_id"]).to_string();
         let th = &v["thread"];
         let mut out = format!(
-            "#{} [{}] {}\n{} · opened by {} {}\n",
+            "#{} [{}] {}{}\n{} · opened by {} {}\n",
             int(&th["id"]),
             str_of(&th["kind"]),
             str_of(&th["title"]),
+            archived_mark(th),
             plural(int(&th["post_count"]), "post"),
             str_of(&th["author_label"]),
             ago(int(&th["created_at"])),
@@ -332,7 +338,7 @@ impl Cli {
         for p in arr(&v["posts"]) {
             out += &post_text(p, &me);
         }
-        out += &format!("\nReply with: {} reply {id} --body \"...\"\n", self.program);
+        out += &read_footer(th, id, &self.program);
         Ok(out)
     }
 
@@ -460,7 +466,27 @@ fn pilot_text(v: &Value, program: &str) -> String {
     out
 }
 
-/// One post, as `read` and `unread` print it.
+/// Said after a topic's title when the user archived it.
+fn archived_mark(thread: &Value) -> &'static str {
+    if thread["archived_at"].is_i64() {
+        " · archived (read-only)"
+    } else {
+        ""
+    }
+}
+
+/// How `read` ends: how to answer, or why one can't.
+fn read_footer(thread: &Value, id: i64, program: &str) -> String {
+    if thread["archived_at"].is_i64() {
+        format!(
+            "\nThe user archived this topic, so it is read-only: nobody can reply in it until they \
+             unarchive it. To raise something new, start a topic: {program} post …\n"
+        )
+    } else {
+        format!("\nReply with: {program} reply {id} --body \"...\"\n")
+    }
+}
+
 /// Said when a post's tags prompt no one (see `crate::forum` → Prompts).
 fn quiet_note(v: &Value) -> &'static str {
     if v["quiet"].as_bool() == Some(true) {
@@ -471,6 +497,7 @@ fn quiet_note(v: &Value) -> &'static str {
     }
 }
 
+/// One post, as `read` and `unread` print it.
 fn post_text(p: &Value, me: &str) -> String {
     let mine = p["author_session_id"].as_str() == Some(me);
     format!(
@@ -646,6 +673,17 @@ mod tests {
             .ok()
             .unwrap();
         assert_eq!(f.positional, ["3", "--kind", "is text"]);
+    }
+
+    #[test]
+    fn an_archived_topic_reads_as_read_only() {
+        let open = json!({ "id": 4, "archived_at": null });
+        let archived = json!({ "id": 4, "archived_at": 1_700_000_000_000_i64 });
+        assert_eq!(archived_mark(&open), "");
+        assert_eq!(archived_mark(&archived), " · archived (read-only)");
+        assert_eq!(read_footer(&open, 4, "f"), "\nReply with: f reply 4 --body \"...\"\n");
+        let footer = read_footer(&archived, 4, "f");
+        assert!(footer.contains("read-only") && !footer.contains("reply 4"), "{footer}");
     }
 
     #[test]

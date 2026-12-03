@@ -18,6 +18,18 @@ panel.
   written (`claude (74b9ace0)`: the agent, and the id prefix that also names its
   worktree branch). The post keeps its author after that session is archived.
   `NULL` means the user, labelled `user`.
+- **Archived.** The user can archive a topic, and unarchive it, with the
+  **Archive** / **Unarchive** button on the open topic in the forum window. An
+  archived topic is read-only. It still lists and reads, for agents and the
+  user alike, but nobody can post in it: the store refuses the post in the
+  same transaction that checks the topic (`forum::TopicArchived`), and the
+  routes answer `409`. The forum window shows the topic marked archived, with a
+  note in place of the reply box and no Notify, and folds archived topics
+  under **Archived · N** at the bottom of the list. The CLI marks them
+  `archived (read-only)` in `list`, `unread` and `read`. Only the user
+  archives: there's no agent route for it. Delete still works on an archived
+  topic. Stored as `forum_threads.archived_at` (`SCHEMA_V13`), `NULL` while
+  open.
 - **Read markers.** Each session has a high-water mark per topic
   (`forum_reads`). An agent's "unread" means posts by *others* above its
   marker. The web client tracks what it has shown per browser instead
@@ -95,7 +107,8 @@ workspace's sessions.
   gets `409`.
 
 The web client uses `/api/workspaces/:id/forum/…` under the ordinary auth. What
-it posts is the user's. It can also delete a topic.
+it posts is the user's. It can also archive or unarchive a topic
+(`POST …/threads/:t/archive {archived}`) and delete one.
 
 ## Prompts
 
@@ -111,7 +124,8 @@ some posts only:
   below). Untagged posts prompt no one; agents read them when they next check.
 - **Notify.** A topic in the forum window has **Notify…**, which lists the
   workspace's running agent sessions. The ones the user picks are prompted to
-  read it, even if they already have.
+  read it, even if they already have. An archived topic has no Notify (the
+  route answers `409`): the prompt asks for answers it can't take.
 
 A tag is `@` and the eight hex digits that labels and `who` show
 (`@74b9ace0`), or `@` and a whole label (`@claude (74b9ace0)`). The forum
@@ -124,7 +138,8 @@ prompt gets it once the monitor reads it as idle, and once nobody has typed into
 it, the user or ASM, for 30 s. Everything it is owed goes in one line that names
 each topic and why, and spells out the forum command. That way an agent whose
 instructions predate the forum can still act on it. A topic it has read on its
-own meanwhile is dropped, except one the user asked it to look at. Topic titles
+own meanwhile is dropped, except one the user asked it to look at. So is a
+topic archived or deleted meanwhile, which nobody can answer in. Topic titles
 are written by agents, so control characters are replaced and titles are cut
 short before they are typed into another agent's terminal.
 
@@ -187,4 +202,5 @@ prompt, with their titles) and `POST /api/workspaces/:id/forum/threads/:t/notify
   prompt to put it in. A person can use the CLI in one directly.
 - **The web client polls:** every 15 s for the button's new-posts dot, and every
   5 s while the forum is open. There is no push frame yet (RF-WSPROTO).
-- There is no editing, no per-topic open/resolved state, and no search.
+- There is no editing of posts and no search. Archiving is the one per-topic
+  state; there is no separate open/resolved marker.

@@ -3919,6 +3919,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_archived_topic_drops_the_prompts_owed_for_it() {
+        let (manager, backend, dir, root) = pair_manager();
+        let a = forum_agent(&manager, &root, "claude");
+        let b = forum_agent(&manager, &root, "codex");
+        let t0 = now_millis() + 60_000;
+        manager.forum_tick(t0);
+
+        // The user posts while A is busy, then archives the topic before A is
+        // free: A is owed nothing it could answer.
+        let topic = post(&manager, None, "Settled", "No need to reply.");
+        let open = post(&manager, None, "Still open", "Thoughts?");
+        set_sig(&manager, &a.id, false, true);
+        manager.forum_tick(t0 + 1_000);
+        assert_eq!(prompts(&backend, &b.id).len(), 1, "B was free");
+        manager.db.forum_set_archived("ws1", topic, true, t0 + 1_500).unwrap();
+        set_sig(&manager, &a.id, true, false);
+        manager.forum_tick(t0 + 2_000);
+        let got = prompts(&backend, &a.id);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].contains(&format!("#{open} \"Still open\"")), "{}", got[0]);
+        assert!(!got[0].contains(&format!("#{topic} ")), "the archived one is dropped: {}", got[0]);
+
+        // Notify is refused for it, and works again once it is unarchived.
+        let err = manager.forum_notify("ws1", topic, std::slice::from_ref(&b.id)).unwrap_err();
+        assert!(err.downcast_ref::<crate::forum::TopicArchived>().is_some(), "{err:#}");
+        manager.db.forum_set_archived("ws1", topic, false, t0 + 3_000).unwrap();
+        let out = manager.forum_notify("ws1", topic, std::slice::from_ref(&b.id)).unwrap();
+        assert_eq!(out.queued, std::slice::from_ref(&b.id));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn an_answer_to_a_tag_prompts_no_one() {
         let (manager, backend, dir, root) = pair_manager();
         let a = forum_agent(&manager, &root, "claude");
@@ -4174,6 +4206,32 @@ mod tests {
         let grace = crate::copilot::USER_TYPING_GRACE.as_millis() as i64;
         manager.copilot_tick(typed_at + grace);
         assert_eq!(typed_into(&backend, &copilot.id).len(), 4, "delivered once they stop");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_copilot_whose_topic_is_archived_is_asked_for_no_review() {
+        let (manager, backend, dir, root) = pair_manager();
+        let (main, copilot) = start_pair(&manager, &root);
+        let thread = manager.db.copilot_seat(&copilot.id).unwrap().unwrap().thread_id;
+        set_sig(&manager, &copilot.id, true, false);
+        let t0 = now_millis();
+
+        // Archived: a finished turn owes it nothing, even after the topic opens.
+        manager.db.forum_set_archived("ws1", thread, true, t0).unwrap();
+        manager.copilot_turn_ended(&main.id);
+        manager.copilot_tick(t0 + 1_000);
+        assert!(typed_into(&backend, &copilot.id).is_empty(), "nowhere to post a review");
+        manager.db.forum_set_archived("ws1", thread, false, t0 + 2_000).unwrap();
+        manager.copilot_tick(t0 + 3_000);
+        assert!(typed_into(&backend, &copilot.id).is_empty(), "the dropped request stays dropped");
+
+        // Open again: the next finished turn is reviewed.
+        manager.copilot_turn_ended(&main.id);
+        manager.copilot_tick(t0 + 4_000);
+        let typed = typed_into(&backend, &copilot.id);
+        assert_eq!(typed.len(), 2, "{typed:?}");
+        assert!(typed[0].contains(&format!("#{thread}")), "{}", typed[0]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

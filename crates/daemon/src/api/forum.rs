@@ -48,6 +48,12 @@ pub struct NotifyBody {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct ArchiveBody {
+    /// Archive (read-only) or open again.
+    archived: bool,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct ClaimBody {
     /// The asking process: the CLI's own pid.
     pid: u32,
@@ -55,6 +61,16 @@ pub struct ClaimBody {
 
 fn not_found(what: &str) -> AppError {
     AppError(StatusCode::NOT_FOUND, format!("no such {what}"))
+}
+
+/// A refused post: `409` when its topic is archived, as for any other state
+/// the user can change; otherwise the ordinary mapping.
+fn post_error(e: anyhow::Error) -> AppError {
+    if e.downcast_ref::<forum::TopicArchived>().is_some() {
+        AppError(StatusCode::CONFLICT, format!("{e:#}"))
+    } else {
+        e.into()
+    }
 }
 
 fn workspace(state: &AppState, id: &str) -> Result<Workspace, AppError> {
@@ -153,9 +169,26 @@ pub async fn reply(
             &kind,
             &text,
             now_millis(),
-        )?
+        )
+        .map_err(post_error)?
         .ok_or_else(|| not_found("topic"))?;
     Ok(Json(json!({ "thread": thread, "post": post })))
+}
+
+/// Archive a topic, which makes it read-only to agents and the user alike, or
+/// open it again.
+pub async fn archive_thread(
+    State(state): State<AppState>,
+    Path((id, thread_id)): Path<(String, i64)>,
+    Json(body): Json<ArchiveBody>,
+) -> Result<Json<Value>, AppError> {
+    let ws = workspace(&state, &id)?;
+    let thread = state
+        .manager
+        .db()
+        .forum_set_archived(&ws.id, thread_id, body.archived, now_millis())?
+        .ok_or_else(|| not_found("topic"))?;
+    Ok(Json(json!({ "thread": thread })))
 }
 
 pub async fn delete_thread(
@@ -220,11 +253,13 @@ pub async fn notify(
         return Err(AppError(StatusCode::BAD_REQUEST, "name at least one session".into()));
     }
     let manager = state.manager.clone();
+    // An archived topic is refused (409): a prompt asks the agent to answer.
     let out = tokio::task::spawn_blocking(move || {
         manager.forum_notify(&ws.id, thread_id, &body.session_ids)
     })
     .await
-    .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, format!("forum task: {e}")))??;
+    .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, format!("forum task: {e}")))?
+    .map_err(post_error)?;
     Ok(Json(json!(out)))
 }
 
@@ -380,7 +415,8 @@ pub async fn agent_reply(
         .manager
         .forum_agent_post(&session.id, |db| {
             db.forum_reply(&ws.id, thread_id, &author, &kind, &text, now_millis())
-        })?
+        })
+        .map_err(post_error)?
         .ok_or_else(|| not_found("topic in this workspace's forum"))?;
     Ok(Json(json!({ "thread": thread, "post": post, "quiet": quiet })))
 }

@@ -1009,6 +1009,11 @@ fn migrate(conn: &Connection) -> Result<()> {
         conn.pragma_update(None, "user_version", 12)?;
         tracing::info!("applied schema migration v12");
     }
+    if version < 13 {
+        conn.execute_batch(SCHEMA_V13)?;
+        conn.pragma_update(None, "user_version", 13)?;
+        tracing::info!("applied schema migration v13");
+    }
     Ok(())
 }
 
@@ -1241,6 +1246,13 @@ CREATE TABLE IF NOT EXISTS copilots (
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS copilots_by_main ON copilots(main_session_id);
+"#;
+
+/// v13: a forum topic can be archived ([`crate::forum`] → archived topics).
+/// `archived_at` is when, in ms; `NULL` is an open topic, which every existing
+/// one is.
+const SCHEMA_V13: &str = r#"
+ALTER TABLE forum_threads ADD COLUMN archived_at INTEGER;
 "#;
 
 /// Batches terminal events into transactions to keep write amplification low.

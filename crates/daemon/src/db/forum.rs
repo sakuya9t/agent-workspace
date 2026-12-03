@@ -7,12 +7,13 @@ use anyhow::{bail, Result};
 use rusqlite::{params, OptionalExtension};
 
 use super::Db;
-use crate::forum::{Author, ForumPost, ForumThread};
+use crate::forum::{Author, ForumPost, ForumThread, TopicArchived};
 
 const THREAD_COLUMNS: &str = "t.id, t.workspace_id, t.kind, t.title, t.author_session_id,
      t.author_label, t.created_at, t.last_post_at,
      (SELECT COUNT(*) FROM forum_posts p WHERE p.thread_id = t.id),
-     (SELECT COALESCE(MAX(p.id), 0) FROM forum_posts p WHERE p.thread_id = t.id)";
+     (SELECT COALESCE(MAX(p.id), 0) FROM forum_posts p WHERE p.thread_id = t.id),
+     t.archived_at";
 
 /// Posts in thread `t` that session `?R` didn't write and hasn't read.
 const UNREAD_IN_THREAD: &str = "(SELECT COUNT(*) FROM forum_posts p
@@ -33,6 +34,7 @@ fn row_to_thread(row: &rusqlite::Row<'_>) -> rusqlite::Result<ForumThread> {
         last_post_at: row.get(7)?,
         post_count: row.get(8)?,
         last_post_id: row.get(9)?,
+        archived_at: row.get(10)?,
         unread: None,
     })
 }
@@ -122,7 +124,7 @@ impl Db {
                 let mut stmt = conn.prepare(&sql)?;
                 let rows = stmt.query_map(params![workspace_id, limit, reader], |row| {
                     let mut t = row_to_thread(row)?;
-                    t.unread = Some(row.get(10)?);
+                    t.unread = Some(row.get(11)?);
                     Ok(t)
                 })?;
                 for t in rows {
@@ -240,7 +242,9 @@ impl Db {
         Ok((thread, post))
     }
 
-    /// Add a post to a topic of this workspace. `None` when there is no such topic.
+    /// Add a post to a topic of this workspace. `None` when there is no such
+    /// topic; a [`TopicArchived`] error when it is archived. The check and the
+    /// write share one transaction, so a post can't slip in after an archive.
     pub fn forum_reply(
         &self,
         workspace_id: &str,
@@ -252,8 +256,11 @@ impl Db {
     ) -> Result<Option<(ForumThread, ForumPost)>> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
-        if get_thread(&tx, workspace_id, thread_id)?.is_none() {
+        let Some(topic) = get_thread(&tx, workspace_id, thread_id)? else {
             return Ok(None);
+        };
+        if topic.archived_at.is_some() {
+            return Err(TopicArchived(thread_id).into());
         }
         let post = insert_post(&tx, workspace_id, thread_id, author, kind, body, now)?;
         tx.execute(
@@ -263,6 +270,41 @@ impl Db {
         let thread = get_thread(&tx, workspace_id, thread_id)?.expect("checked above");
         tx.commit()?;
         Ok(Some((thread, post)))
+    }
+
+    /// Archive a topic of this workspace (`archived`), which makes it
+    /// read-only, or open it again. Archiving one already archived keeps when
+    /// that was. `None` when there is no such topic.
+    pub fn forum_set_archived(
+        &self,
+        workspace_id: &str,
+        thread_id: i64,
+        archived: bool,
+        now: i64,
+    ) -> Result<Option<ForumThread>> {
+        let conn = self.conn.lock();
+        let at = archived.then_some(now);
+        conn.execute(
+            "UPDATE forum_threads
+             SET archived_at = CASE WHEN ?3 IS NULL THEN NULL ELSE COALESCE(archived_at, ?3) END
+             WHERE id = ?1 AND workspace_id = ?2",
+            params![thread_id, workspace_id, at],
+        )?;
+        get_thread(&conn, workspace_id, thread_id)
+    }
+
+    /// Whether topic `thread_id` exists and is open to posts: what a prompt
+    /// asking an agent to answer in it needs.
+    pub fn forum_topic_open(&self, thread_id: i64) -> Result<bool> {
+        let conn = self.conn.lock();
+        Ok(conn
+            .query_row(
+                "SELECT archived_at IS NULL FROM forum_threads WHERE id = ?1",
+                [thread_id],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()?
+            .unwrap_or(false))
     }
 
     /// Remove a topic and everything in it. False when there was none.
@@ -494,6 +536,58 @@ mod tests {
         assert!(db.forum_delete_thread("ws", t1.id).unwrap());
         assert!(db.forum_thread("ws", t1.id, None).unwrap().is_none());
         assert!(!db.forum_delete_thread("ws", t1.id).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_archived_topic_is_read_only_until_it_is_unarchived() {
+        let (db, dir) = db();
+        let a = Author::session("aaaaaaaa-1", "claude");
+        let (t, _) = db
+            .forum_create_thread("ws", &a, "question", "Settled?", "Asking.", 10)
+            .unwrap();
+        assert_eq!(t.archived_at, None);
+        assert!(db.forum_topic_open(t.id).unwrap());
+
+        // Only a topic of this workspace, and one that exists.
+        assert!(db.forum_set_archived("other-ws", t.id, true, 20).unwrap().is_none());
+        assert!(db.forum_set_archived("ws", 999, true, 20).unwrap().is_none());
+        assert!(db.forum_topic_open(t.id).unwrap(), "untouched by the misses");
+
+        let archived = db.forum_set_archived("ws", t.id, true, 20).unwrap().unwrap();
+        assert_eq!(archived.archived_at, Some(20));
+        assert!(!db.forum_topic_open(t.id).unwrap());
+        // Archiving again keeps the first time.
+        let again = db.forum_set_archived("ws", t.id, true, 30).unwrap().unwrap();
+        assert_eq!(again.archived_at, Some(20));
+
+        // Nobody can post: an agent or the user.
+        for author in [&a, &Author::user()] {
+            let err = db
+                .forum_reply("ws", t.id, author, "answer", "Late.", 40)
+                .unwrap_err();
+            assert!(err.downcast_ref::<TopicArchived>().is_some(), "{err:#}");
+        }
+        // It still lists and reads, with its state, and nothing was added.
+        let listed = db.forum_threads("ws", Some("bbbbbbbb-2")).unwrap();
+        assert_eq!(listed[0].archived_at, Some(20));
+        assert_eq!(listed[0].unread, Some(1), "columns after archived_at still line up");
+        let (thread, posts) = db.forum_thread("ws", t.id, None).unwrap().unwrap();
+        assert_eq!((thread.archived_at, thread.post_count, posts.len()), (Some(20), 1, 1));
+
+        // Unarchived, it takes posts again.
+        let open = db.forum_set_archived("ws", t.id, false, 50).unwrap().unwrap();
+        assert_eq!(open.archived_at, None);
+        assert!(db.forum_topic_open(t.id).unwrap());
+        let (thread, _) = db
+            .forum_reply("ws", t.id, &Author::user(), "answer", "Back.", 60)
+            .unwrap()
+            .unwrap();
+        assert_eq!(thread.post_count, 2);
+
+        // A deleted topic is not open either.
+        db.forum_delete_thread("ws", t.id).unwrap();
+        assert!(!db.forum_topic_open(t.id).unwrap());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
