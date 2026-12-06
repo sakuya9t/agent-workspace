@@ -536,7 +536,7 @@ mod tests {
         assert!(db.forum_delete_thread("ws", t1.id).unwrap());
         assert!(db.forum_thread("ws", t1.id, None).unwrap().is_none());
         assert!(!db.forum_delete_thread("ws", t1.id).unwrap());
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -588,7 +588,7 @@ mod tests {
         // A deleted topic is not open either.
         db.forum_delete_thread("ws", t.id).unwrap();
         assert!(!db.forum_topic_open(t.id).unwrap());
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -619,7 +619,7 @@ mod tests {
             .unwrap()
             .0
             .is_empty());
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -634,6 +634,6 @@ mod tests {
             Some("s1")
         );
         assert_eq!(db.session_for_agent_token("asma_nope").unwrap(), None);
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

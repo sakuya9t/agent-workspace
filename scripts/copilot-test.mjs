@@ -130,9 +130,13 @@ async function main() {
 
   const mainArgv = JSON.parse((await until(() => logOf(main.id, "argv"))) || "[]");
   const copilotArgv = JSON.parse((await until(() => logOf(copilot.id, "argv"))) || "[]");
+  // Claude reads ASM's note from the file its launch line names.
+  const noteAt = mainArgv.indexOf("--append-system-prompt-file");
+  const mainNote = noteAt >= 0 ? fs.readFileSync(mainArgv[noteAt + 1], "utf8") : "";
   check(
     "the main agent is told about its copilot and the review topic",
-    mainArgv.some((a) => a.includes(`\`codex copilot (${copilot.id.slice(0, 8)})\` is this session's copilot`) && a.includes(`#${topic}`)),
+    mainNote.includes(`\`codex copilot (${copilot.id.slice(0, 8)})\` is this session's copilot`) && mainNote.includes(`#${topic}`),
+    noteAt >= 0 ? mainArgv[noteAt + 1] : "no --append-system-prompt-file in its argv",
   );
   check("the copilot runs read-only", copilotArgv[0] === "--sandbox" && copilotArgv[1] === "read-only", copilotArgv.slice(0, 2).join(" "));
   check(

@@ -5,7 +5,8 @@
 //! editing (or applying) what the start script does is no new power. Secrets
 //! are write-only: a read says whether each is set, never its value.
 
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use axum::extract::State;
@@ -112,10 +113,57 @@ pub async fn put(
     }
 }
 
+/// The bash that runs the service scripts. On Windows that is Git Bash, found
+/// the way `scripts\lib\asm.ps1` finds it: a bare `bash` there resolves to
+/// System32's WSL launcher (Windows searches System32 before PATH), which would
+/// run the script inside Linux, if it ran at all.
+#[cfg(not(windows))]
+fn bash() -> std::io::Result<PathBuf> {
+    Ok(PathBuf::from("bash"))
+}
+
+#[cfg(windows)]
+fn bash() -> std::io::Result<PathBuf> {
+    let installs = ["ProgramFiles", "ProgramFiles(x86)"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .chain(std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Programs")))
+        .map(|root| root.join("Git"));
+    // Else the install the git on PATH comes from: <Git>\cmd\git.exe.
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let from_path = std::env::split_paths(&path)
+        .find(|dir| dir.join("git.exe").is_file())
+        .and_then(|dir| dir.parent().map(Path::to_path_buf));
+    installs
+        .chain(from_path)
+        .map(|git| git.join(r"bin\bash.exe"))
+        .find(|bash| bash.is_file())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "Git Bash not found; install Git for Windows (winget install Git.Git)",
+            )
+        })
+}
+
+/// `path` as an argument to a service script. Under Git Bash, a Windows path
+/// takes forward slashes: the scripts split paths on `/` (`dirname "$0"`).
+fn for_bash(path: &Path) -> OsString {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str() {
+            return s.replace('\\', "/").into();
+        }
+    }
+    path.as_os_str().to_owned()
+}
+
 /// Apply the saved config now: run `apply-config.sh` (a flagless
 /// `scripts/start.sh` for this install) detached, and return at once. The script
-/// may restart this very daemon — it runs in its own process group so it
-/// outlives us — and records progress that `GET /api/config` reports as `apply`.
+/// may restart this very daemon — it is started detached (its own process
+/// group, and on Windows outside our job) so it outlives us — and records
+/// progress that `GET /api/config` reports as `apply`.
 pub async fn apply(
     State(state): State<AppState>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), AppError> {
@@ -140,21 +188,19 @@ pub async fn apply(
         sc::write_apply_started(runtime_dir, now).map_err(|e| {
             AppError(StatusCode::INTERNAL_SERVER_ERROR, format!("recording the apply: {e}"))
         })?;
-        let mut cmd = Command::new("bash");
-        cmd.arg(&script)
-            .arg("--data-dir")
-            .arg(data_dir)
-            .arg("--runtime-dir")
-            .arg(runtime_dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
-        match cmd.spawn() {
+        let spawned = bash().and_then(|bash| {
+            let mut cmd = Command::new(bash);
+            cmd.arg(for_bash(&script))
+                .arg("--data-dir")
+                .arg(for_bash(data_dir))
+                .arg("--runtime-dir")
+                .arg(for_bash(runtime_dir))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            asm_launch::detach(&mut cmd)
+        });
+        match spawned {
             // Reap it whenever it ends, so a daemon that outlives it keeps no zombie.
             Ok(mut child) => {
                 std::thread::spawn(move || {
