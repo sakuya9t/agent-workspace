@@ -1,5 +1,11 @@
 # Backlog
 
+**2026-12-05 addition (rows added, not a reconcile):** the **job queue** is
+designed in [`job-queue.md`](job-queue.md) and adds rows **JOBS-1**, **JOBS-UI**,
+**JOBS-2** and **JOBS-3**. Sessions declare what a heavy job needs, and ASM starts it when
+that much RAM and GPU memory is free. Their priorities are proposed, not yet
+confirmed by the user.
+
 **2026-07-26 update (not a reconcile):** the minimal **RF-GATE** harness landed:
 a real router/AppState auth + health harness, attachment takeover units, a
 scripted `MockHolder` driving sidecar create/adopt/resync/end paths, asmux e2e
@@ -78,6 +84,7 @@ implemented**. The detailed designs stay in their own documents
 [`mobile-ui.md`](mobile-ui.md),
 [`security-followups.md`](security-followups.md),
 [`copilot.md`](copilot.md),
+[`job-queue.md`](job-queue.md),
 [`mvp-execution-plan.md`](mvp-execution-plan.md),
 [`refactoring-plan.md`](refactoring-plan.md),
 [`classifier-measurement.md`](classifier-measurement.md)); this file only records
@@ -468,6 +475,10 @@ pick it up**.
 | ~~FORUM-ARCHIVE~~ | **Archivable forum topics — landed 2026-12-03.** The user archives a topic, and unarchives it, from an **Archive** / **Unarchive** button on the open topic in the forum window. An archived topic is read-only: it still lists and reads for agents and the user, but nobody can post in it. The store refuses the post in the transaction that checks the topic (`forum::TopicArchived`), and both the user's and the agents' reply routes answer `409`. Notify is refused for it, forum prompts still owed for it are dropped at delivery, and a copilot whose review topic is archived is asked for no reviews until it is open again. The window marks it archived, shows a note in place of the reply box, hides Notify, and folds archived topics under **Archived · N** at the bottom of the list. The CLI marks it `archived (read-only)` in `list`/`unread`/`read`, and `read` says why there's no reply instead of how to reply. Only the user archives (no agent route); Delete still works on one. Storage: `forum_threads.archived_at`, `SCHEMA_V13` (asm-session/3e66865b's unmerged login work also claims V13: whichever lands second renumbers). Proofs: 6 Rust tests (store, routes and auth, prompts dropped and Notify refused, copilot reviews held, CLI text), `scripts/forum-test.mjs` 10 more headless-Chrome + real-CLI checks (41 in all). | ~~P2~~ **done** | FORUM | [`workspace-forum.md`](workspace-forum.md) → Model |
 | ~~DECK-CPZ~~ | **ASM Deck on the M5Stack Cardputer Zero — landed 2026-12-01.** A keyboard version of `/deck` for the Cardputer Zero (Pi CM0, 320×170 LCD, vendor APPLaunch launcher): live sessions with the ones that need you first, a session screen that shows the daemon's parsed approval menu, and an answer by digit or by cursor plus Enter through the existing `…/deck/respond` (revision-checked; a held key sends one answer). One stdlib-only Python file (`devices/cardputer-zero/asm_deck.py`) draws to `/dev/fb0` and reads evdev. It listens on `/api/events` and refetches the list only on a hint, because the full list is ~460 KB (~0.5 s to fetch and parse on the CM0). Spinners redraw as patches, so idle CPU is ~3%. Shipped as a `.deb` (`build-deb.sh`). `install.sh` builds it, installs it over ssh and enrolls the device, with the enrollment token fetched over loopback and passed on stdin. Proof: on-device e2e with a uinput keyboard against a throwaway daemon whose session draws a Claude-style menu (cursor + held Enter → option 3 once; digit 2 → option 2). | ~~P3~~ **done** | — | [`devices/cardputer-zero/README.md`](../devices/cardputer-zero/README.md); deck.md → Cardputer Zero |
 | DECK-CPZ-2 | Cardputer deck follow-ups, pick per need: (1) a lighter session list for controllers (a live-only filter or a field subset on `GET /api/sessions`: archived sessions' launch args are most of the 460 KB); (2) relay support (`X-ASM-Relay-Key`, relayed URL) for use off the LAN; (3) publish to the CardputerZero app store (`app-builder.json`, 320×170 screenshots, share code); (4) dim the backlight after inactivity, since the launcher's screensaver is off while an app runs. | **P3** | DECK-CPZ (done) | devices/cardputer-zero/README.md |
+| JOBS-1 | **Job queue, the queue itself.** Sessions run heavy jobs through `asm-daemon job run --ram … --vram … -- <command>`. A job starts when its declared peak fits into measured free RAM and GPU memory, minus what running jobs have reserved and not yet used, minus a reserve. CPUs are admitted up to the host's cores and shared between jobs by cgroup weight, with no guaranteed minimum; GPU compute is shared or exclusive. A job gets everything it asked for at once or waits. Each job runs in its own cgroup (a transient systemd user scope) with a hard ceiling, and admission counts the job up to that ceiling. Includes ordering by priority and each session's dominant share, backfill with a head wait limit, `job list` / `show` / `cancel`, agent access and the instructions paragraph for every session, one queue owner per host with the queue's records in one journal file for the host, and restart recovery. A session can list its own jobs and ask whose a process is (`job list --mine`, `job who <pid>`), and cancels only its own. Job ids are UUIDs with the node id, a request that can never fit is refused at once, and a fit query answers "would this fit here", which keeps a later view across hosts open. A `job run` inside a job runs under the outer reservation or is refused. The sessions' own `gpu-turn` lock stays in use until JOBS-2. | **P1** (proposed) | — | job-queue.md → Stages |
+| JOBS-UI | **Job queue, the Jobs view.** A Jobs button per host in the web client, with gauges for RAM, each GPU's memory and CPUs, the running, waiting and ended jobs, and a `jobs` event on `/api/events`. The user can set the order by hand, start a job out of turn, hold and release, change priority, cancel and stop; the owning session is told of each. These actions are the user's and aren't on the agent routes. | **P2** (proposed) | JOBS-1 | job-queue.md → The Jobs view |
+| JOBS-2 | **Job queue, overruns and services.** A job that grows past its reservation is slowed at its soft limit: the reservation grows when there is room, otherwise the job is paused, its session is told, and it resumes first. GPU memory is sampled. Shared services (ComfyUI) get one job at a time, measurement on the service's own cgroup, cache reclaim when idle (`POST /free`) and a cancel that touches only the job's own prompts. A session can see whose work is in a service (`job service`), restarts go through the queue as maintenance jobs, and a service restarted under a job is noticed and reported. With services in the queue, the sessions' `gpu-turn` lock is retired for all of its users in one step. In the Jobs view: pause, resume, give room, swap out, and a panel for choosing the way out when every job is paused (`on_stuck`). A job that must be stopped is told, given room and time to save, and queued again if it can resume. Each job's measured peak is kept, and the next request for the same job is raised to it. | **P2** (proposed) | JOBS-1; JOBS-UI for its controls | job-queue.md → When a job grows past its reservation; Stopping a job so that it can save; Getting the size right next time; Services; Whose work it is |
+| JOBS-3 | **Job queue, unqueued work.** Session badges. Sessions and the holder in their own cgroups, with a limit per session and one over all sessions. A nudge to sessions whose unqueued work grows large. | **P3** (proposed) | JOBS-2; the holder scope item of MVP-PKG | job-queue.md → Unqueued work |
 
 ## Detail
 
@@ -905,6 +916,40 @@ extraction first — today `on_output`'s classifier inputs are ephemeral
 `&mut` locals with no observable seam; the extraction returns the
 `Classification` that `observe()` hooks.
 
+### JOBS-1, JOBS-UI, JOBS-2, JOBS-3 — the job queue (P1/P2/P2/P3, proposed)
+
+Full design: [`job-queue.md`](job-queue.md).
+
+Sessions share one machine's RAM and GPU memory, and two heavy jobs that
+overlap have run it out of memory (2026-11-25, 2026-12-01). The sessions
+answered with one lock file of their own. That lock runs one job at a time
+even when two fit, and it can't see what each job will still grow to.
+
+The queue lives in the daemon. A job declares its peak. Admission compares it
+with measured free memory, less what running jobs have reserved and not yet
+used. Unqueued load is counted because it is measured, not declared. Each job
+runs in its own cgroup, so its memory is exact and a job that overruns is
+slowed at its limit and can never pass a hard ceiling that admission has
+already counted. The mechanisms were checked
+on the development host without root (job-queue.md → Checked on the development
+host).
+
+JOBS-1 is the queue for commands. The sessions' lock stays beside it,
+because a lock and a queue that each cover half of the GPU work don't exclude
+each other. JOBS-2 adds what the incidents turned on: overrun handling, and
+ComfyUI as a shared service whose cache ASM can free. It retires the lock.
+JOBS-UI is the Jobs view, where the user sees the queue and overrules it.
+JOBS-3 is the limits on work that never went through the queue. It
+needs the holder out of the login session's cgroup, which MVP-PKG already
+lists.
+
+Shared code JOBS-1 touches: `SessionManager::agent_access` (every session gets
+the agent variables, not only workspace sessions),
+`session_manager/workspace_instructions.rs` (a new paragraph), and new
+`/api/agent/jobs` and `/api/jobs` routes. The queue's records are in a file
+of their own for the host. The daemon's database gains two fields on a
+session's row, for the version of the note the agent was given.
+
 ### I18N-2 — additional locales (P4)
 
 Deferred by explicit user choice. Infrastructure is ready (`check-locales.mjs`
@@ -956,7 +1001,10 @@ via fork**~~ ✅ 2026-07-14.
     smaller **RF-HYG** items opportunistically. The RF-HYG Terminal split trigger
     has already fired; do it before another substantial terminal feature or
     xterm upgrade.
-12. **M5** → **MVP-PKG** when formal cross-platform/packaging gates become the
+12. **JOBS-1** → **JOBS-UI** → **JOBS-2** → **JOBS-3** is independent of the items above.
+    Take JOBS-1 and JOBS-2 when out-of-memory kills on a shared host are the
+    pain. Take JOBS-3 with or after the holder-scope part of MVP-PKG.
+13. **M5** → **MVP-PKG** when formal cross-platform/packaging gates become the
     goal. Additional locales (**I18N-2**) stay explicitly deferred.
 
 Constraints to respect when reordering: nothing in R-track may assume M4
