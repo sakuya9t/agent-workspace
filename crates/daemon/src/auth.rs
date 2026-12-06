@@ -42,6 +42,11 @@ pub enum ListenerKind {
     Tunnel,
 }
 
+/// Where a session process with no agent token in its environment asks for
+/// its own (see `SessionManager::claim_agent_access`). The one agent route
+/// that takes no token.
+pub const AGENT_CLAIM_ROUTE: &str = "/api/agent/claim";
+
 /// The single loopback-trust decision, computed once by [`require_auth`] and
 /// stamped on the request so loopback-only handlers (e.g. the enrollment-token
 /// endpoint) read it instead of re-deriving trust from the raw peer address.
@@ -76,6 +81,46 @@ pub async fn require_auth(State(state): State<AppState>, mut req: Request, next:
         return next.run(req).await;
     }
 
+    // A session process whose environment has no agent token asks for its
+    // own. It names its pid, so it must be on this host; the daemon then finds
+    // the session by the process's parents, never by anything the caller
+    // claims. Loopback callers already hold the whole client API, so this
+    // gives them nothing new.
+    if path == AGENT_CLAIM_ROUTE {
+        if trusted {
+            return next.run(req).await;
+        }
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "error": "unauthorized",
+                "hint": "a session's agent token can be claimed only from the daemon's own host"
+            })),
+        )
+            .into_response();
+    }
+
+    // The agent routes answer one session's own processes, and only to the
+    // token the daemon put in that session's environment: it is what names the
+    // caller. Neither loopback trust nor a device token stands in for it, and
+    // the token opens nothing else.
+    if is_agent_route(&path) {
+        if let Some(token) = extract_token(&req) {
+            if let Ok(Some(session)) = state.manager.db().session_for_agent_token(&token) {
+                req.extensions_mut().insert(crate::api::AgentSession(session));
+                return next.run(req).await;
+            }
+        }
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "error": "unauthorized",
+                "hint": "agent routes take the ASM_AGENT_TOKEN of a session's environment"
+            })),
+        )
+            .into_response();
+    }
+
     if trusted {
         return next.run(req).await;
     }
@@ -92,6 +137,10 @@ pub async fn require_auth(State(state): State<AppState>, mut req: Request, next:
         Json(json!({ "error": "unauthorized", "hint": "enroll this device to obtain a token" })),
     )
         .into_response()
+}
+
+fn is_agent_route(path: &str) -> bool {
+    path == "/api/agent" || path.starts_with("/api/agent/")
 }
 
 fn is_public(path: &str) -> bool {

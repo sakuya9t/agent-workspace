@@ -139,6 +139,36 @@ pub struct RebaseConflict {
     pub output: String,
 }
 
+/// What a session rebase or merge did with the worktree's uncommitted changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum UncommittedChanges {
+    /// Set aside for the operation and re-applied cleanly afterwards.
+    Restored,
+    /// Never touched, because the operation ran in another worktree (a merge
+    /// happens in the target's). They stayed where they were and are not part
+    /// of the operation.
+    LeftInPlace,
+    /// Set aside, but re-applying them conflicted with the operation's result.
+    /// Git's conflict markers are on disk in `files`. The original changes stay
+    /// reachable at `stash` (`git stash show -p <stash>`) through `stash_ref`,
+    /// which is never removed automatically.
+    Conflicted {
+        files: Vec<String>,
+        stash: String,
+        stash_ref: String,
+    },
+}
+
+/// The result of a session rebase or merge: git's output, plus what happened to
+/// the worktree's uncommitted changes. `uncommitted` is `None` when there were
+/// none that mattered.
+#[derive(Debug, Clone, Serialize)]
+pub struct ScmOpReport {
+    pub output: String,
+    pub uncommitted: Option<UncommittedChanges>,
+}
+
 /// Which git operation left the conflicts a [`ConflictResolver`] is asked to fix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConflictOp {
@@ -295,6 +325,185 @@ fn resolve_rebase(dir: &Path, resolver: &dyn ConflictResolver) -> Result<()> {
     bail!("rebase still had conflicts after {MAX_REBASE_STEPS} resolution steps");
 }
 
+/// `git rebase <onto>` in a worktree with no uncommitted tracked changes,
+/// driving `resolver` through any conflicts. Any failure aborts the rebase, so
+/// the worktree ends up back on the commit it started from. `source` only
+/// labels a [`RebaseConflict`].
+fn rebase_clean_tree(
+    cwd: &Path,
+    onto: &str,
+    source: &str,
+    resolver: Option<&dyn ConflictResolver>,
+) -> Result<String> {
+    let out = git_output(cwd, &["rebase", onto])?;
+    if out.status.success() {
+        return Ok(combined_output(&out));
+    }
+    let had_conflicts = has_unmerged_paths(cwd);
+    // Conflicts leave a rebase in progress. Given a resolver, drive it to a
+    // finish; a refusal to start (no rebase in progress) skips straight to the
+    // abort below.
+    if let (Some(resolver), true) = (resolver, rebase_in_progress(cwd)) {
+        match resolve_rebase(cwd, resolver) {
+            Ok(()) => return Ok(format!("Rebased onto {onto} (conflicts auto-resolved).")),
+            Err(e) => {
+                let _ = git_output(cwd, &["rebase", "--abort"]);
+                if had_conflicts {
+                    return Err(RebaseConflict {
+                        source_branch: source.to_string(),
+                        target: onto.to_string(),
+                        output: format!("could not auto-resolve: {e:#}"),
+                    }
+                    .into());
+                }
+                bail!("git rebase onto {onto} failed; could not auto-resolve (rebase aborted): {e:#}");
+            }
+        }
+    }
+    // No resolver, or nothing to resolve: abort so the worktree returns to where
+    // it started instead of a confusing half-rebased state.
+    let _ = git_output(cwd, &["rebase", "--abort"]);
+    if had_conflicts {
+        return Err(RebaseConflict {
+            source_branch: source.to_string(),
+            target: onto.to_string(),
+            output: combined_output(&out),
+        }
+        .into());
+    }
+    bail!(
+        "git rebase onto {onto} failed (rebase aborted): {}",
+        combined_output(&out).trim()
+    );
+}
+
+/// The git operation paused mid-flight in this worktree, if any.
+fn operation_in_progress(cwd: &Path) -> Option<&'static str> {
+    if rebase_in_progress(cwd) {
+        return Some("rebase");
+    }
+    [
+        ("MERGE_HEAD", "merge"),
+        ("CHERRY_PICK_HEAD", "cherry-pick"),
+        ("REVERT_HEAD", "revert"),
+    ]
+    .into_iter()
+    .find(|(head, _)| git_ok(cwd, &["rev-parse", "--verify", "--quiet", head]))
+    .map(|(_, op)| op)
+}
+
+/// Whether the worktree has any uncommitted change, untracked files included.
+fn worktree_has_changes(cwd: &Path) -> Result<bool> {
+    Ok(!git(cwd, &["status", "--porcelain"])?.trim().is_empty())
+}
+
+/// Whether neither the index nor the tracked files differ from `HEAD`.
+fn tracked_tree_is_clean(cwd: &Path) -> bool {
+    git_ok(cwd, &["diff", "--quiet"]) && git_ok(cwd, &["diff", "--cached", "--quiet"])
+}
+
+/// Tracked changes taken out of a worktree by [`set_aside_changes`].
+struct SetAside {
+    /// The stash-like commit holding them (`git stash create`'s output).
+    stash: String,
+    /// The private ref keeping `stash` reachable.
+    stash_ref: String,
+}
+
+/// A fresh private ref for one set-aside. Unique per call, and named after the
+/// branch so `git for-each-ref refs/asm/autostash` says where each one came from.
+fn autostash_ref(branch: &str) -> String {
+    let safe: String = branch
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("refs/asm/autostash/{safe}-{now}")
+}
+
+/// Take the worktree's uncommitted tracked changes (staged and unstaged) out of
+/// the way, so an operation that needs a clean tree can run. This is what
+/// `git rebase --autostash` does, with one difference that matters here.
+///
+/// When re-applying conflicts, `--autostash` parks the changes in the stash
+/// list. That list is shared by every worktree of the repo, so another
+/// session's `git stash pop` could take them. Instead, the commit that
+/// `git stash create` builds (without touching the list) is kept reachable by a
+/// private ref, written *before* the tree is reset. That way the changes are
+/// never only in the worktree being wiped.
+///
+/// Untracked files are left alone. Git refuses an operation only if it would
+/// overwrite one, and otherwise they come through untouched.
+///
+/// `Ok(None)` means there was nothing tracked to set aside.
+fn set_aside_changes(cwd: &Path, branch: &str, op: &str) -> Result<Option<SetAside>> {
+    if has_unmerged_paths(cwd) {
+        bail!("this worktree has unresolved conflicts; resolve them before you {op}");
+    }
+    let message = format!("asm: uncommitted changes set aside for {op}");
+    let stash = git(cwd, &["stash", "create", &message])
+        .context("could not set aside uncommitted changes")?
+        .trim()
+        .to_string();
+    if stash.is_empty() {
+        return Ok(None);
+    }
+    let stash_ref = autostash_ref(branch);
+    git(cwd, &["update-ref", &stash_ref, &stash])
+        .context("could not save uncommitted changes before setting them aside")?;
+    if let Err(e) = git(cwd, &["reset", "--hard", "--quiet"]) {
+        // The tree may be partly reset, but the ref already holds everything.
+        bail!(
+            "could not set aside uncommitted changes ({e:#}); they are saved at {stash} \
+             (`git stash apply {stash}`)"
+        );
+    }
+    Ok(Some(SetAside { stash, stash_ref }))
+}
+
+/// Put back what [`set_aside_changes`] took, keeping staged changes staged where
+/// that still applies. A clean re-apply drops the private ref. A conflicted one
+/// leaves git's markers on disk and keeps the ref, so whoever resolves the
+/// conflict can still see the originals.
+fn restore_changes(cwd: &Path, saved: SetAside) -> Result<UncommittedChanges> {
+    let SetAside { stash, stash_ref } = saved;
+    let saved_at = || format!("your uncommitted changes are saved at {stash}");
+    let mut out = git_output(cwd, &["stash", "apply", "--index", &stash])
+        .with_context(saved_at)?;
+    // `--index` gives up before touching anything when the staged half no longer
+    // applies on its own. Then restore everything unstaged, as `--autostash` does.
+    if !out.status.success() && !has_unmerged_paths(cwd) && tracked_tree_is_clean(cwd) {
+        out = git_output(cwd, &["stash", "apply", &stash]).with_context(saved_at)?;
+    }
+    if out.status.success() {
+        // Best effort: a leftover ref costs nothing, a lost stash would.
+        let _ = git(cwd, &["update-ref", "-d", &stash_ref]);
+        return Ok(UncommittedChanges::Restored);
+    }
+    let files = unmerged_paths(cwd);
+    if !files.is_empty() {
+        return Ok(UncommittedChanges::Conflicted {
+            files,
+            stash,
+            stash_ref,
+        });
+    }
+    bail!(
+        "could not re-apply your uncommitted changes: {}. They are saved at {stash} \
+         (`git stash apply {stash}`)",
+        combined_output(&out).trim()
+    );
+}
+
 /// Source-control plugin boundary. The Git provider is the MVP built-in;
 /// other VCS providers implement the same trait behind the same panel.
 pub trait SourceControl: Send + Sync {
@@ -332,23 +541,30 @@ pub trait SourceControl: Send + Sync {
     /// the branch has diverged it fails cleanly (the user can rebase instead).
     /// Returns git's combined stdout+stderr for display.
     fn pull(&self, cwd: &Path) -> Result<String>;
-    /// Rebase the current branch onto `onto` (a local branch). When a `resolver`
-    /// is given and the rebase hits conflicts, it is driven to resolve them in
-    /// place and the rebase continues; only if resolution can't finish (or no
-    /// resolver is given) is the rebase aborted so the worktree is left clean
-    /// rather than half-rebased. A dirty tree always aborts.
+    /// Rebase the current branch onto `onto` (a local branch). Uncommitted
+    /// tracked changes are set aside first and re-applied afterwards (untracked
+    /// files just stay put). When a `resolver` is given and the rebase hits
+    /// conflicts, it is driven to resolve them in place and the rebase continues.
+    /// Only if resolution can't finish (or no resolver is given) is the rebase
+    /// aborted, so the worktree goes back to where it started rather than being
+    /// left half-rebased, uncommitted changes included. If re-applying the
+    /// changes conflicts after a successful rebase, the markers are left on disk
+    /// and reported as [`UncommittedChanges::Conflicted`].
     fn rebase(&self, cwd: &Path, onto: &str, resolver: Option<&dyn ConflictResolver>)
-        -> Result<String>;
-    /// Merge the current branch into `target` (a local branch). When a `resolver`
-    /// is given and the merge conflicts, it is driven to resolve them and the
-    /// merge is committed; otherwise (or if resolution can't finish) the merge is
-    /// aborted so conflict files are not left in either worktree.
+        -> Result<ScmOpReport>;
+    /// Merge the current branch into `target` (a local branch). The merge runs in
+    /// the target's worktree and reads only committed history. Uncommitted
+    /// changes here are therefore neither included nor touched, and are reported
+    /// as [`UncommittedChanges::LeftInPlace`]. When a `resolver` is given and the
+    /// merge conflicts, it is driven to resolve them and the merge is committed.
+    /// Otherwise (or if resolution can't finish) the merge is aborted so conflict
+    /// files are not left in either worktree.
     fn merge_to_branch(
         &self,
         cwd: &Path,
         target: &str,
         resolver: Option<&dyn ConflictResolver>,
-    ) -> Result<String>;
+    ) -> Result<ScmOpReport>;
     /// Push the current branch to `origin`, creating the remote branch and
     /// recording it as the upstream when it doesn't exist yet. Never forces:
     /// a diverged remote is rejected (non-fast-forward) and that error is
@@ -703,7 +919,7 @@ impl SourceControl for GitSourceControl {
         cwd: &Path,
         onto: &str,
         resolver: Option<&dyn ConflictResolver>,
-    ) -> Result<String> {
+    ) -> Result<ScmOpReport> {
         if !self.detect(cwd) {
             bail!("not a git repository");
         }
@@ -718,47 +934,43 @@ impl SourceControl for GitSourceControl {
         if head.as_deref() == Some(onto) {
             bail!("cannot rebase a branch onto itself");
         }
+        // Checked before anything moves. A rebase that fails on an existing one
+        // falls through to `rebase --abort`, which would throw away the user's
+        // own paused rebase, and setting changes aside would reset a paused merge.
+        if let Some(op) = operation_in_progress(cwd) {
+            bail!("a {op} is already in progress in this worktree; finish or abort it first");
+        }
         let source = head.unwrap_or_else(|| "HEAD".to_string());
-        let out = git_output(cwd, &["rebase", onto])?;
-        if out.status.success() {
-            return Ok(combined_output(&out));
+
+        let saved = set_aside_changes(cwd, &source, "rebase")?;
+        let result = rebase_clean_tree(cwd, onto, &source, resolver);
+        let Some(saved) = saved else {
+            return result.map(|output| ScmOpReport {
+                output,
+                uncommitted: None,
+            });
+        };
+        // Re-apply on every path. A failed rebase has been aborted back to the
+        // commit the changes were made on, so they go back exactly as they were.
+        let restored = restore_changes(cwd, saved);
+        match (result, restored) {
+            (Ok(output), Ok(uncommitted)) => Ok(ScmOpReport {
+                output,
+                uncommitted: Some(uncommitted),
+            }),
+            (Ok(_), Err(e)) => Err(e.context(format!("rebased onto {onto}"))),
+            // Restored or not, the rebase's own failure is the error, and it keeps
+            // its type: a `RebaseConflict` still reaches the client as a 409.
+            (Err(e), Ok(UncommittedChanges::Conflicted { files, stash, .. })) => Err(e.context(
+                format!(
+                    "the rebase was aborted, but re-applying your uncommitted changes conflicted in \
+                     {}; the originals are saved at {stash}",
+                    files.join(", ")
+                ),
+            )),
+            (Err(e), Ok(_)) => Err(e),
+            (Err(e), Err(restore)) => Err(e.context(format!("{restore:#}"))),
         }
-        let had_conflicts = has_unmerged_paths(cwd);
-        // Conflicts leave a rebase in progress. Given a resolver, drive it to a
-        // finish; a dirty-tree refusal (no rebase in progress) skips straight to
-        // the abort below.
-        if let (Some(resolver), true) = (resolver, rebase_in_progress(cwd)) {
-            match resolve_rebase(cwd, resolver) {
-                Ok(()) => return Ok(format!("Rebased onto {onto} (conflicts auto-resolved).")),
-                Err(e) => {
-                    let _ = git_output(cwd, &["rebase", "--abort"]);
-                    if had_conflicts {
-                        return Err(RebaseConflict {
-                            source_branch: source,
-                            target: onto.to_string(),
-                            output: format!("could not auto-resolve: {e:#}"),
-                        }
-                        .into());
-                    }
-                    bail!("git rebase onto {onto} failed; could not auto-resolve (rebase aborted): {e:#}");
-                }
-            }
-        }
-        // No resolver, or nothing to resolve: abort so the worktree returns to a
-        // clean state instead of a confusing half-rebased one.
-        let _ = git_output(cwd, &["rebase", "--abort"]);
-        if had_conflicts {
-            return Err(RebaseConflict {
-                source_branch: source,
-                target: onto.to_string(),
-                output: combined_output(&out),
-            }
-            .into());
-        }
-        bail!(
-            "git rebase onto {onto} failed (rebase aborted): {}",
-            combined_output(&out).trim()
-        );
     }
 
     fn merge_to_branch(
@@ -766,7 +978,7 @@ impl SourceControl for GitSourceControl {
         cwd: &Path,
         target: &str,
         resolver: Option<&dyn ConflictResolver>,
-    ) -> Result<String> {
+    ) -> Result<ScmOpReport> {
         if !self.detect(cwd) {
             bail!("not a git repository");
         }
@@ -779,7 +991,14 @@ impl SourceControl for GitSourceControl {
         if source == target {
             bail!("cannot merge a branch into itself");
         }
-        ensure_clean_worktree(cwd, &format!("source branch `{source}`"))?;
+        // The merge reads `source` as a committed ref and runs in the target's
+        // worktree, so uncommitted changes here are not part of it. There is
+        // nothing to set aside: they stay exactly where they are.
+        let uncommitted = worktree_has_changes(cwd)?.then_some(UncommittedChanges::LeftInPlace);
+        let report = |output: String| ScmOpReport {
+            output,
+            uncommitted: uncommitted.clone(),
+        };
 
         let mut temp_path = None;
         let merge_dir = match workspace::worktree_for_branch(cwd, target)? {
@@ -815,11 +1034,11 @@ impl SourceControl for GitSourceControl {
                 format!("Merged {source} into {target}.\n{output}")
             };
             if let Err(e) = remove_temp_worktree(cwd, temp_path.as_deref()) {
-                return Ok(format!(
+                return Ok(report(format!(
                     "{message}\n\nWarning: could not remove temporary worktree: {e:#}"
-                ));
+                )));
             }
-            return Ok(message);
+            return Ok(report(message));
         }
 
         let had_conflicts = has_unmerged_paths(&merge_dir) || output.contains("CONFLICT");
@@ -831,11 +1050,11 @@ impl SourceControl for GitSourceControl {
                         let message =
                             format!("Merged {source} into {target} (conflicts auto-resolved).");
                         if let Err(e) = remove_temp_worktree(cwd, temp_path.as_deref()) {
-                            return Ok(format!(
+                            return Ok(report(format!(
                                 "{message}\n\nWarning: could not remove temporary worktree: {e:#}"
-                            ));
+                            )));
                         }
-                        return Ok(message);
+                        return Ok(report(message));
                     }
                     Err(e) => {
                         let _ = git_output(&merge_dir, &["merge", "--abort"]);
@@ -2011,7 +2230,7 @@ mod tests {
         write_file(&repo, "feature.txt", "feature\n");
         commit_all(&repo, "feature work");
 
-        let output = GitSourceControl.merge_to_branch(&repo, "main", None).unwrap();
+        let output = GitSourceControl.merge_to_branch(&repo, "main", None).unwrap().output;
 
         assert!(output.contains("Merged feature into main."));
         assert_eq!(git_test(&repo, &["show", "main:feature.txt"]), "feature\n");
@@ -2112,7 +2331,8 @@ mod tests {
 
         let output = GitSourceControl
             .merge_to_branch(&repo, "main", Some(&resolver))
-            .unwrap();
+            .unwrap()
+            .output;
 
         assert!(output.contains("auto-resolved"), "output was: {output}");
         // The merge landed on main with the resolver's content, no markers.
@@ -2155,7 +2375,8 @@ mod tests {
         // On feature, rebasing onto main replays feature's commit and conflicts.
         let output = GitSourceControl
             .rebase(&repo, "main", Some(&resolver))
-            .unwrap();
+            .unwrap()
+            .output;
 
         assert!(output.contains("auto-resolved"), "output was: {output}");
         assert_eq!(fs::read_to_string(repo.join("file.txt")).unwrap(), "resolved\n");
@@ -2200,7 +2421,7 @@ mod tests {
         write_file(&repo, "feature.txt", "feature\n");
         commit_all(&repo, "feature work");
 
-        let output = GitSourceControl.merge_to_branch(&repo, "main", None).unwrap();
+        let output = GitSourceControl.merge_to_branch(&repo, "main", None).unwrap().output;
 
         assert!(output.contains("Merged feature into main."));
         // The merge landed in main's live worktree, which stays checked out and
@@ -2219,6 +2440,152 @@ mod tests {
             "feature"
         );
         let _ = fs::remove_dir_all(&main_wt);
+        let _ = fs::remove_dir_all(repo);
+    }
+
+    /// `feature` and `main` both move on from a shared base without touching the
+    /// same lines, so `feature` rebases onto `main` cleanly. `main` rewrote line 2
+    /// of `file.txt`, so an uncommitted edit to line 2 conflicts with it once
+    /// re-applied, and one to line 5 doesn't.
+    fn setup_diverged(name: &str) -> PathBuf {
+        let repo = test_repo(name);
+        write_file(&repo, "file.txt", "one\ntwo\nthree\nfour\nfive\n");
+        commit_all(&repo, "initial");
+        git_test(&repo, &["checkout", "-b", "feature"]);
+        write_file(&repo, "feature.txt", "feature\n");
+        commit_all(&repo, "feature work");
+        git_test(&repo, &["checkout", "main"]);
+        write_file(&repo, "file.txt", "one\nTWO (main)\nthree\nfour\nfive\n");
+        commit_all(&repo, "main edit");
+        git_test(&repo, &["checkout", "feature"]);
+        repo
+    }
+
+    fn porcelain(repo: &Path) -> String {
+        git_test(repo, &["status", "--porcelain"])
+    }
+
+    fn autostash_refs(repo: &Path) -> String {
+        git_test(repo, &["for-each-ref", "--format=%(refname)", "refs/asm/autostash"])
+    }
+
+    #[test]
+    fn rebase_sets_aside_and_restores_uncommitted_changes() {
+        let repo = setup_diverged("rebase-dirty-restore");
+        // An unstaged edit main didn't touch, a staged new file, an untracked file.
+        write_file(&repo, "file.txt", "one\ntwo\nthree\nfour\nFIVE (local)\n");
+        write_file(&repo, "staged.txt", "staged\n");
+        git_test(&repo, &["add", "staged.txt"]);
+        write_file(&repo, "untracked.txt", "untracked\n");
+        let before = porcelain(&repo);
+
+        let report = GitSourceControl.rebase(&repo, "main", None).unwrap();
+
+        assert_eq!(report.uncommitted, Some(UncommittedChanges::Restored));
+        assert!(git_ok(&repo, &["merge-base", "--is-ancestor", "main", "HEAD"]));
+        // The same changes, staged the same way, now on top of main's edit.
+        assert_eq!(porcelain(&repo), before);
+        assert_eq!(
+            fs::read_to_string(repo.join("file.txt")).unwrap(),
+            "one\nTWO (main)\nthree\nfour\nFIVE (local)\n"
+        );
+        assert_eq!(autostash_refs(&repo), "", "a clean re-apply drops its ref");
+        assert_eq!(git_test(&repo, &["stash", "list"]), "");
+        let _ = fs::remove_dir_all(repo);
+    }
+
+    #[test]
+    fn rebase_restore_conflict_leaves_markers_and_keeps_the_originals() {
+        let repo = setup_diverged("rebase-dirty-conflict");
+        write_file(&repo, "file.txt", "one\nTWO (local)\nthree\nfour\nfive\n");
+
+        let report = GitSourceControl.rebase(&repo, "main", None).unwrap();
+
+        // The rebase itself went through; only re-applying the changes conflicted.
+        assert!(git_ok(&repo, &["merge-base", "--is-ancestor", "main", "HEAD"]));
+        assert!(!rebase_in_progress(&repo));
+        let Some(UncommittedChanges::Conflicted {
+            files,
+            stash,
+            stash_ref,
+        }) = report.uncommitted
+        else {
+            panic!("expected a restore conflict, got {:?}", report.uncommitted);
+        };
+        assert_eq!(files, vec!["file.txt".to_string()]);
+        let on_disk = fs::read_to_string(repo.join("file.txt")).unwrap();
+        assert!(on_disk.contains("<<<<<<<"), "markers on disk: {on_disk}");
+        assert!(on_disk.contains("TWO (local)") && on_disk.contains("TWO (main)"));
+        // The originals stay reachable through the private ref, and the shared
+        // stash list is never used.
+        assert_eq!(autostash_refs(&repo).trim(), stash_ref);
+        assert_eq!(git_test(&repo, &["rev-parse", &stash_ref]).trim(), stash);
+        assert!(git_test(&repo, &["stash", "show", "-p", &stash]).contains("+TWO (local)"));
+        assert_eq!(git_test(&repo, &["stash", "list"]), "");
+        let _ = fs::remove_dir_all(repo);
+    }
+
+    #[test]
+    fn rebase_conflict_puts_uncommitted_changes_back_exactly() {
+        let repo = setup_merge_conflict("rebase-conflict-dirty");
+        write_file(&repo, "file.txt", "feature\nlocal\n");
+        write_file(&repo, "staged.txt", "staged\n");
+        git_test(&repo, &["add", "staged.txt"]);
+        let before = porcelain(&repo);
+        let head = git_test(&repo, &["rev-parse", "HEAD"]);
+
+        let err = GitSourceControl.rebase(&repo, "main", None).unwrap_err();
+
+        // Still a typed conflict (→ 409 → agent handoff), aborted back to start,
+        // and the uncommitted changes are exactly where they were.
+        assert!(err.downcast_ref::<RebaseConflict>().is_some(), "error: {err:#}");
+        assert!(!rebase_in_progress(&repo));
+        assert_eq!(git_test(&repo, &["rev-parse", "HEAD"]), head);
+        assert_eq!(porcelain(&repo), before);
+        assert_eq!(
+            fs::read_to_string(repo.join("file.txt")).unwrap(),
+            "feature\nlocal\n"
+        );
+        assert_eq!(autostash_refs(&repo), "");
+        let _ = fs::remove_dir_all(repo);
+    }
+
+    #[test]
+    fn rebase_refuses_a_worktree_with_a_paused_merge() {
+        let repo = setup_merge_conflict("rebase-paused-merge");
+        // A conflicted merge of main, paused in feature's worktree.
+        let _ = git_output(&repo, &["merge", "main"]);
+        assert!(has_unmerged_paths(&repo));
+
+        let err = GitSourceControl.rebase(&repo, "main", None).unwrap_err();
+
+        assert!(err.to_string().contains("merge is already in progress"), "{err:#}");
+        // Nothing was reset: the paused merge is still there to finish.
+        assert!(git_ok(&repo, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]));
+        assert!(has_unmerged_paths(&repo));
+        let _ = fs::remove_dir_all(repo);
+    }
+
+    #[test]
+    fn merge_to_branch_leaves_uncommitted_changes_in_place() {
+        let repo = test_repo("merge-dirty-source");
+        write_file(&repo, "base.txt", "base\n");
+        commit_all(&repo, "initial");
+        git_test(&repo, &["checkout", "-b", "feature"]);
+        write_file(&repo, "feature.txt", "feature\n");
+        commit_all(&repo, "feature work");
+        write_file(&repo, "base.txt", "local edit\n");
+        write_file(&repo, "untracked.txt", "untracked\n");
+        let before = porcelain(&repo);
+
+        let report = GitSourceControl.merge_to_branch(&repo, "main", None).unwrap();
+
+        assert_eq!(report.uncommitted, Some(UncommittedChanges::LeftInPlace));
+        // The committed work merged; the uncommitted edit did not travel with it.
+        assert_eq!(git_test(&repo, &["show", "main:feature.txt"]), "feature\n");
+        assert_eq!(git_test(&repo, &["show", "main:base.txt"]), "base\n");
+        assert_eq!(porcelain(&repo), before);
+        assert_eq!(worktree_count(&repo), 1);
         let _ = fs::remove_dir_all(repo);
     }
 

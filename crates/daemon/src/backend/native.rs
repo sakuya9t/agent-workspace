@@ -81,6 +81,7 @@ impl SessionBackend for NativePtyBackend {
         drop(pair.slave);
 
         let killer = child.clone_killer();
+        let pid = child.process_id();
         let reader = pair.master.try_clone_reader().context("clone pty reader")?;
         let writer = pair.master.take_writer().context("take pty writer")?;
         let master: MasterSlot = Arc::new(Mutex::new(Some(pair.master)));
@@ -103,6 +104,7 @@ impl SessionBackend for NativePtyBackend {
             killer: Mutex::new(killer),
             status_rx,
             seq: seq.clone(),
+            pid,
         });
 
         // Reader thread: owns the blocking PTY read loop, feeds the emulator,
@@ -180,14 +182,19 @@ struct NativeSession {
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     status_rx: watch::Receiver<BackendStatus>,
     seq: Arc<AtomicU64>,
+    pid: Option<u32>,
 }
 
 impl BackendSession for NativeSession {
-    fn attach(&self) -> (Snapshot, broadcast::Receiver<Arc<[u8]>>) {
+    fn attach(&self, replay_cap: usize) -> (Snapshot, broadcast::Receiver<Arc<[u8]>>) {
         // The reader processes+broadcasts (and pushes the ring) under the locks
         // the helper holds, so the receiver starts exactly where the snapshot
         // ends.
-        super::attach_with_history(&self.parser, &self.history, &self.tx, &self.seq)
+        super::attach_with_history(&self.parser, &self.history, &self.tx, &self.seq, replay_cap)
+    }
+
+    fn clear_history(&self) -> usize {
+        super::clear_history(&self.parser, &self.history)
     }
 
     fn snapshot(&self) -> Snapshot {
@@ -244,6 +251,10 @@ impl BackendSession for NativeSession {
 
     fn last_seq(&self) -> u64 {
         self.seq.load(Ordering::SeqCst)
+    }
+
+    fn pid(&self) -> Option<u32> {
+        self.pid
     }
 }
 

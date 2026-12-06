@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ChangeEvent, type MutableRefObject } from "react";
 import { Terminal as XTerm } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
-import { streamUrl, api, MAX_ATTACHMENT_BYTES } from "../api";
+import { streamUrl, api, MAX_ATTACHMENT_BYTES, type HostFile } from "../api";
 import { Target } from "../connectionStore";
 import { useUiStore } from "../store";
 import { copyText } from "../clipboard";
@@ -12,7 +12,10 @@ import { useIsTouch } from "../useIsTouch";
 import { useTerminalPaste } from "../useTerminalPaste";
 import { PasteSheet } from "./PasteSheet";
 import { TermControlPanel } from "./TermControlPanel";
-import { formatBytes } from "../format";
+import { formatBytes, formatFileSize } from "../format";
+import { triggerDownload } from "../download";
+import { attachHostFileLinks } from "../terminalLinks";
+import { replayBytes, scrollbackLines, useTerminalPrefs } from "../terminalPrefs";
 import i18n from "../i18n";
 
 /** WS close code the daemon uses when another client takes over the session. */
@@ -96,6 +99,12 @@ export function TerminalView({
   // the socket; copy reads the selection through copySelRef's receipt path).
   const handleRef = useRef<TerminalHandle | null>(null);
   const copySelRef = useRef<() => void>(() => {});
+  // "Clear history": effect-local, because it has to re-attach the socket.
+  const clearHistoryRef = useRef<() => void>(() => {});
+  // Whether a full-screen TUI (claude, vim) holds the alternate buffer. Such an
+  // app keeps its own history and the terminal has none to clear, so the Clear
+  // button explains that instead of pretending to do something.
+  const [altScreen, setAltScreen] = useState(false);
   const isTouch = useIsTouch();
   const isPhone = useIsPhone();
   // Scrolled back from the live tail. The phone shell reads this out through
@@ -189,6 +198,24 @@ export function TerminalView({
   const uploadRef = useRef(uploadAndInject);
   uploadRef.current = uploadAndInject;
 
+  // A host-file link was clicked: fetch the file (the daemon's auth rides the
+  // fetch, which a bare <a href> couldn't carry) and hand it to the browser.
+  // `resolved` is the exact file the hover's stat found, so a changed cwd
+  // can't make the click fetch something else.
+  const downloadHostFile = async (file: HostFile) => {
+    const name = baseName(file.resolved);
+    setPasteStatus({ kind: "busy", msg: i18n.t("terminal.downloadingFile", { name }) });
+    try {
+      const { blob, filename } = await api.downloadHostFile(target, sessionId, file.resolved);
+      triggerDownload(blob, filename ?? name);
+      setPasteStatus(null);
+    } catch (e) {
+      showError(i18n.t("terminal.downloadFailed", { message: (e as Error).message }));
+    }
+  };
+  const downloadRef = useRef(downloadHostFile);
+  downloadRef.current = downloadHostFile;
+
   const onPickFile = (e: ChangeEvent<HTMLInputElement>) => {
     const f = e.target.files?.[0];
     if (f) void uploadAndInject(f, f.name);
@@ -203,7 +230,9 @@ export function TerminalView({
       fontFamily:
         'ui-monospace, SFMono-Regular, Menlo, Monaco, "Cascadia Code", "Roboto Mono", monospace',
       fontSize: 13,
-      scrollback: 5000,
+      // Re-derived from the per-browser history limit once the width is known
+      // (applyScrollback below); this only covers the first paint.
+      scrollback: scrollbackLines(useTerminalPrefs.getState().historyChars, 80),
       cursorBlink: live,
       // macOS-native gesture for selecting while a TUI holds mouse reporting
       // (Shift+drag is also honored — see the shouldForceSelection patch below).
@@ -223,6 +252,31 @@ export function TerminalView({
     term.loadAddon(fit);
     term.open(container);
     safeFit(fit);
+
+    // Paths the session prints become download links to the file on the host
+    // (terminalLinks.ts). Registered before the listeners below so its
+    // capture-phase press handler sees a click on a link first.
+    const hostLinks = attachHostFileLinks(term, container, {
+      stat: (paths) => api.statHostFiles(target, sessionId, paths),
+      open: (file) => void downloadRef.current(file),
+      title: (file) =>
+        i18n.t("terminal.downloadFileTitle", {
+          name: baseName(file.resolved),
+          size: formatFileSize(file.size),
+        }),
+    });
+
+    // The history limit is in characters (terminalPrefs.ts); xterm counts lines.
+    // Re-derive on every width change and whenever the setting changes — a
+    // smaller scrollback drops the oldest lines on the spot, so lowering the
+    // limit also relieves a terminal that is already full.
+    const applyScrollback = () => {
+      const lines = scrollbackLines(useTerminalPrefs.getState().historyChars, term.cols);
+      if (term.options.scrollback !== lines) term.options.scrollback = lines;
+    };
+    applyScrollback();
+    const resizeSub = term.onResize(applyScrollback);
+    const unsubPrefs = useTerminalPrefs.subscribe(applyScrollback);
 
     // WORKAROUND (@xterm/xterm 5.5.0): the Viewport schedules deferred
     // syncScrollArea() calls (a post-open setTimeout, plus dimensions-change and
@@ -340,7 +394,17 @@ export function TerminalView({
 
     const connect = () => {
       if (!mounted) return;
-      const socket = new WebSocket(streamUrl(target, sessionId));
+      // Whether this attach is the user opening the session, or a later one (a
+      // reconnect, Clear history's re-attach) under a view already on screen.
+      const opening = !hasPainted;
+      // The replay budget is read per connect, so a changed limit takes effect
+      // on the next attach without rebuilding the terminal.
+      const socket = new WebSocket(
+        streamUrl(target, sessionId, {
+          replayBytes: replayBytes(useTerminalPrefs.getState().historyChars),
+          wheel: live,
+        }),
+      );
       socket.binaryType = "arraybuffer";
       ws = socket;
       wsRef.current = socket;
@@ -352,14 +416,20 @@ export function TerminalView({
         // none), so leave the normal buffer's history alone while a TUI owns
         // the screen.
         if (term.buffer.active.type === "normal") term.clear();
-        // The snapshot repaints the app's CURRENT window, so whatever scroll the
-        // old socket's reports left it holding is not ours to give back.
-        wheelUp = 0;
+        // The wheel-up count is NOT reset here: the app keeps its scroll across
+        // attaches. The daemon's wheel frame (below) replaces it with the count
+        // from every client; from a daemon too old to send one, the count this
+        // view kept is still the best guess.
         scheduleScrollCheck();
         safeFit(fit);
         sendResize();
       };
       socket.onmessage = (ev) => {
+        // On a live socket output is always binary, so text is a control frame.
+        if (live && typeof ev.data === "string" && ev.data.startsWith('{"t":')) {
+          onControl(socket, ev.data, opening);
+          return;
+        }
         hasPainted = true;
         setStreamState("ready");
         if (typeof ev.data === "string") term.write(ev.data);
@@ -428,6 +498,62 @@ export function TerminalView({
 
     const dataSub = term.onData(sendTyped);
 
+    // --- Text replaced in place (iOS dictation) ---
+    // xterm forwards an `insertText` input event's `data` as if it were newly
+    // typed, which assumes the text was appended. iOS dictation does not append.
+    // It streams its running guess, and WebKit swaps each new guess in for the
+    // previous one: it selects the old text in xterm's hidden textarea and
+    // inserts over it (WebPage::replaceDictatedText). These are plain
+    // beforeinput/input events with no composition events, so xterm sent every
+    // guess in full: dictating "test test 123" reached the pty as
+    // "tetesttest testtest test 12test test 123test test 123".
+    //
+    // So compare the textarea before and after each insertion. When it was a
+    // plain append, leave the event to xterm. Otherwise send what actually
+    // changed: one DEL per replaced character past the common prefix, then the
+    // new tail. The guesses then arrive as "te", "st", " test", " 12", "3", and
+    // the final guess (identical to the last one) adds nothing. The pty line
+    // ends with the replaced text, because xterm's textarea only ever gains
+    // what it also sent.
+    //
+    // Mirrors xterm's own condition for sending: a key held down means xterm
+    // leaves the event to its keydown/composition path, so we do too.
+    let keyHeld = false;
+    let beforeInsert: string | null = null;
+    const onKeyDownCapture = () => {
+      keyHeld = true;
+    };
+    const onKeyUpCapture = () => {
+      keyHeld = false;
+    };
+    const onBeforeInputCapture = (e: Event) => {
+      const ev = e as InputEvent;
+      const ta = term.textarea;
+      beforeInsert =
+        ta && ev.target === ta && ev.inputType === "insertText" && !ev.isComposing ? ta.value : null;
+    };
+    const onInputCapture = (e: Event) => {
+      const ev = e as InputEvent;
+      const before = beforeInsert;
+      beforeInsert = null;
+      const ta = term.textarea;
+      if (before === null || !ta || ev.target !== ta || ev.inputType !== "insertText") return;
+      if (!ev.data || ev.isComposing || keyHeld) return;
+      const after = ta.value;
+      if (after === before + ev.data) return; // appended: xterm's own path is right
+      // Capture phase on an ancestor, so xterm's listener on the textarea never
+      // runs. It would send the whole guess again.
+      e.stopPropagation();
+      let p = 0;
+      while (p < before.length && p < after.length && before[p] === after[p]) p++;
+      // Never split a surrogate pair: back up to the start of the character.
+      if (p > 0 && /[\uD800-\uDBFF]/.test(before[p - 1])) p--;
+      const removed = Array.from(before.slice(p)).length;
+      const out = "\x7f".repeat(removed) + after.slice(p);
+      glog("replace", `${JSON.stringify(before.slice(p))}→${JSON.stringify(after.slice(p))}`);
+      if (out) term.input(out, true);
+    };
+
     // --- Copy selection to the OS clipboard ---
     // Selection requires Shift+drag while a TUI holds the mouse (it captures
     // plain drags for its own mouse reporting); a plain shell selects on drag.
@@ -455,6 +581,55 @@ export function TerminalView({
       flash(ok ? "ok" : "error", i18n.t(ok ? "terminal.copied" : "terminal.copyFailed"));
     };
     copySelRef.current = () => void copySelection();
+
+    // --- Clear history --------------------------------------------------------
+    // The daemon re-seeds this session's replay source with just the current
+    // screen (POST …/clear-history), then we re-attach: the fresh snapshot is
+    // that screen and nothing behind it, so the clear holds across reloads,
+    // reconnects and other devices. Re-attaching instead of erasing in place
+    // also keeps the output stream intact — an erase injected mid-stream could
+    // land inside a split escape sequence and print its tail as text. Nothing
+    // recorded is touched: "Save conversation" still exports everything.
+    let clearing = false;
+    const reattach = () => {
+      if (!mounted || !live) return;
+      if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      const old = ws;
+      if (old) {
+        old.onclose = null;
+        old.onmessage = null;
+        old.onerror = null;
+        if (old.readyState === WebSocket.CONNECTING) old.onopen = () => old.close();
+        else {
+          old.onopen = null;
+          try {
+            old.close();
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+      connect();
+    };
+    const clearHistory = async () => {
+      if (clearing) return;
+      if (term.buffer.active.type === "alternate") {
+        flash("error", i18n.t("terminal.clearHistoryAppOwned"));
+        return;
+      }
+      clearing = true;
+      try {
+        await api.clearTerminalHistory(target, sessionId);
+        if (!mounted) return;
+        reattach();
+        flash("ok", i18n.t("terminal.historyCleared"));
+      } catch (e) {
+        if (mounted) flash("error", i18n.t("terminal.clearHistoryFailed", { message: (e as Error).message }));
+      } finally {
+        clearing = false;
+      }
+    };
+    clearHistoryRef.current = () => void clearHistory();
 
     // Copy: on Windows/Linux we claim Ctrl-Shift-C here and leave Ctrl-C to xterm
     // so it still forwards \x03 (SIGINT). macOS ⌘-C needs nothing from us: xterm
@@ -601,9 +776,9 @@ export function TerminalView({
     // nothing — no scrollback to move, and the gesture never reached the app.
     // Desktop escapes this because the *wheel* path forwards to the app (wheel
     // reports, or ↑/↓ for a no-scrollback screen), so translate a vertical drag
-    // into wheel events aimed at xterm's element and the identical wheel logic
-    // runs. xterm's own touch scroll is suppressed (capture-phase
-    // stopPropagation) so it can't double-scroll.
+    // into wheel events aimed at xterm's element (at the grid's middle — see
+    // wheelAim) and the identical wheel logic runs. xterm's own touch scroll is
+    // suppressed (capture-phase stopPropagation) so it can't double-scroll.
     //
     // Selection: xterm has NO touch selection — its selection service is
     // mouse-only and `.xterm` carries `user-select: none`, so neither xterm nor
@@ -648,6 +823,22 @@ export function TerminalView({
 
     const clamp = (n: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, n));
     const screenEl = () => term.element?.querySelector(".xterm-screen") as HTMLElement | null;
+
+    /** Where every wheel we synthesize is aimed: the middle of the grid. A bare
+     *  WheelEvent reports from (0,0), which xterm clamps to cell (1,1), and a
+     *  mouse-reporting TUI may hit-test the wheel and scroll only what is under
+     *  it. Codex (0.170+, full-screen) does: row 1 is its pinned copy of the
+     *  latest prompt and the bottom rows are its composer, and it drops a wheel
+     *  over either. So a swipe reported from the corner scrolled nothing at all,
+     *  in any conversation long enough to pin its prompt.
+     *
+     *  Not the finger's position either, for the same reason: on a phone the
+     *  whole grid is the scroll surface, and a thumb often starts low, right over
+     *  that composer. The middle is the app's main pane, wherever the swipe began. */
+    const wheelAim = () => {
+      const r = screenEl()?.getBoundingClientRect();
+      return r ? { clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 } : {};
+    };
 
     /** Client px → absolute buffer cell (scrollback included), clamped to the screen. */
     const cellAt = (x: number, y: number) => {
@@ -808,6 +999,7 @@ export function TerminalView({
           new WheelEvent("wheel", {
             deltaY,
             deltaMode: WheelEvent.DOM_DELTA_PIXEL,
+            ...wheelAim(),
             bubbles: true,
             cancelable: true,
           }),
@@ -853,13 +1045,14 @@ export function TerminalView({
     //
     // Two scroll models share this terminal, and a jump-to-end has to serve both:
     //
-    //   * TERMINAL-owned scrollback — codex, a shell, and every replay of an
-    //     ended session (all normal-buffer). The wheel moves xterm's own
-    //     viewport, so `viewportY < baseY` IS the answer and scrollToBottom() is
-    //     the way back. Exact.
+    //   * TERMINAL-owned scrollback — a shell, codex before 0.170, and every
+    //     replay of an ended session (all normal-buffer). The wheel moves xterm's
+    //     own viewport, so `viewportY < baseY` IS the answer and scrollToBottom()
+    //     is the way back. Exact.
     //
-    //   * APP-owned scroll — claude, or any TUI holding mouse reporting. The
-    //     wheel never touches the viewport: it leaves as a mouse report and the
+    //   * APP-owned scroll — claude, codex 0.170+ (now full-screen too), or any
+    //     TUI holding mouse reporting. The wheel never touches the viewport: it
+    //     leaves as a mouse report and the
     //     app redraws its window from its own transcript (docs/terminal-
     //     scrollback.md). xterm therefore cannot see that the app is scrolled up
     //     at all — nothing in its buffer moved. So count the wheel-UP reports the
@@ -902,17 +1095,16 @@ export function TerminalView({
       term.scrollToBottom(); // terminal-owned scrollback; a no-op when already there
       let owed = wheelUp; // snapshot: each dispatch below decrements the counter
       if (owed > 0) {
-        // Aim at the middle of the grid, not the (0,0) a bare WheelEvent reports
-        // from — a TUI is entitled to scroll the pane under the pointer.
-        const r = screenEl()?.getBoundingClientRect();
+        // Same aim as the swipe that ran the counter up, so the wheel-DOWNs
+        // land on the same pane its wheel-UPs scrolled.
+        const aim = wheelAim();
         batch = [];
         while (owed-- > 0) {
           term.element?.dispatchEvent(
             new WheelEvent("wheel", {
               deltaY: WHEEL_NOTCH_PX,
               deltaMode: WheelEvent.DOM_DELTA_PIXEL,
-              clientX: r ? r.left + r.width / 2 : 0,
-              clientY: r ? r.top + r.height / 2 : 0,
+              ...aim,
               bubbles: true,
               cancelable: true,
             }),
@@ -924,6 +1116,34 @@ export function TerminalView({
       }
       wheelUp = 0;
       scheduleScrollCheck();
+    };
+
+    // How far back the app is scrolled, from the daemon, which counts the
+    // reports every client sent it. It follows the attach snapshot, and is
+    // applied once that has been parsed (an empty write's callback runs after
+    // it): the snapshot sets the mouse mode, and only with one does a wheel
+    // reach the app at all. Without one the count is about some earlier app and
+    // means nothing now.
+    //
+    // Opening the session takes the app back to its live tail, as a fresh
+    // terminal-owned scrollback already opens at its bottom. Otherwise, after a
+    // reconnect the user may be reading back, so their place is kept, and the
+    // pill knows how far its jump has to go.
+    const onControl = (socket: WebSocket, data: string, opening: boolean) => {
+      let msg: { t?: string; up?: unknown };
+      try {
+        msg = JSON.parse(data);
+      } catch {
+        return;
+      }
+      if (msg.t !== "wheel" || typeof msg.up !== "number") return;
+      const up = Math.max(0, Math.floor(msg.up));
+      term.write("", () => {
+        if (!mounted || ws !== socket) return;
+        wheelUp = term.modes.mouseTrackingMode === "none" ? 0 : up;
+        if (opening && wheelUp > 0) scrollToEnd();
+        else scheduleScrollCheck();
+      });
     };
 
     // The only place the app's scroll offset is observable: the reports leaving
@@ -949,6 +1169,7 @@ export function TerminalView({
     const bufferSub = term.buffer.onBufferChange(() => {
       wheelUp = 0; // a different app owns the screen now; its offset isn't ours
       scheduleScrollCheck();
+      setAltScreen(term.buffer.active.type === "alternate");
     });
     const viewportEl = term.element?.querySelector(".xterm-viewport") as HTMLElement | null;
     viewportEl?.addEventListener("scroll", scheduleScrollCheck, { passive: true });
@@ -964,6 +1185,10 @@ export function TerminalView({
     container.addEventListener("pointercancel", onPointerUp, true);
     container.addEventListener("touchmove", onTouchMove, { capture: true, passive: false });
     container.addEventListener("touchend", onTouchEnd, { capture: true, passive: false });
+    container.addEventListener("keydown", onKeyDownCapture, true);
+    container.addEventListener("keyup", onKeyUpCapture, true);
+    container.addEventListener("beforeinput", onBeforeInputCapture, true);
+    container.addEventListener("input", onInputCapture, true);
 
     const ro = new ResizeObserver(() => {
       safeFit(fit);
@@ -1004,9 +1229,18 @@ export function TerminalView({
       container.removeEventListener("pointercancel", onPointerUp, true);
       container.removeEventListener("touchmove", onTouchMove, { capture: true });
       container.removeEventListener("touchend", onTouchEnd, { capture: true });
+      container.removeEventListener("keydown", onKeyDownCapture, true);
+      container.removeEventListener("keyup", onKeyUpCapture, true);
+      container.removeEventListener("beforeinput", onBeforeInputCapture, true);
+      container.removeEventListener("input", onInputCapture, true);
       viewportEl?.removeEventListener("scroll", scheduleScrollCheck);
+      hostLinks.dispose();
       scrollSub.dispose();
       bufferSub.dispose();
+      resizeSub.dispose();
+      unsubPrefs();
+      clearHistoryRef.current = () => {};
+      setAltScreen(false);
       if (checkRaf !== undefined) cancelAnimationFrame(checkRaf);
       window.clearTimeout(pressTimer);
       window.clearTimeout(holdTimer);
@@ -1064,6 +1298,17 @@ export function TerminalView({
               bare string literal in JSX. */}
           {!(isTouch && !isPhone) && (
             <div className="term-actions">
+              {/* Clear history — drops the scrollback this terminal holds (and
+                  replays on attach), keeping the current screen. Dimmed while a
+                  full-screen app owns the screen: it keeps its own history, and
+                  a tap says so rather than doing nothing. */}
+              <button
+                type="button"
+                className={"term-act term-clear" + (altScreen ? " is-inert" : "")}
+                title={i18n.t(altScreen ? "terminal.clearHistoryAppOwned" : "terminal.clearHistoryTitle")}
+                aria-label={i18n.t("terminal.clearHistory")}
+                onClick={() => clearHistoryRef.current()}
+              />
               <button
                 type="button"
                 className="term-attach"
@@ -1085,6 +1330,7 @@ export function TerminalView({
               onCopy={() => copySelRef.current()}
               onPaste={onPasteTapped}
               onAttach={() => fileInputRef.current?.click()}
+              onClear={() => clearHistoryRef.current()}
             />
           )}
           {/* No `accept` — any file type is a valid attachment (PDF, zip, CSV,
@@ -1113,6 +1359,12 @@ export function TerminalView({
       )}
     </div>
   );
+}
+
+/** The last component of a host path, under either separator (a Windows host
+ *  reports `C:\Users\…`). */
+function baseName(p: string): string {
+  return p.split(/[\\/]/).pop() || p;
 }
 
 function safeFit(fit: FitAddon) {

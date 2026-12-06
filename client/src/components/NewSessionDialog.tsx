@@ -4,7 +4,16 @@ import { Trans, useTranslation } from "react-i18next";
 import { api, type PluginInfo } from "../api";
 import { daemonLabel, localTarget, targetOf, useConnStore } from "../connectionStore";
 import { useUiStore } from "../store";
+import { AgentOptionToggles, CopilotOptionToggles, effectiveOptions } from "./AgentOptionToggles";
 import { DirectoryPicker } from "./DirectoryPicker";
+import {
+  DEFAULT_MODEL,
+  launchModel,
+  modelChoiceOk,
+  ModelPicker,
+  useAgentModels,
+  type ModelChoice,
+} from "./ModelPicker";
 
 type SessionTarget = { kind: "workspace"; id: string } | { kind: "path" };
 
@@ -16,10 +25,19 @@ type SessionTarget = { kind: "workspace"; id: string } | { kind: "path" };
  * When none of these is installed on a host, its sessions cannot be forked and
  * the Fork action is disabled — see `canForkInto`.
  */
-export const FORKABLE_AGENTS = ["claude", "codex", "opencode", "pi"];
+export const FORKABLE_AGENTS = ["claude", "codex", "opencode", "pi", "agy"];
 
-/** Sentinel dropdown value that reveals the free-text model field. */
-const CUSTOM_MODEL = "__custom__";
+/**
+ * The agents that can take part in a copilot pair, on either side: the ones the
+ * daemon can give instructions to and whose turns it can follow. Mirrors
+ * `crate::copilot::AGENTS`.
+ */
+export const COPILOT_AGENTS = FORKABLE_AGENTS;
+
+/** The agents on this host that could be a session's copilot. */
+export function copilotChoices(plugins: PluginInfo[] | undefined): PluginInfo[] {
+  return (plugins ?? []).filter((p) => p.available && COPILOT_AGENTS.includes(p.id));
+}
 
 /** Whether this host has any agent a session could be forked into. */
 export function canForkInto(plugins: PluginInfo[] | undefined): boolean {
@@ -43,10 +61,8 @@ export function NewSessionDialog() {
   const [command, setCommand] = useState("");
   const [approve, setApprove] = useState(false);
   const [agentOptions, setAgentOptions] = useState<Record<string, boolean>>({});
-  // Model override for the launch. "" = the agent's own default (no flag);
-  // CUSTOM_MODEL = type a model id in `customModel`; otherwise a listed model id.
-  const [model, setModel] = useState<string>("");
-  const [customModel, setCustomModel] = useState<string>("");
+  // Model override for the launch (see `ModelChoice`).
+  const [model, setModel] = useState<ModelChoice>(DEFAULT_MODEL);
   const [directCheckout, setDirectCheckout] = useState(false);
   const [branchMode, setBranchMode] = useState<"auto" | "new" | "existing">("auto");
   const [branchName, setBranchName] = useState("");
@@ -56,6 +72,10 @@ export function NewSessionDialog() {
   const [wsPath, setWsPath] = useState("");
   const [picking, setPicking] = useState<null | "cwd" | "wsPath">(null);
   const [sameBranch, setSameBranch] = useState(false);
+  // "" = no copilot; otherwise the copilot's agent id.
+  const [copilotAgent, setCopilotAgent] = useState("");
+  // The copilot agent's toggles the user changed (see `agentOptions`).
+  const [copilotOptions, setCopilotOptions] = useState<Record<string, boolean>>({});
 
   // Fork mode. A fork inherits the origin's place, so the dialog collapses to the
   // two choices a fork actually has: which agent, and same branch or a new one.
@@ -83,12 +103,13 @@ export function NewSessionDialog() {
     setBaseRef("");
     setExistingBranch("");
     setAgentOptions({});
-    setModel("");
-    setCustomModel("");
+    setModel(DEFAULT_MODEL);
     // A fork defaults to the origin's own agent (the common case — and the only
     // one that can carry the whole conversation) and to a branch of its own,
     // which is the only choice that's safe while the origin is still running.
     setSameBranch(false);
+    setCopilotAgent("");
+    setCopilotOptions({});
     if (forkSource) setPluginId(forkSource.agentPluginId);
   }, [show, presetDaemonId, presetWorkspaceId, forkSource]);
 
@@ -98,24 +119,13 @@ export function NewSessionDialog() {
     enabled: show,
   });
 
-  // The selected agent's models, resolved per-host. Kept off the plugins list
-  // because it can be slow (Codex queries app-server; opencode shells out), so
-  // it is only fetched for the agent actually in front of the user and cached
-  // per agent.
-  const { data: modelInfo } = useQuery({
-    queryKey: ["models", conn.baseUrl, pluginId],
-    queryFn: () => api.listModels(conn, pluginId),
-    enabled: show,
-    staleTime: 5 * 60_000,
-  });
-  const modelSupported = !!modelInfo?.supported;
-  const isCustomModel = model === CUSTOM_MODEL;
+  // The selected agent's models, resolved per-host.
+  const modelInfo = useAgentModels(conn, pluginId, show);
 
   // Switching agents resets the model choice: a Claude alias means nothing to
   // Codex, and each agent has its own default to fall back to.
   useEffect(() => {
-    setModel("");
-    setCustomModel("");
+    setModel(DEFAULT_MODEL);
   }, [pluginId]);
 
   // Only offer agents whose binary is installed on the selected host. The daemon
@@ -229,12 +239,9 @@ export function NewSessionDialog() {
   const create = useMutation({
     mutationFn: async () => {
       const plugin = plugins?.find((p) => p.id === pluginId);
-      const effectiveOptions: Record<string, boolean> = {};
-      for (const o of plugin?.options ?? []) {
-        effectiveOptions[o.key] = agentOptions[o.key] ?? o.default;
-      }
+      const options = effectiveOptions(plugin?.options, agentOptions);
       // "" / whitespace = the agent's own default (send nothing, launch no flag).
-      const effModel = (isCustomModel ? customModel : model).trim() || undefined;
+      const effModel = launchModel(model);
 
       // A fork inherits its origin's daemon, workspace and place, so none of the
       // resolution below applies: the daemon works all of that out from the
@@ -244,7 +251,7 @@ export function NewSessionDialog() {
         return api.forkSession(conn, forkSource.sessionId, {
           agent_plugin_id: pluginId,
           same_branch: sameBranch,
-          options: effectiveOptions,
+          options,
           model: effModel,
         });
       }
@@ -279,9 +286,17 @@ export function NewSessionDialog() {
         command: pluginId === "custom_command" ? command : undefined,
         approve_custom: approve,
         direct_checkout: useDirect,
-        options: effectiveOptions,
+        options,
         model: effModel,
         ...branchArgs,
+        ...(copilotOffered && copilotAgent
+          ? {
+              copilot: {
+                agent_plugin_id: copilotAgent,
+                options: effectiveOptions(copilotPlugin?.options, copilotOptions),
+              },
+            }
+          : {}),
       });
     },
     onSuccess: (session) => {
@@ -296,6 +311,11 @@ export function NewSessionDialog() {
 
   const selectedPlugin = plugins?.find((p) => p.id === pluginId);
   const isCustom = pluginId === "custom_command";
+  const copilots = copilotChoices(plugins);
+  // A copilot follows an agent's turns, so a shell or a custom command can't
+  // have one.
+  const copilotOffered = !isFork && COPILOT_AGENTS.includes(pluginId) && copilots.length > 0;
+  const copilotPlugin = copilots.find((p) => p.id === copilotAgent);
 
   const branchOk =
     !isolatedGit ||
@@ -312,7 +332,7 @@ export function NewSessionDialog() {
     isFork && forkSource.hasConversation && pluginId === forkSource.agentPluginId;
 
   // Picking "Custom…" but leaving the field blank isn't a valid model choice.
-  const modelOk = !modelSupported || !isCustomModel || customModel.trim().length > 0;
+  const modelOk = modelChoiceOk(modelInfo, model);
 
   const canSubmit =
     modelOk &&
@@ -361,54 +381,41 @@ export function NewSessionDialog() {
           <div className="dim small mono">{selectedPlugin.binary_path}</div>
         )}
 
-        {modelSupported && (
+        <ModelPicker info={modelInfo} value={model} onChange={setModel} />
+
+        <AgentOptionToggles
+          options={selectedPlugin?.options}
+          values={agentOptions}
+          onChange={setAgentOptions}
+        />
+
+        {copilotOffered && (
           <>
-            <label className="form-label">{t("newSession.modelLabel")}</label>
+            <label className="form-label">{t("copilot.label")}</label>
             <select
-              className="input"
-              value={model}
-              onChange={(e) => setModel(e.target.value)}
+              className="input copilot-select"
+              value={copilotAgent}
+              onChange={(e) => {
+                // Toggles are per agent: a danger one never carries over.
+                setCopilotAgent(e.target.value);
+                setCopilotOptions({});
+              }}
             >
-              <option value="">
-                {modelInfo?.default
-                  ? t("newSession.modelDefaultNamed", { model: modelInfo.default })
-                  : t("newSession.modelDefault")}
-              </option>
-              {modelInfo?.models.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.label}
+              <option value="">{t("copilot.none")}</option>
+              {copilots.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.display_name}
                 </option>
               ))}
-              <option value={CUSTOM_MODEL}>{t("newSession.modelCustom")}</option>
             </select>
-            {isCustomModel && (
-              <input
-                className="input mono"
-                placeholder={t("newSession.modelCustomPlaceholder")}
-                value={customModel}
-                onChange={(e) => setCustomModel(e.target.value)}
-              />
-            )}
+            <div className="dim small">{t("copilot.help")}</div>
+            <CopilotOptionToggles
+              plugin={copilotPlugin}
+              values={copilotOptions}
+              onChange={setCopilotOptions}
+            />
           </>
         )}
-
-        {selectedPlugin?.options?.map((o) => (
-          <label
-            key={o.key}
-            className={"checkbox" + (o.danger ? " danger" : "")}
-            title={o.description}
-          >
-            <input
-              type="checkbox"
-              checked={agentOptions[o.key] ?? o.default}
-              onChange={(e) =>
-                setAgentOptions((prev) => ({ ...prev, [o.key]: e.target.checked }))
-              }
-            />
-            <span>{o.label}</span>
-            {o.danger && <span className="danger-tag">{t("newSession.dangerous")}</span>}
-          </label>
-        ))}
 
         {isFork && (
           <>

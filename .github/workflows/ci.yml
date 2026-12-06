@@ -65,6 +65,34 @@ jobs:
           CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}
         run: node scripts/mobile-shell-test.mjs
 
+      - name: Test terminal host-file links
+        env:
+          CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}
+        run: node scripts/host-file-link-test.mjs
+
+      - name: Test workspace forum
+        env:
+          CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}
+        run: node scripts/forum-test.mjs
+
+      - name: Test forum access for sessions started without a token
+        run: node scripts/forum-claim-test.mjs
+
+      - name: Test forum prompts
+        env:
+          CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}
+        run: node scripts/forum-prompt-test.mjs
+
+      - name: Test copilots
+        env:
+          CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}
+        run: node scripts/copilot-test.mjs
+
+      - name: Test session-list push channel
+        env:
+          CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}
+        run: node scripts/session-events-test.mjs
+
       - name: Test saved startup config through the service scripts
         run: node scripts/startup-config-test.mjs
 

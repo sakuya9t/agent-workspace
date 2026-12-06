@@ -13,7 +13,7 @@
 //   node scripts/config-ui-test.mjs        # sandboxed: 2 daemons + vite + chrome
 
 import { spawn } from "node:child_process";
-import { openSync, readFileSync, writeFileSync, appendFileSync, existsSync } from "node:fs";
+import { openSync, readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { createSandbox, checker, freePort, sleep, ROOT } from "./lib/testenv.mjs";
 
@@ -39,7 +39,24 @@ async function main() {
   if (!existsSync(viteJs)) throw new Error(`missing ${viteJs} — run (cd client && npm install)`);
 
   await sbA.startDaemon();
-  await sbB.startDaemon();
+  // B plays a host started by scripts/start.sh: it knows a scripts dir, whose
+  // apply-config.sh is a stub with the real one's contract (converge, then
+  // record the result) — or fails on demand.
+  const stubScripts = join(sbB.tmp, "scripts");
+  mkdirSync(stubScripts, { recursive: true });
+  writeFileSync(
+    join(stubScripts, "apply-config.sh"),
+    [
+      'while [ $# -gt 0 ]; do case "$1" in --data-dir) d=$2 ;; --runtime-dir) r=$2 ;; esac; shift; done',
+      "now=$(date +%s); sleep 1",
+      'if [ -f "$d/fail-next" ]; then rm -f "$d/fail-next"; mkdir -p "$d/logs"; echo "simulated failure: port in use" > "$d/logs/apply.log"',
+      '  printf "state=failed\\npid=%s\\nstarted=%s\\nexit=3\\nfinished=%s\\n" $$ "$now" "$(date +%s)" > "$r/startup.apply"; exit 3; fi',
+      'cp "$d/startup.conf" "$r/startup.applied"',
+      'printf "state=ok\\npid=%s\\nstarted=%s\\nexit=0\\nfinished=%s\\n" $$ "$now" "$(date +%s)" > "$r/startup.apply"',
+      "",
+    ].join("\n"),
+  );
+  await sbB.startDaemon("daemon", { ASM_SCRIPTS_DIR: stubScripts });
 
   const port = await freePort();
   const ui = `http://127.0.0.1:${port}`;
@@ -103,6 +120,43 @@ async function main() {
   };
 
   check("config button in the top bar", await waitFor("!!document.querySelector('.topbar .config-btn')", 30000));
+  // manage + config are icon-only buttons whose label shows as a tip on hover
+  // or keyboard focus. Headless Chrome reports no hover-capable pointer (and CDP
+  // cannot emulate one), so the tip itself is exercised through keyboard focus
+  // — Tab from the deck switch — and the hover rule is checked in the CSSOM.
+  await evalJs("document.querySelector('.topbar .deck-mode-link').focus(); true");
+  for (const [cls, label] of [["manage-btn", "manage"], ["config-btn", "config"]]) {
+    const sel = `.topbar .${cls}`;
+    check(
+      `${label}: an svg icon, no visible text, labelled for tips and screen readers`,
+      await evalJs(`(() => { const b = document.querySelector('${sel}'); return !!b.querySelector('svg') &&
+        b.textContent.trim() === '' && b.getAttribute('aria-label') === '${label}' && b.dataset.tip === '${label}'; })()`),
+    );
+    const tipOpacity = `getComputedStyle(document.querySelector('${sel}'), '::after').opacity`;
+    check(`${label}: tip hidden until focused or hovered`, (await evalJs(tipOpacity)) === "0");
+    for (const type of ["keyDown", "keyUp"]) {
+      await S("Input.dispatchKeyEvent", { type, key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+    }
+    await sleep(300);
+    check(
+      `${label}: keyboard focus shows the "${label}" tip`,
+      (await evalJs(`document.activeElement === document.querySelector('${sel}')`)) &&
+        (await evalJs(tipOpacity)) === "1" &&
+        (await evalJs(`getComputedStyle(document.querySelector('${sel}'), '::after').content`)) === `"${label}"`,
+    );
+  }
+  await evalJs("document.activeElement.blur(); true");
+  check(
+    "hover shows the tip only where a pointer can hover (no sticky tips after a tap)",
+    await evalJs(`[...document.styleSheets].some((sheet) => [...sheet.cssRules].some((rule) =>
+      rule instanceof CSSMediaRule && rule.conditionText === '(hover: hover)' &&
+      [...rule.cssRules].some((r) => r.selectorText === '.tip-icon-btn:hover::after' && r.style.opacity === '1')))`),
+  );
+  check(
+    "the session list header's manage is the same icon button",
+    await evalJs(`(() => { const b = document.querySelector('.sessions .panel-header .manage-btn');
+      return !!b && !!b.querySelector('svg') && b.textContent.trim() === '' && b.dataset.tip === 'manage'; })()`),
+  );
   check("dialog opens", await open());
   check(
     "two hosts: the UI server merged with daemon A, and daemon B",
@@ -225,12 +279,44 @@ async function main() {
     await waitFor("/Saved on box-b/.test(document.querySelector('.config-modal').innerText)") &&
       parse(readFileSync(confB, "utf8")).ASM_NODE_LABEL === "beta",
   );
+
+  // ── Save & apply (B can apply; the UI host here was not given its scripts) ──
+  const modalText = "document.querySelector('.config-modal').innerText";
+  check("a host that can apply offers Save & apply", await evalJs("!!__btn('.config-modal', 'Save & apply')"));
+  await evalJs("__set('ASM_NODE_LABEL', 'gamma')");
+  await evalJs("__btn('.config-modal', 'Save & apply').click()");
+  check("Save & apply shows progress", await waitFor(`/Applying on this host/.test(${modalText})`));
+  check(
+    "…then reports it applied, nothing pending",
+    await waitFor(`/Applied on box-b/.test(${modalText}) && !/not applied/.test(__chips()[1].innerText)`, 15000),
+  );
+  check("…having run against B's install", existsSync(join(sbB.runDir, "startup.applied")));
+  writeFileSync(join(sbB.dataDir, "fail-next"), "");
+  await evalJs("__set('ASM_NODE_LABEL', 'delta')");
+  await evalJs("__btn('.config-modal', 'Save & apply').click()");
+  check(
+    "a failed apply shows why, with a retry",
+    await waitFor(`/The last apply failed \\(exit 3\\)/.test(${modalText}) && /simulated failure/.test(${modalText}) && !!__btn('.config-modal', 'Try again')`, 15000),
+  );
+  check("…and the change stays pending", /not applied/.test(await evalJs("__chips()[1].innerText")));
+  await evalJs("__chips()[0].click()");
+  check(
+    "a host that cannot apply offers Save only, and says why",
+    await waitFor(`!__btn('.config-modal', 'Save & apply') && /was not started by scripts\\/start.sh/.test(${modalText})`),
+  );
   await evalJs("__btn('.config-modal', 'Close').click()");
 
   // ── mobile entry point ─────────────────────────────────────────────────────
   await S("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+
   await reload();
   check("phone: config button in the session list header", await waitFor("!!document.querySelector('.sessions .panel-header .config-btn')", 30000));
+  check(
+    "phone: manage + config are the same icon buttons, at least 32px to tap",
+    await evalJs(`['manage', 'config'].every((l) => { const b = document.querySelector('.sessions .panel-header .' + l + '-btn');
+      const r = b && b.getBoundingClientRect();
+      return !!b && !!b.querySelector('svg') && b.textContent.trim() === '' && b.getAttribute('aria-label') === l && r.height >= 32 && r.width >= 32; })`),
+  );
   check(
     "…fully on screen",
     await evalJs("(() => { const r = document.querySelector('.sessions .panel-header .config-btn').getBoundingClientRect(); return r.left >= 0 && r.right <= window.innerWidth; })()"),

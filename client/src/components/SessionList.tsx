@@ -4,7 +4,9 @@ import { useTranslation } from "react-i18next";
 import { api, Session, SessionStatus, AttentionState, Workspace } from "../api";
 import { daemonLabel, Target, targetOf, useConnStore } from "../connectionStore";
 import { useUiStore } from "../store";
+import { triggerDownload } from "../download";
 import { useIsPhone } from "../useIsPhone";
+import { ConfigButton, ManageButton } from "./HostButtons";
 import { DaemonState, useDaemonPlugins, useDaemonStates } from "../useDaemons";
 import { canForkInto } from "./NewSessionDialog";
 import { StopSessionDialog } from "./StopSessionDialog";
@@ -55,8 +57,6 @@ export function SessionList() {
   const openNewWorkspace = useUiStore((s) => s.openNewWorkspace);
   const openBranchManager = useUiStore((s) => s.openBranchManager);
   const openFork = useUiStore((s) => s.openFork);
-  const setShowConnection = useUiStore((s) => s.setShowConnection);
-  const setShowConfig = useUiStore((s) => s.setShowConfig);
   // The desktop top bar carries its own config button; the phone header has no room.
   const isPhone = useIsPhone();
   const updateDaemon = useConnStore((s) => s.updateDaemon);
@@ -99,8 +99,14 @@ export function SessionList() {
   // is already confirmed; this second prompt is the escalation — the daemon
   // guards uncommitted/unmerged work with a 409, so name what would be lost and
   // retry with force only if the user still wants it gone.
+  //
+  // An `indeterminate` session (its holder died mid-run, outcome unknown) is
+  // never archivable as-is — the daemon refuses, since its process might still
+  // be running in the worktree. The user's confirm is the decision that it is
+  // over, and stopping it is how the daemon records that, so stop first.
   const archive = useMutation({
-    mutationFn: async ({ target, id }: MutArgs) => {
+    mutationFn: async ({ target, id, indeterminate }: MutArgs & { indeterminate: boolean }) => {
+      if (indeterminate) await api.stopSession(target, id);
       try {
         return await api.archiveSession(target, id);
       } catch (e) {
@@ -213,7 +219,9 @@ export function SessionList() {
     return (
       <div
         key={daemonId + ":" + s.id}
-        className={"session-row" + (selected ? " active" : "")}
+        className={
+          "session-row" + (selected ? " active" : "") + (s.copilot_of ? " copilot-row" : "")
+        }
         onClick={() => select(daemonId, target, s)}
       >
         <div className="session-main">
@@ -253,6 +261,14 @@ export function SessionList() {
         <div className="session-sub">
           <span>
             {s.agent_plugin_id}
+            {s.copilot_of && (
+              <>
+                {" "}
+                <span className="copilot-chip" title={t("copilot.chipTitle")}>
+                  {t("copilot.chip")}
+                </span>
+              </>
+            )}
             {ctx?.workspaceName ? ` · ${ctx.workspaceName}` : ""}
           </span>
           {/* How long it has been in this state — "blocked 8m", not "8m since
@@ -373,8 +389,12 @@ export function SessionList() {
               aria-label={t("sessionList.archiveTitle")}
               onClick={(e) => {
                 e.stopPropagation();
-                if (confirm(t("sessionList.confirmArchive", { name }))) {
-                  archive.mutate({ target, id: s.id });
+                const indeterminate = s.status === "indeterminate";
+                const prompt = indeterminate
+                  ? t("sessionList.confirmArchiveIndeterminate", { name })
+                  : t("sessionList.confirmArchive", { name });
+                if (confirm(prompt)) {
+                  archive.mutate({ target, id: s.id, indeterminate });
                 }
               }}
             >
@@ -461,7 +481,9 @@ export function SessionList() {
         {open && (
           <div className="tree-leaves">
             {sessions.length ? (
-              sessions.map((s) => row(daemonId, target, s, { workspaceName: w.name }))
+              withCopilots(sessions).map((s) =>
+                row(daemonId, target, s, { workspaceName: w.name }),
+              )
             ) : (
               <div className="tree-empty">{t("sessionList.noActiveSessions")}</div>
             )}
@@ -598,22 +620,8 @@ export function SessionList() {
       <div className="panel-header">
         <span>{t("sessionList.sessionsHeader")}</span>
         <div className="header-actions">
-          <button
-            className="btn tiny"
-            onClick={() => setShowConnection(true)}
-            title={t("sessionList.manageTitle")}
-          >
-            {t("sessionList.daemonsBtn")}
-          </button>
-          {isPhone && (
-            <button
-              className="btn tiny config-btn"
-              onClick={() => setShowConfig(true)}
-              title={t("app.configTitle")}
-            >
-              {t("app.config")}
-            </button>
-          )}
+          <ManageButton />
+          {isPhone && <ConfigButton />}
           <button className="btn primary" onClick={() => openNewSession(null, null)}>
             {t("sessionList.newBtn")}
           </button>
@@ -735,6 +743,21 @@ function SessionInfo({ s }: { s: Session }) {
   );
 }
 
+/**
+ * List order with each copilot right under the session it reviews. A copilot
+ * whose session isn't in the list keeps its own place at the end.
+ */
+export function withCopilots(sessions: Session[]): Session[] {
+  const ids = new Set(sessions.map((s) => s.id));
+  const out: Session[] = [];
+  for (const s of sessions) {
+    if (s.copilot_of && ids.has(s.copilot_of)) continue;
+    out.push(s);
+    for (const c of sessions) if (c.copilot_of === s.id) out.push(c);
+  }
+  return out;
+}
+
 function basename(p: string): string {
   const parts = p.split(/[/\\]/).filter(Boolean);
   return parts.length ? parts[parts.length - 1] : p;
@@ -788,16 +811,3 @@ function transcriptFilename(s: Session): string {
   return `session-${agent}-${s.id}.md`;
 }
 
-/** Save a Blob to the user's machine via a synthetic download link. */
-function triggerDownload(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  // Revoke on the next tick — some browsers abort the download if the object
-  // URL is released synchronously during the click.
-  setTimeout(() => URL.revokeObjectURL(url), 0);
-}

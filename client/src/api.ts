@@ -58,6 +58,10 @@ export interface Session {
    * written summary. (Absent on old daemons.)
    */
   has_agent_conversation?: boolean;
+  /** Set when this session is a copilot: the session it reviews. */
+  copilot_of?: string | null;
+  /** For a copilot: the forum topic its reviews go to. */
+  copilot_thread?: number | null;
 }
 
 /** One numbered choice exposed by a live agent approval menu. */
@@ -183,9 +187,28 @@ export interface ScmStatus {
   branch: string | null;
   head: string | null;
   detached: boolean;
+  /** At most the daemon's cap (tracked changes first); see `changed_files_total`. */
   changed_files: ChangedFile[];
+  /** The real number of changed files. Absent from daemons that predate the cap. */
+  changed_files_total?: number;
   remotes: RemoteBranch[];
   base: BaseCommit | null;
+}
+
+/** What a session rebase or merge did with the worktree's uncommitted changes. */
+export type UncommittedChanges =
+  /** Set aside for the operation and re-applied cleanly afterwards. */
+  | { state: "restored" }
+  /** Not part of the operation (a merge runs in the target's worktree), untouched. */
+  | { state: "left_in_place" }
+  /** Re-applying them conflicted: markers are on disk in `files`, and the
+   *  originals stay reachable at `stash` through the private `stash_ref`. */
+  | { state: "conflicted"; files: string[]; stash: string; stash_ref: string };
+
+export interface ScmOpReport {
+  output: string;
+  /** `null` when the worktree had no uncommitted changes that mattered. */
+  uncommitted: UncommittedChanges | null;
 }
 
 export interface Commit {
@@ -280,6 +303,63 @@ export interface WorkspaceInstance {
   created_at: number;
 }
 
+/** What a forum post is. A topic opens with any but `answer`. */
+export type ForumKind = "question" | "thought" | "proposal" | "answer";
+export const FORUM_TOPIC_KINDS: ForumKind[] = ["question", "thought", "proposal"];
+export const FORUM_KINDS: ForumKind[] = ["answer", "question", "thought", "proposal"];
+
+/** A topic in a workspace's forum (`/api/workspaces/:id/forum`). */
+export interface ForumThread {
+  id: number;
+  workspace_id: string;
+  kind: ForumKind;
+  title: string;
+  /** The session that opened it; null when the user did. */
+  author_session_id: string | null;
+  /** `claude (74b9ace0)`, or `user`. Frozen when the post was written. */
+  author_label: string;
+  created_at: number;
+  last_post_at: number;
+  post_count: number;
+  last_post_id: number;
+  /**
+   * When the user archived it; null (or absent, from a daemon older than
+   * archiving) while it is open. An archived topic is read-only: nobody,
+   * agent or user, can post in it until it is unarchived.
+   */
+  archived_at?: number | null;
+}
+
+/** Whether a topic is archived, and so read-only. */
+export const isArchived = (t: ForumThread) => t.archived_at != null;
+
+export interface ForumPost {
+  id: number;
+  thread_id: number;
+  kind: ForumKind;
+  body: string;
+  author_session_id: string | null;
+  author_label: string;
+  created_at: number;
+}
+
+export interface ForumListing {
+  workspace: { id: string; name: string };
+  threads: ForumThread[];
+  /** The newest post anywhere in the forum; 0 when it is empty. */
+  latest_post_id: number;
+}
+
+/** A running agent session that Notify can prompt about a topic. */
+export interface ForumPromptable {
+  session_id: string;
+  /** `claude (74b9ace0)`, or `codex copilot (13ddefe8)`. */
+  label: string;
+  agent: string;
+  copilot: boolean;
+  title: string | null;
+}
+
 export interface CreateSessionBody {
   agent_plugin_id: string;
   cwd?: string;
@@ -301,6 +381,16 @@ export interface CreateSessionBody {
   options?: Record<string, boolean>;
   /** Model override; omit (or empty) to start with the agent's own default. */
   model?: string;
+  /** Start a copilot beside the session: another agent that reviews its work. */
+  copilot?: CopilotBody;
+}
+
+export interface CopilotBody {
+  agent_plugin_id: string;
+  /** Model override; omit for the agent's own default. */
+  model?: string;
+  /** The copilot agent's option toggles (e.g. skipping its permission prompts), keyed by option key. */
+  options?: Record<string, boolean>;
 }
 
 /**
@@ -401,6 +491,11 @@ async function errorMessage(res: Response): Promise<{ msg: string; fromBody: boo
     /* ignore */
   }
   return { msg, fromBody };
+}
+
+/** A daemon that predates uncommitted-change handling sends only `output`. */
+function scmOpReport(r: ScmOpReport): ScmOpReport {
+  return { output: r.output, uncommitted: r.uncommitted ?? null };
 }
 
 async function req<T>(t: Target, path: string, init?: RequestInit): Promise<T> {
@@ -512,12 +607,38 @@ async function getDownload(t: Target, path: string): Promise<Download> {
   return { blob: await res.blob(), filename: contentDispositionName(res) };
 }
 
-/** The `filename="…"` of a `Content-Disposition` header, if it carries one. */
+/**
+ * The file name a `Content-Disposition` header carries, if any. The exact
+ * RFC 5987 `filename*=UTF-8''…` wins over the ASCII `filename="…"` beside it,
+ * which the daemon only fills with `_` where a name has non-ASCII characters.
+ */
 export function contentDispositionName(res: Response): string | null {
   const cd = res.headers.get("Content-Disposition");
+  const exact = cd?.match(/filename\*=UTF-8''([^;]+)/i);
+  if (exact) {
+    try {
+      return decodeURIComponent(exact[1].trim());
+    } catch {
+      /* malformed: fall back to the ASCII name */
+    }
+  }
   const m = cd?.match(/filename="([^"]+)"/);
   return m ? m[1] : null;
 }
+
+/**
+ * A file on the daemon host that a session's terminal printed the path of, as
+ * `POST …/files/stat` reports it. `path` is the spelling asked about; the
+ * download serves `resolved`.
+ */
+export interface HostFile {
+  path: string;
+  resolved: string;
+  size: number;
+}
+
+/** Most paths one `files/stat` request may carry (the daemon's `MAX_STAT_PATHS`). */
+export const MAX_STAT_PATHS = 64;
 
 /** Where a stored attachment landed on the daemon host. */
 export interface StoredAttachment {
@@ -615,6 +736,12 @@ export const api = {
    * daemon may run an agent headlessly to write the handoff brief — so callers
    * should show progress rather than assume this returns promptly.
    */
+  /** Give a running session a copilot. */
+  startCopilot: (t: Target, id: string, body: CopilotBody) =>
+    req<{ copilot_id: string; thread_id: number }>(t, `/api/sessions/${id}/copilot`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   forkSession: (t: Target, id: string, body: ForkSessionBody) =>
     req<{ session: Session }>(t, `/api/sessions/${id}/fork`, {
       method: "POST",
@@ -637,6 +764,26 @@ export const api = {
       `/api/sessions/${id}/archive${force ? "?force=true" : ""}`,
       { method: "POST" },
     ).then((r) => r.session),
+  /**
+   * Drop the scrollback a live session's terminal replays on attach, keeping the
+   * current screen. The recorded output and the agent's transcript keep
+   * everything, so a later "Save conversation" still exports it all.
+   */
+  /**
+   * Which of `paths` (as a terminal printed them: relative to the session's
+   * working directory, `~`, or absolute) name regular files on the daemon host.
+   * Entry `i` answers `paths[i]`, null when it names no file.
+   */
+  statHostFiles: (t: Target, id: string, paths: string[]) =>
+    req<{ files: (HostFile | null)[] }>(t, `/api/sessions/${id}/files/stat`, {
+      method: "POST",
+      body: JSON.stringify({ paths }),
+    }).then((r) => r.files),
+  /** A file on the daemon host, by a path its terminal printed, to save. */
+  downloadHostFile: (t: Target, id: string, path: string) =>
+    getDownload(t, `/api/sessions/${id}/files/download?path=${encodeURIComponent(path)}`),
+  clearTerminalHistory: (t: Target, id: string) =>
+    req<{ dropped_bytes: number }>(t, `/api/sessions/${id}/clear-history`, { method: "POST" }),
   ackAttention: (t: Target, id: string) =>
     req<{ session: Session }>(t, `/api/sessions/${id}/ack`, { method: "POST" }).then(
       (r) => r.session,
@@ -726,15 +873,15 @@ export const api = {
       method: "POST",
     }).then((r) => r.branch),
   scmRebase: (t: Target, id: string, onto: string) =>
-    req<{ output: string }>(t, `/api/sessions/${id}/scm/rebase`, {
+    req<ScmOpReport>(t, `/api/sessions/${id}/scm/rebase`, {
       method: "POST",
       body: JSON.stringify({ onto }),
-    }).then((r) => r.output),
+    }).then(scmOpReport),
   scmMerge: (t: Target, id: string, target: string) =>
-    req<{ output: string }>(t, `/api/sessions/${id}/scm/merge`, {
+    req<ScmOpReport>(t, `/api/sessions/${id}/scm/merge`, {
       method: "POST",
       body: JSON.stringify({ target }),
-    }).then((r) => r.output),
+    }).then(scmOpReport),
   listWorkspaces: (t: Target) =>
     req<{ workspaces: Workspace[] }>(t, "/api/workspaces").then((r) => r.workspaces),
   addWorkspace: (t: Target, name: string, root_path: string) =>
@@ -754,6 +901,55 @@ export const api = {
     req<{ workspace: Workspace }>(t, `/api/workspaces/${id}/init-git`, {
       method: "POST",
     }).then((r) => r.workspace),
+  forum: (t: Target, workspaceId: string) =>
+    req<ForumListing>(t, `/api/workspaces/${workspaceId}/forum`),
+  forumThread: (t: Target, workspaceId: string, threadId: number) =>
+    req<{ thread: ForumThread; posts: ForumPost[] }>(
+      t,
+      `/api/workspaces/${workspaceId}/forum/threads/${threadId}`,
+    ),
+  forumCreateThread: (
+    t: Target,
+    workspaceId: string,
+    body: { kind: ForumKind; title: string; body: string },
+  ) =>
+    req<{ thread: ForumThread; post: ForumPost }>(
+      t,
+      `/api/workspaces/${workspaceId}/forum/threads`,
+      { method: "POST", body: JSON.stringify(body) },
+    ),
+  forumReply: (
+    t: Target,
+    workspaceId: string,
+    threadId: number,
+    body: { kind: ForumKind; body: string },
+  ) =>
+    req<{ thread: ForumThread; post: ForumPost }>(
+      t,
+      `/api/workspaces/${workspaceId}/forum/threads/${threadId}/posts`,
+      { method: "POST", body: JSON.stringify(body) },
+    ),
+  forumPromptable: (t: Target, workspaceId: string) =>
+    req<{ sessions: ForumPromptable[] }>(t, `/api/workspaces/${workspaceId}/forum/agents`).then(
+      (r) => r.sessions,
+    ),
+  forumNotify: (t: Target, workspaceId: string, threadId: number, sessionIds: string[]) =>
+    req<{ queued: string[]; skipped: string[] }>(
+      t,
+      `/api/workspaces/${workspaceId}/forum/threads/${threadId}/notify`,
+      { method: "POST", body: JSON.stringify({ session_ids: sessionIds }) },
+    ),
+  /** Archive a topic (read-only to everyone) or open it again. */
+  forumArchive: (t: Target, workspaceId: string, threadId: number, archived: boolean) =>
+    req<{ thread: ForumThread }>(
+      t,
+      `/api/workspaces/${workspaceId}/forum/threads/${threadId}/archive`,
+      { method: "POST", body: JSON.stringify({ archived }) },
+    ).then((r) => r.thread),
+  forumDeleteThread: (t: Target, workspaceId: string, threadId: number) =>
+    req<{ ok: boolean }>(t, `/api/workspaces/${workspaceId}/forum/threads/${threadId}`, {
+      method: "DELETE",
+    }),
   workspaceBranches: (t: Target, id: string) =>
     req<BranchList>(t, `/api/workspaces/${id}/branches`),
   workspaceBranchOverview: (t: Target, id: string) =>
@@ -799,6 +995,9 @@ export const api = {
   getConfig: (t: Target) => req<ConfigView>(t, "/api/config"),
   putConfig: (t: Target, body: ConfigUpdate) =>
     req<ConfigView>(t, "/api/config", { method: "PUT", body: JSON.stringify(body) }),
+  /** Apply the host's saved settings now; the daemon may restart itself. */
+  applyConfig: (t: Target) =>
+    req<{ apply: ApplyStatus | null }>(t, "/api/config/apply", { method: "POST" }),
   enrollmentToken: (t: Target) =>
     req<{ enrollment_token: string }>(t, "/api/auth/enrollment-token").then(
       (r) => r.enrollment_token,
@@ -857,6 +1056,24 @@ export interface ConfigView {
   pending: ConfigKey[] | null;
   /** UI server only: whether scripts/start.sh launched it. */
   managed?: boolean;
+  /**
+   * Whether this host can apply saved settings now (`POST …/apply`): only a
+   * process started by scripts/start.sh can. Absent on older hosts.
+   */
+  can_apply?: boolean;
+  /** The last apply on this host, or null if it never applied. */
+  apply?: ApplyStatus | null;
+}
+
+/** Progress of an "apply now" (scripts/apply-config.sh) on one host. */
+export interface ApplyStatus {
+  state: "running" | "ok" | "failed";
+  /** Unix seconds. */
+  started_at: number;
+  finished_at: number | null;
+  exit_code: number | null;
+  /** The end of the run's output, when it failed. */
+  log_tail: string | null;
 }
 
 export interface ConfigUpdate {
@@ -885,6 +1102,25 @@ export async function getUiServerConfig(): Promise<ConfigView | null> {
   return body?.source === "ui" ? body : null;
 }
 
+/** Apply the UI server's saved settings now (it may restart itself, reloading this page). */
+export async function applyUiServerConfig(): Promise<{ apply: ApplyStatus | null }> {
+  let res: Response;
+  try {
+    res = await fetch(`${UI_CONFIG_PATH}/apply`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+  } catch {
+    throw unreachableError("");
+  }
+  if (!res.ok) {
+    const { msg } = await errorMessage(res);
+    throw Object.assign(new Error(msg), { status: res.status });
+  }
+  return res.json() as Promise<{ apply: ApplyStatus | null }>;
+}
+
 export async function putUiServerConfig(body: ConfigUpdate): Promise<ConfigView> {
   let res: Response;
   try {
@@ -903,14 +1139,18 @@ export async function putUiServerConfig(body: ConfigUpdate): Promise<ConfigView>
   return res.json() as Promise<ConfigView>;
 }
 
-export function streamUrl(t: Target, id: string): string {
+/**
+ * A WebSocket URL on the daemon behind `t`. Preserves any path prefix (e.g.
+ * `/n/<node_id>` for a relayed daemon — dropping it would bypass the relay
+ * route), and carries the credentials as query params because browsers cannot
+ * set headers on a WebSocket.
+ */
+function wsUrl(t: Target, path: string, extra: string[] = []): string {
   let base: string;
   if (t.baseUrl) {
     const u = new URL(t.baseUrl);
     const proto = u.protocol === "https:" ? "wss" : "ws";
-    // Preserve any path prefix (e.g. `/n/<node_id>` for a relayed daemon) —
-    // dropping it would bypass the relay route. Strip a trailing slash so we
-    // don't double it before `/api`.
+    // Strip a trailing slash so we don't double it before `/api`.
     const prefix = u.pathname.replace(/\/$/, "");
     base = `${proto}://${u.host}${prefix}`;
   } else {
@@ -919,10 +1159,33 @@ export function streamUrl(t: Target, id: string): string {
   }
   const params: string[] = [];
   if (t.token) params.push(`access_token=${encodeURIComponent(t.token)}`);
-  // Browsers cannot set WS headers, so the relay key rides as a query param.
   if (t.relayKey) params.push(`relay_key=${encodeURIComponent(t.relayKey)}`);
+  params.push(...extra);
   const query = params.length ? `?${params.join("&")}` : "";
-  return `${base}/api/sessions/${id}/stream${query}`;
+  return `${base}${path}${query}`;
+}
+
+/**
+ * The session's terminal stream. `replayBytes` is this browser's replay budget
+ * (terminalPrefs.ts): how much raw history the attach snapshot, or an ended
+ * session's history frame, may carry. The daemon clamps it.
+ */
+/** `wheel` asks the daemon to follow the attach snapshot with a
+ *  `{"t":"wheel","up":N}` text frame: how far back the session's app is
+ *  scrolled (see TerminalView). A daemon that predates it ignores the param. */
+export function streamUrl(
+  t: Target,
+  id: string,
+  opts: { replayBytes?: number; wheel?: boolean } = {},
+): string {
+  const extra = opts.replayBytes ? [`replay=${Math.floor(opts.replayBytes)}`] : [];
+  if (opts.wheel) extra.push("wheel=true");
+  return wsUrl(t, `/api/sessions/${id}/stream`, extra);
+}
+
+/** The daemon's session-list push channel (see useDaemonEvents.ts). */
+export function eventsUrl(t: Target): string {
+  return wsUrl(t, "/api/events");
 }
 
 /** One node the relay knows about (mirrors asm-relay's NodeEntry). */

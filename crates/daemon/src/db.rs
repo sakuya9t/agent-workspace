@@ -6,10 +6,16 @@ use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use rusqlite::Connection;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio::sync::watch;
 
 use crate::domain::{
     AttentionState, Device, Session, SessionStatus, SessionSummary, Workspace, WorkspaceInstance,
 };
+
+mod copilot;
+pub use copilot::CopilotPair;
+pub use forum::PlacedPost;
+mod forum;
 
 /// Metadata store plus a handle to the high-volume terminal-event writer.
 ///
@@ -20,6 +26,8 @@ use crate::domain::{
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
     events: EventSink,
+    /// Bumped by every write the session list shows (see [`Self::subscribe_changes`]).
+    changes: Arc<watch::Sender<u64>>,
 }
 
 /// A single terminal output event queued for persistence.
@@ -67,11 +75,26 @@ impl Db {
         Ok(Db {
             conn: Arc::new(Mutex::new(conn)),
             events: EventSink { tx },
+            changes: Arc::new(watch::channel(0).0),
         })
     }
 
     pub fn events(&self) -> EventSink {
         self.events.clone()
+    }
+
+    /// Wakes whenever something the session list shows has changed: a session
+    /// created, its status or attention state, its title or native id, its
+    /// workspace instance, a workspace, or a copilot pairing. A `watch`, so a burst of writes reads
+    /// as one change —
+    /// a subscriber re-fetches the list, it never needs each step. Activity that
+    /// leaves the state alone (output timestamps) deliberately does not fire.
+    pub fn subscribe_changes(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    fn touch(&self) {
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     // ---- session metadata ----
@@ -110,6 +133,7 @@ impl Db {
                 s.state_since,
             ],
         )?;
+        self.touch();
         Ok(())
     }
 
@@ -131,6 +155,9 @@ impl Db {
                )",
             rusqlite::params![id, native_id],
         )?;
+        if n > 0 {
+            self.touch();
+        }
         Ok(n > 0)
     }
 
@@ -162,6 +189,9 @@ impl Db {
             tx.execute("DELETE FROM session_titles WHERE session_id = ?1", [id])?;
         }
         tx.commit()?;
+        if n > 0 {
+            self.touch();
+        }
         Ok(n > 0)
     }
 
@@ -178,6 +208,7 @@ impl Db {
              SET title = excluded.title, updated_at = excluded.updated_at",
             rusqlite::params![id, title, updated_at],
         )?;
+        self.touch();
         Ok(())
     }
 
@@ -231,6 +262,7 @@ impl Db {
              WHERE id = ?1",
             rusqlite::params![id, status.as_str(), exit_code, updated_at],
         )?;
+        self.touch();
         Ok(())
     }
 
@@ -243,22 +275,56 @@ impl Db {
         attention_reason: Option<&str>,
     ) -> Result<()> {
         let conn = self.conn.lock();
-        conn.execute(
-            "UPDATE sessions
-             SET last_event_seq = ?2, last_activity_at = ?3, updated_at = ?3,
-                 attention_state = ?4, attention_reason = ?5,
-                 state_since = CASE WHEN state_kind = status || '/' || ?4
-                                    THEN state_since ELSE ?3 END,
-                 state_kind = status || '/' || ?4
-             WHERE id = ?1",
-            rusqlite::params![
-                id,
-                last_event_seq as i64,
-                last_activity_at,
-                attention.as_str(),
-                attention_reason,
-            ],
-        )?;
+        // This runs on every few hundred ms of output, so it only counts as a
+        // list change when the state actually moved — which is mostly when the
+        // CASE below restamps `state_since` to this write's time. (A previous
+        // move in the same millisecond reads as one more change: harmless.)
+        //
+        // The other move is the *return* after a view: `clear_attention_for_view`
+        // sets the shown state to `none` but keeps `state_kind`, so the agent's
+        // next classification puts the state back without restamping anything.
+        // That write changes what the list shows just as much. Without a hint
+        // for it, every client that re-fetched on the clear keeps the cleared
+        // row: a working session reads as quiet, a still-blocked one as answered.
+        let shown: Option<String> = conn
+            .query_row(
+                "SELECT attention_state FROM sessions WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                e => Err(e),
+            })?;
+        let moved = conn
+            .query_row(
+                "UPDATE sessions
+                 SET last_event_seq = ?2, last_activity_at = ?3, updated_at = ?3,
+                     attention_state = ?4, attention_reason = ?5,
+                     state_since = CASE WHEN state_kind = status || '/' || ?4
+                                        THEN state_since ELSE ?3 END,
+                     state_kind = status || '/' || ?4
+                 WHERE id = ?1
+                 RETURNING state_since = ?3",
+                rusqlite::params![
+                    id,
+                    last_event_seq as i64,
+                    last_activity_at,
+                    attention.as_str(),
+                    attention_reason,
+                ],
+                |r| r.get::<_, bool>(0),
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                e => Err(e),
+            })?;
+        let returned = moved.is_some() && shown.as_deref() != Some(attention.as_str());
+        if moved == Some(true) || returned {
+            self.touch();
+        }
         Ok(())
     }
 
@@ -279,6 +345,7 @@ impl Db {
              WHERE id = ?1",
             rusqlite::params![id, attention.as_str(), reason, updated_at],
         )?;
+        self.touch();
         Ok(())
     }
 
@@ -293,11 +360,23 @@ impl Db {
     /// the original timestamp stands.
     pub fn clear_attention_for_view(&self, id: &str, updated_at: i64) -> Result<()> {
         let conn = self.conn.lock();
+        // Every terminal attach lands here, mostly with nothing to clear; only
+        // a badge that actually goes away is a change to the list.
+        let had_badge: bool = conn
+            .query_row(
+                "SELECT attention_state != 'none' FROM sessions WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
         conn.execute(
             "UPDATE sessions SET attention_state = 'none', attention_reason = NULL, updated_at = ?2
              WHERE id = ?1",
             rusqlite::params![id, updated_at],
         )?;
+        if had_badge {
+            self.touch();
+        }
         Ok(())
     }
 
@@ -325,6 +404,50 @@ impl Db {
             out.extend_from_slice(&r?);
         }
         Ok(out)
+    }
+
+    /// The newest recorded output that fits in `max_bytes`, as whole events
+    /// (oldest of them first), plus how many older bytes were left out. Always
+    /// includes the newest event, even when it alone is over `max_bytes`.
+    ///
+    /// This is what an ended session's terminal replays: a long session's full
+    /// record runs to tens of MB, which a browser terminal cannot take in one
+    /// frame. The full record stays available to `read_events_after` (export).
+    pub fn read_events_tail(&self, session_id: &str, max_bytes: usize) -> Result<(Vec<u8>, u64)> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT bytes FROM terminal_events WHERE session_id = ?1 ORDER BY seq DESC",
+        )?;
+        let mut rows = stmt.query(rusqlite::params![session_id])?;
+        let mut newest_first: Vec<Vec<u8>> = Vec::new();
+        let mut taken = 0usize;
+        let mut truncated = false;
+        while let Some(row) = rows.next()? {
+            let bytes: Vec<u8> = row.get(0)?;
+            if !newest_first.is_empty() && taken + bytes.len() > max_bytes {
+                truncated = true;
+                break;
+            }
+            taken += bytes.len();
+            newest_first.push(bytes);
+        }
+        drop(rows);
+        drop(stmt);
+        let omitted = if truncated {
+            let total: i64 = conn.query_row(
+                "SELECT COALESCE(SUM(length(bytes)), 0) FROM terminal_events WHERE session_id = ?1",
+                rusqlite::params![session_id],
+                |r| r.get(0),
+            )?;
+            (total as u64).saturating_sub(taken as u64)
+        } else {
+            0
+        };
+        let mut out = Vec::with_capacity(taken);
+        for chunk in newest_first.iter().rev() {
+            out.extend_from_slice(chunk);
+        }
+        Ok((out, omitted))
     }
 
     pub fn insert_summary(&self, s: &SessionSummary) -> Result<()> {
@@ -381,6 +504,7 @@ impl Db {
              VALUES (?1,?2,?3,?4,?5)",
             rusqlite::params![w.id, w.name, w.root_path, w.is_git as i64, w.created_at],
         )?;
+        self.touch();
         Ok(())
     }
 
@@ -408,6 +532,9 @@ impl Db {
             "DELETE FROM workspaces WHERE id = ?1",
             rusqlite::params![id],
         )?;
+        if n > 0 {
+            self.touch();
+        }
         Ok(n > 0)
     }
 
@@ -417,6 +544,7 @@ impl Db {
             "UPDATE workspaces SET is_git = ?2 WHERE id = ?1",
             rusqlite::params![id, is_git as i64],
         )?;
+        self.touch();
         Ok(())
     }
 
@@ -442,6 +570,7 @@ impl Db {
                 i.owns_branch as i64,
             ],
         )?;
+        self.touch();
         Ok(())
     }
 
@@ -500,6 +629,7 @@ impl Db {
             "UPDATE workspace_instances SET status = ?2 WHERE id = ?1",
             rusqlite::params![id, status],
         )?;
+        self.touch();
         Ok(())
     }
 
@@ -642,6 +772,70 @@ impl Db {
         }
     }
 
+    /// Start a session's holder stream over. A relaunched process is a fresh
+    /// stream in the holder, numbered from 0 again, and `backend_cursor` only
+    /// ever advances (`MAX` in the event writer) — left as is, it would point a
+    /// later adopt far past the new stream's end.
+    pub fn reset_backend_cursor(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute("UPDATE sessions SET backend_cursor = 0 WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Stamp the host boot a session's process is running in (see `host_boot`).
+    pub fn set_boot_id(&self, id: &str, boot_id: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE sessions SET boot_id = ?2 WHERE id = ?1",
+            rusqlite::params![id, boot_id],
+        )?;
+        Ok(())
+    }
+
+    /// Replace a session's recorded launch line with the one its process was
+    /// relaunched with, so the row describes what is actually running.
+    pub fn update_launch(
+        &self,
+        id: &str,
+        command: &str,
+        args: &[String],
+        env: &[(String, String)],
+    ) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE sessions SET command = ?2, args = ?3, env = ?4 WHERE id = ?1",
+            rusqlite::params![
+                id,
+                command,
+                serde_json::to_string(args)?,
+                serde_json::to_string(env)?
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The host boot a session's process was last started in, if stamped.
+    pub fn get_boot_id(&self, id: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT boot_id FROM sessions WHERE id = ?1")?;
+        let mut rows = stmt.query_map([id], |r| r.get::<_, Option<String>>(0))?;
+        match rows.next() {
+            Some(r) => Ok(r?),
+            None => Ok(None),
+        }
+    }
+
+    /// Ids of `indeterminate` sessions, oldest first — the candidates for a
+    /// relaunch once a reboot has proven their processes gone.
+    pub fn indeterminate_session_ids(&self) -> Result<Vec<String>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id FROM sessions WHERE status = 'indeterminate' ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    }
+
     /// Ids of sessions currently recorded live (`starting`/`running`) — the
     /// adopt-or-reconcile candidates at startup.
     pub fn live_session_ids(&self) -> Result<Vec<String>> {
@@ -663,6 +857,9 @@ impl Db {
              WHERE status IN ('starting','running')",
             rusqlite::params![now],
         )?;
+        if n > 0 {
+            self.touch();
+        }
         Ok(n)
     }
 }
@@ -796,6 +993,26 @@ fn migrate(conn: &Connection) -> Result<()> {
         conn.execute_batch(SCHEMA_V9)?;
         conn.pragma_update(None, "user_version", 9)?;
         tracing::info!("applied schema migration v9");
+    }
+    if version < 10 {
+        conn.execute_batch(SCHEMA_V10)?;
+        conn.pragma_update(None, "user_version", 10)?;
+        tracing::info!("applied schema migration v10");
+    }
+    if version < 11 {
+        conn.execute_batch(SCHEMA_V11)?;
+        conn.pragma_update(None, "user_version", 11)?;
+        tracing::info!("applied schema migration v11");
+    }
+    if version < 12 {
+        conn.execute_batch(SCHEMA_V12)?;
+        conn.pragma_update(None, "user_version", 12)?;
+        tracing::info!("applied schema migration v12");
+    }
+    if version < 13 {
+        conn.execute_batch(SCHEMA_V13)?;
+        conn.pragma_update(None, "user_version", 13)?;
+        tracing::info!("applied schema migration v13");
     }
     Ok(())
 }
@@ -959,6 +1176,85 @@ CREATE TABLE session_titles (
 );
 "#;
 
+/// The host boot each session's current process was started in (see
+/// `host_boot`). A different boot now proves the process is gone, which is what
+/// lets startup relaunch a session lost to a reboot instead of leaving it
+/// `indeterminate`. Nullable with no backfill: an unstamped row is judged by its
+/// `created_at` against the boot time instead.
+const SCHEMA_V10: &str = r#"
+ALTER TABLE sessions ADD COLUMN boot_id TEXT;
+"#;
+
+/// The workspace forum (see `crate::forum`), and the per-session tokens agents
+/// reach it with.
+///
+/// A topic's first post is an ordinary row in `forum_posts`; `forum_threads`
+/// holds what belongs to the topic (kind, title, last activity). Authorship is
+/// the writing session's id plus a label frozen at write time, so a post keeps
+/// saying who wrote it after its session is archived; `NULL` is the user.
+/// `forum_reads` is a per-session, per-topic high-water mark.
+const SCHEMA_V11: &str = r#"
+CREATE TABLE forum_threads (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workspace_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    author_session_id TEXT,
+    author_label TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    last_post_at INTEGER NOT NULL
+);
+CREATE INDEX idx_forum_threads_workspace ON forum_threads(workspace_id, last_post_at);
+
+CREATE TABLE forum_posts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    thread_id INTEGER NOT NULL,
+    workspace_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    body TEXT NOT NULL,
+    author_session_id TEXT,
+    author_label TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX idx_forum_posts_thread ON forum_posts(thread_id, id);
+CREATE INDEX idx_forum_posts_workspace ON forum_posts(workspace_id, id);
+
+CREATE TABLE forum_reads (
+    session_id TEXT NOT NULL,
+    thread_id INTEGER NOT NULL,
+    last_read_post_id INTEGER NOT NULL,
+    PRIMARY KEY (session_id, thread_id)
+);
+
+CREATE TABLE agent_tokens (
+    session_id TEXT PRIMARY KEY,
+    token TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL
+);
+"#;
+
+/// v12: copilots ([`crate::copilot`]). One row per copilot session: the session
+/// it pairs with, and the forum topic its reviews go to. Rows are never
+/// cascaded from `sessions`, which keeps no foreign keys either; a pair whose
+/// sessions are archived stays on record, harmlessly, like their forum posts.
+const SCHEMA_V12: &str = r#"
+CREATE TABLE IF NOT EXISTS copilots (
+    session_id TEXT PRIMARY KEY,
+    main_session_id TEXT NOT NULL,
+    agent_plugin_id TEXT NOT NULL,
+    thread_id INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS copilots_by_main ON copilots(main_session_id);
+"#;
+
+/// v13: a forum topic can be archived ([`crate::forum`] → archived topics).
+/// `archived_at` is when, in ms; `NULL` is an open topic, which every existing
+/// one is.
+const SCHEMA_V13: &str = r#"
+ALTER TABLE forum_threads ADD COLUMN archived_at INTEGER;
+"#;
+
 /// Batches terminal events into transactions to keep write amplification low.
 fn event_writer_loop(mut conn: Connection, mut rx: UnboundedReceiver<EventMsg>) {
     // Block for the first event, then drain whatever else is queued.
@@ -1065,7 +1361,13 @@ mod tests {
             .execute_batch(
                 "ALTER TABLE sessions DROP COLUMN state_since;
                  ALTER TABLE sessions DROP COLUMN state_kind;
+                 ALTER TABLE sessions DROP COLUMN boot_id;
                  DROP TABLE session_titles;
+                 DROP TABLE forum_threads;
+                 DROP TABLE forum_posts;
+                 DROP TABLE forum_reads;
+                 DROP TABLE agent_tokens;
+                 DROP TABLE copilots;
                  PRAGMA user_version = 7;",
             )
             .unwrap();
@@ -1111,6 +1413,80 @@ mod tests {
             state_since: 1,
         })
         .unwrap();
+    }
+
+    /// The events socket turns these into "re-fetch the list" hints, so they
+    /// must fire on what the list shows — and stay quiet on the output stream,
+    /// which writes activity every few hundred ms without changing anything
+    /// the list would draw differently.
+    #[test]
+    fn list_visible_writes_signal_a_change_and_plain_activity_does_not() {
+        let (db, dir) = temp_db();
+        let mut rx = db.subscribe_changes();
+        let mut fired = || {
+            let changed = rx.has_changed().unwrap();
+            rx.borrow_and_update();
+            changed
+        };
+
+        seed_session(&db, "s1");
+        assert!(fired(), "a new session");
+
+        db.update_activity("s1", 1, 10, AttentionState::Activity, None).unwrap();
+        assert!(fired(), "none → working is a state change");
+        db.update_activity("s1", 2, 20, AttentionState::Activity, None).unwrap();
+        db.update_activity("s1", 3, 30, AttentionState::Activity, None).unwrap();
+        assert!(!fired(), "more output while still working changes nothing shown");
+        db.update_activity("s1", 4, 40, AttentionState::ApprovalNeeded, Some("y/n")).unwrap();
+        assert!(fired(), "working → blocked");
+
+        // A view clears the shown state without moving the row's clock, and the
+        // agent's next classification puts it back. A client that re-fetched on
+        // the clear must hear about the return too, or it keeps the cleared row.
+        db.clear_attention_for_view("s1", 41).unwrap();
+        assert!(fired(), "a view clears the badge");
+        db.update_activity("s1", 5, 42, AttentionState::ApprovalNeeded, Some("y/n")).unwrap();
+        assert!(fired(), "an agent still blocked after the view");
+        db.update_activity("s1", 6, 43, AttentionState::Activity, None).unwrap();
+        fired();
+        db.clear_attention_for_view("s1", 44).unwrap();
+        assert!(fired(), "a view of a working session");
+        db.update_activity("s1", 7, 45, AttentionState::Activity, None).unwrap();
+        assert!(fired(), "an agent still working after the view");
+        db.update_activity("s1", 8, 46, AttentionState::Activity, None).unwrap();
+        assert!(!fired(), "…and only that first write");
+        assert_eq!(db.get_session("s1").unwrap().unwrap().state_since, 43, "the clock never moved");
+
+        db.update_activity("missing", 1, 50, AttentionState::Idle, None).unwrap();
+        assert!(!fired(), "a write that matched no row");
+
+        db.set_attention("s1", AttentionState::Idle, None, 60).unwrap();
+        assert!(fired(), "attention set directly");
+        db.set_attention("s1", AttentionState::Idle, None, 65).unwrap();
+        fired();
+        db.clear_attention_for_view("s1", 70).unwrap();
+        assert!(fired(), "attention cleared by a view");
+        db.clear_attention_for_view("s1", 75).unwrap();
+        assert!(!fired(), "a view with no badge to clear (every terminal attach)");
+        db.update_status("s1", SessionStatus::Stopped, None, 80).unwrap();
+        assert!(fired(), "status");
+        db.set_session_title("s1", "named", 90).unwrap();
+        assert!(fired(), "title");
+        assert!(db.set_agent_session_id("s1", "native").unwrap());
+        assert!(fired(), "native conversation id");
+        assert!(!db.set_agent_session_id("s1", "other").unwrap());
+        assert!(!fired(), "a refused re-bind writes nothing");
+
+        db.set_size("s1", 30, 100, 100).unwrap();
+        assert!(!fired(), "terminal size is not on the list");
+
+        seed_session(&db, "c1");
+        fired();
+        db.insert_copilot("c1", "s1", "codex", 1, 110).unwrap();
+        assert!(fired(), "a copilot pairing (`copilot_of`)");
+        db.delete_copilot("c1").unwrap();
+        assert!(fired(), "…and its removal");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

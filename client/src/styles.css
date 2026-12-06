@@ -61,6 +61,81 @@ body {
   background: #10201f;
   outline: none;
 }
+/* Icon-only buttons (manage, config) in the desktop top bar — matching the deck
+   switch beside them — and in the session list header. Their label shows as a
+   tip below on hover or keyboard focus: at once, unlike a native title, and
+   anchored right so it never runs off the viewport edge. Hover effects only
+   apply where a pointer can hover; on touch screens :hover sticks after a tap
+   and would leave the tip hanging. */
+.tip-icon-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 28px;
+  flex: none;
+  padding: 0;
+  color: var(--dim);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #0b0e14;
+  cursor: pointer;
+  transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+}
+.tip-icon-btn:focus-visible {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--panel-2);
+  outline: none;
+}
+.tip-icon-btn svg {
+  display: block;
+  width: 16px;
+  height: 16px;
+}
+.tip-icon-btn[data-tip]::after {
+  content: attr(data-tip);
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 20;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--panel-2);
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 400;
+  letter-spacing: normal;
+  line-height: 1.4;
+  text-transform: none;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(-2px);
+  transition: opacity 0.12s ease, transform 0.12s ease;
+}
+.tip-icon-btn:focus-visible::after {
+  opacity: 1;
+  transform: none;
+}
+@media (hover: hover) {
+  .tip-icon-btn:hover {
+    color: var(--accent);
+    border-color: var(--accent);
+    background: var(--panel-2);
+  }
+  .tip-icon-btn:hover::after {
+    opacity: 1;
+    transform: none;
+  }
+}
+/* Sized to the session list header's other controls (+ New). */
+.panel-header .tip-icon-btn {
+  width: 26px;
+  height: 24px;
+}
 .deck-link-icon {
   display: grid;
   grid-template-columns: repeat(3, 4px);
@@ -352,6 +427,15 @@ body.col-resizing iframe {
 .term-attach::before {
   content: "📎";
 }
+.term-clear::before {
+  content: "🧹";
+}
+/* A full-screen app owns the screen and its own history: nothing for the
+   terminal to clear. Stays tappable (it explains why) but reads as idle. */
+.term-act.is-inert,
+.term-act.is-inert:hover {
+  opacity: 0.25;
+}
 .term-copy::before {
   content: "⧉";
   font-size: 19px; /* the geometric glyph draws smaller than the emoji beside it */
@@ -502,6 +586,10 @@ body.col-resizing iframe {
 }
 .term-panel .kb.attach::before {
   content: "📎";
+  font-size: 15px;
+}
+.term-panel .kb.clear::before {
+  content: "🧹";
   font-size: 15px;
 }
 .term-panel-close {
@@ -665,9 +753,6 @@ body.col-resizing iframe {
   letter-spacing: 0.4px;
 }
 
-.conn-btn {
-  margin-left: 10px;
-}
 .conn-current {
   margin-bottom: 10px;
 }
@@ -1028,8 +1113,72 @@ body.col-resizing iframe {
   border-left-color: #ff9e64;
   color: var(--text);
 }
+.config-apply-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+.config-apply-row .btn {
+  flex: none;
+}
+.config-applying {
+  border-left-color: var(--accent);
+  color: var(--text);
+}
+.config-apply-failed {
+  border-left-color: #f7768e;
+  color: var(--text);
+}
+.config-log {
+  max-height: 220px;
+  margin: 8px 0 0;
+  padding: 8px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--dim);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .config-step {
   margin-top: 12px;
+}
+/* "This browser" — per-device preferences, applied on change (no Save). */
+.config-browser-field {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 7px 0 4px;
+}
+.config-browser-label {
+  flex: none;
+  font-size: 13px;
+}
+.config-browser-select {
+  flex: 1;
+  min-width: 0;
+  max-width: 260px;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 4px 6px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.config-browser-select:hover {
+  border-color: var(--accent);
+}
+.config-browser-hint {
+  margin-bottom: 13px;
+}
+.config-hosts-hint {
+  margin: 2px 0 0;
 }
 .config-components {
   grid-template-columns: repeat(3, 1fr);
@@ -1365,6 +1514,45 @@ body.col-resizing iframe {
 }
 .field-value {
   word-break: break-word;
+}
+/* Folded field (the launch command): the summary is the label plus a one-line
+   preview; opening it swaps the preview for the full, wrapped text. */
+.folded-field summary {
+  display: block;
+  list-style: none;
+  cursor: pointer;
+  user-select: none;
+}
+.folded-field summary::-webkit-details-marker {
+  display: none;
+}
+.folded-field summary:hover .field-label {
+  color: var(--text);
+}
+.folded-field .chevron {
+  display: inline-block;
+  width: 10px;
+}
+.folded-field .chevron::before {
+  content: "▸";
+}
+.folded-field[open] .chevron::before {
+  content: "▾";
+}
+.folded-field-preview {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--dim);
+}
+.folded-field[open] .folded-field-preview {
+  display: none;
+}
+.folded-field-full {
+  max-height: 40vh;
+  overflow: auto;
+  white-space: pre-wrap;
 }
 .section-title {
   margin: 16px 0 8px;
@@ -2018,6 +2206,11 @@ body.col-resizing iframe {
   max-height: 30vh;
   overflow-y: auto;
   overscroll-behavior: contain;
+}
+/* The daemon lists at most a few hundred changed files; this says how many more
+   there are, as the list's last row. */
+.changed-files-more {
+  padding: 4px 6px;
 }
 .changed-file {
   display: flex;
@@ -3553,6 +3746,16 @@ body.col-resizing iframe {
     width: 36px;
     height: 32px;
   }
+  /* Level with + New (36px), and a comfortable touch target. */
+  .tip-icon-btn,
+  .panel-header .tip-icon-btn {
+    width: 36px;
+    height: 36px;
+  }
+  .tip-icon-btn svg {
+    width: 18px;
+    height: 18px;
+  }
   .session-row {
     padding: 12px;
   }
@@ -3823,4 +4026,402 @@ body.col-resizing iframe {
   border: 1px solid var(--border);
   border-radius: 6px;
   pointer-events: auto;
+}
+
+/* ---- workspace forum ---- */
+/* The entry sits under "Workspace instance" in the Details panel: an icon
+   button that lights up when an agent has posted, and a label that opens the
+   same forum (a bigger target, and it says what the icon is). */
+.forum-entry {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 2px 0 12px;
+}
+.forum-btn {
+  position: relative;
+}
+.forum-btn svg {
+  width: 14px;
+  height: 14px;
+}
+.forum-btn.has-new::after {
+  content: "";
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--panel);
+}
+.forum-entry-label {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 0;
+  background: none;
+  border: 0;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.forum-entry-label:hover {
+  color: var(--accent);
+}
+.forum-new {
+  align-self: center;
+  padding: 0 5px;
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  color: var(--accent);
+  font-size: 10px;
+  line-height: 14px;
+  letter-spacing: 0.5px;
+  text-transform: uppercase;
+}
+
+.forum-modal {
+  display: flex;
+  flex-direction: column;
+  width: min(1040px, calc(100vw - 40px));
+  height: min(82vh, 860px);
+}
+.forum-modal .modal-title {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.forum-title-actions {
+  display: flex;
+  gap: 6px;
+  white-space: nowrap;
+}
+.forum-body {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 300px 1fr;
+  gap: 12px;
+}
+.forum-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow-y: auto;
+  padding-right: 10px;
+  border-right: 1px solid var(--border);
+}
+.forum-topic-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 10px;
+  text-align: left;
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font: inherit;
+  cursor: pointer;
+}
+.forum-topic-row:hover,
+.forum-topic-row.selected {
+  border-color: var(--accent);
+}
+.forum-topic-row.selected {
+  background: #18203a;
+}
+.forum-topic-head,
+.forum-post-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.forum-topic-title {
+  font-size: 13px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.forum-kind {
+  padding: 1px 5px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--dim);
+  font-size: 10px;
+  letter-spacing: 0.5px;
+  text-transform: uppercase;
+}
+.forum-kind-question {
+  color: #e0af68;
+  border-color: #5a4a2b;
+}
+.forum-kind-proposal {
+  color: #bb9af7;
+  border-color: #4a3a66;
+}
+.forum-kind-thought {
+  color: #7dcfff;
+  border-color: #2b4a5a;
+}
+.forum-kind-answer {
+  color: #9ece6a;
+  border-color: #3a5a2b;
+}
+.forum-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.forum-hint,
+.forum-empty {
+  padding: 12px 4px;
+}
+.forum-topic,
+.forum-new-topic {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.forum-topic-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.forum-topic-bar-title {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+/* Two panes side by side need no way back; one pane at a time does. */
+.forum-back {
+  display: none;
+}
+.forum-posts {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+.forum-post {
+  padding: 8px 12px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.forum-post.by-user {
+  border-color: #2b3a5a;
+}
+.forum-post-head {
+  gap: 8px;
+  margin-bottom: 4px;
+}
+.forum-post-author {
+  font-weight: 600;
+}
+.forum-post .markdown-preview {
+  max-width: none;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  font-size: 13px;
+}
+.forum-composer {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.forum-textarea {
+  min-height: 64px;
+  margin-bottom: 0;
+  font-family: inherit;
+  resize: vertical;
+}
+.forum-new-topic .forum-textarea {
+  flex: 1;
+}
+.forum-composer-actions,
+.forum-new-fields {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.forum-composer-actions {
+  justify-content: flex-end;
+}
+.forum-new-fields .input {
+  margin: 0;
+}
+.forum-kind-select {
+  flex: none;
+  width: auto;
+  margin: 0;
+  padding: 3px 6px;
+  font-size: 12px;
+}
+.forum-composer-actions .forum-kind-select {
+  margin-right: auto;
+}
+
+@media (max-width: 760px) {
+  .forum-body {
+    grid-template-columns: 1fr;
+  }
+  .forum-list {
+    padding-right: 0;
+    border-right: 0;
+  }
+  .forum-body.has-pane .forum-list,
+  .forum-body:not(.has-pane) .forum-pane {
+    display: none;
+  }
+  .forum-back {
+    display: inline-block;
+  }
+}
+@media (max-width: 599px), (max-height: 599px) and (pointer: coarse) {
+  .forum-modal {
+    width: 100vw;
+    height: 92dvh;
+  }
+}
+/* No keyboard shortcut to advertise on a touch screen. */
+@media (pointer: coarse) {
+  .forum-shortcut {
+    display: none;
+  }
+}
+
+/* ---- copilot pairs ---- */
+.copilot-chip {
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.3px;
+  text-transform: uppercase;
+  color: #bb9af7;
+  background: rgba(187, 154, 247, 0.12);
+  border: 1px solid rgba(187, 154, 247, 0.5);
+  border-radius: 4px;
+  padding: 0 4px;
+  white-space: nowrap;
+}
+/* A copilot sits under the session it reviews. */
+.session-row.copilot-row {
+  padding-left: 24px;
+  box-shadow: inset 12px 0 0 -10px rgba(187, 154, 247, 0.45);
+}
+.copilot-entry {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: -4px 0 12px;
+  font-size: 12px;
+}
+.copilot-link {
+  padding: 0;
+  background: none;
+  border: 0;
+  color: var(--accent);
+  font: inherit;
+  cursor: pointer;
+}
+.copilot-link:hover {
+  text-decoration: underline;
+}
+/* What a copilot's danger toggle leaves of its no-editing restriction. */
+.copilot-unguarded {
+  color: #e0af68;
+  margin-bottom: 6px;
+}
+
+/* Notify: pick agent sessions to prompt about the open topic. */
+.forum-notify {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel-2);
+}
+.forum-notify-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+.forum-notify-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  min-width: 0;
+}
+.forum-notify-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.forum-notify-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.forum-notify-actions > .small {
+  flex: 1;
+}
+.forum-notify-toggle.active {
+  border-color: var(--accent);
+}
+
+/* Archived topics: read-only, and kept apart at the bottom of the list. */
+.forum-archived {
+  padding: 1px 5px;
+  border: 1px dashed var(--border);
+  border-radius: 4px;
+  color: var(--dim);
+  font-size: 10px;
+  font-weight: 400;
+  letter-spacing: 0.5px;
+  text-transform: uppercase;
+  vertical-align: middle;
+}
+.forum-topic-row.archived {
+  background: transparent;
+  border-style: dashed;
+}
+.forum-topic-row.archived .forum-topic-title {
+  font-weight: 400;
+  color: var(--dim);
+}
+.forum-archived-toggle {
+  padding: 8px 2px 2px;
+  background: none;
+  border: 0;
+  color: var(--dim);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.forum-archived-toggle:hover {
+  color: var(--text);
+}
+.forum-archived-note {
+  padding: 10px 4px 2px;
+  border-top: 1px solid var(--border);
 }

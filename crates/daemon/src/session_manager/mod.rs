@@ -1,6 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,16 +36,25 @@ use crate::db::Db;
 use crate::domain::{
     AttentionState, Session, SessionStatus, SessionSummary, Workspace, WorkspaceInstance,
 };
+use crate::host_boot::BootInfo;
 use crate::plugins::usage::TranscriptContext;
 use crate::plugins::{attention, AgentContext, AgentPlugin, PluginRegistry};
 use crate::util::now_millis;
 use crate::workspace;
 
+mod agent_claim;
+mod copilot;
 mod fork;
+mod forum_prompt;
 mod monitor;
+mod resume;
+mod wheel;
 mod workspace_instructions;
 mod workspaces;
 
+pub use agent_claim::ClaimError;
+pub use copilot::CopilotSpec;
+use copilot::CopilotSeat;
 pub use fork::ForkRequest;
 
 /// A destructive operation was refused because it would discard uncommitted or
@@ -125,6 +134,11 @@ pub struct CreateSessionRequest {
     /// Resolved by [`SessionManager::fork_session`] before the session exists,
     /// and applied here once the working directory is known.
     pub fork: Option<ForkPlan>,
+    /// Start a copilot beside this session ([`crate::copilot`]).
+    pub copilot: Option<CopilotSpec>,
+    /// Internal: this session *is* a copilot, and takes this seat's id and its
+    /// main session's directory. Set by the daemon only.
+    pub as_copilot: Option<CopilotSeat>,
 }
 
 /// A resolved decision about how a forked session picks up its origin's context.
@@ -166,6 +180,22 @@ struct Interaction {
     /// likely handed control to the agent, so its output *is* real work — not
     /// echo. Latched on submit, cleared when the session settles back to idle.
     submitted: AtomicBool,
+    /// The monitor's own reading of the session, mirrored for the copilot
+    /// coordinator: at a ready prompt, or working. Kept here rather than read
+    /// from the database because viewing a session resets its stored state.
+    idle: AtomicBool,
+    working: AtomicBool,
+    /// Parked on a decision prompt (an approval, a question) inside a turn.
+    blocked: AtomicBool,
+    /// ASM started the current turn on another agent's behalf: a forum prompt
+    /// about agents' tags only, or a copilot review of a turn one of those
+    /// started. Tags written in such a turn prompt no one (see
+    /// [`crate::forum`] → Prompts). Cleared when the user submits a line,
+    /// other than an answer to a decision prompt: then the user is driving.
+    agent_started: AtomicBool,
+    /// Net wheel-up reports the app has been sent, from any client: how far a
+    /// TUI that owns its scroll is back from its live tail (see [`wheel`]).
+    wheel_up: AtomicU32,
 }
 
 /// Owns session lifecycle: plugin resolution, backend spawn, persistence, and
@@ -188,6 +218,44 @@ pub struct SessionManager {
     /// `false` until the startup reconcile pass has finished. See
     /// [`Self::wait_until_ready`].
     ready_tx: watch::Sender<bool>,
+    /// The host boot this daemon runs in. Stamped on every session whose
+    /// process starts, so a later boot can tell that process is gone (see
+    /// `resume.rs`).
+    boot: BootInfo,
+    /// How a session's own processes reach this daemon: set once the listener
+    /// is bound. `None` (tests, or before then) launches sessions without it.
+    agent_api: Mutex<Option<AgentApi>>,
+    /// Per-copilot coordinator state, keyed by the copilot's session id (see
+    /// `copilot.rs`).
+    copilot_watch: Mutex<HashMap<String, copilot::Watch>>,
+    /// Forum posts owed to idle agents (see `forum_prompt.rs`).
+    forum_prompts: Mutex<forum_prompt::ForumPrompts>,
+}
+
+/// Where the daemon answers its agents, and the binary that talks to it.
+#[derive(Debug, Clone)]
+pub struct AgentApi {
+    /// `http://127.0.0.1:4600`: the primary listener, spelled so a process on
+    /// this host reaches it.
+    pub url: String,
+    /// This daemon's own executable, whose `forum` subcommand is the agents' CLI.
+    pub cli: PathBuf,
+}
+
+/// The environment an agent's forum CLI reads. Put in the spawned process's
+/// environment only, never in the session's stored launch line: the token is a
+/// credential, and the URL is this run's.
+pub const ENV_DAEMON_URL: &str = "ASM_DAEMON_URL";
+pub const ENV_SESSION_ID: &str = "ASM_SESSION_ID";
+pub const ENV_AGENT_TOKEN: &str = "ASM_AGENT_TOKEN";
+
+/// What a session is given to take part in its workspace's forum.
+#[derive(Default)]
+struct AgentAccess {
+    env: Vec<(String, String)>,
+    forum: Option<workspace_instructions::ForumNote>,
+    /// Launch flags that keep a copilot from editing ([`crate::copilot`]).
+    restrict: Vec<String>,
 }
 
 impl SessionManager {
@@ -206,6 +274,69 @@ impl SessionManager {
             interactions: Mutex::new(HashMap::new()),
             reconcile_pass: Mutex::new(()),
             ready_tx: watch::channel(false).0,
+            boot: BootInfo::current().clone(),
+            agent_api: Mutex::new(None),
+            copilot_watch: Mutex::new(HashMap::new()),
+            forum_prompts: Mutex::new(Default::default()),
+        }
+    }
+
+    /// Tell sessions launched from now on how to reach this daemon (see
+    /// [`AgentApi`]). Called once the listener is bound, before any relaunch.
+    pub fn set_agent_api(&self, api: AgentApi) {
+        *self.agent_api.lock() = Some(api);
+    }
+
+    /// The forum env and note for a session in `workspace_id`. Empty when the
+    /// session has no workspace, or the daemon has no agent API yet; best-effort
+    /// otherwise, since a session without its forum is still a working session.
+    /// `risky`: the launch turns off one of the agent's guardrails ([`risky`]).
+    fn agent_access(
+        &self,
+        session_id: &str,
+        workspace_id: Option<&str>,
+        agent: &str,
+        risky: bool,
+    ) -> AgentAccess {
+        let Some(api) = self.agent_api.lock().clone() else {
+            return AgentAccess::default();
+        };
+        let Some(workspace) = workspace_id.and_then(|id| self.db.get_workspace(id).ok().flatten())
+        else {
+            return AgentAccess::default();
+        };
+        let token = match self.db.agent_token(session_id, now_millis()) {
+            Ok(token) => token,
+            Err(e) => {
+                tracing::warn!(session = %session_id, "no agent token, so no forum: {e:#}");
+                return AgentAccess::default();
+            }
+        };
+        let command = copilot::forum_command(&api);
+        let (pair, restrict) = self.pair_access(session_id, agent, &command, risky);
+        AgentAccess {
+            env: vec![
+                (ENV_DAEMON_URL.into(), api.url),
+                (ENV_SESSION_ID.into(), session_id.into()),
+                (ENV_AGENT_TOKEN.into(), token),
+            ],
+            forum: Some(workspace_instructions::ForumNote {
+                workspace: workspace.name,
+                command,
+                pair,
+            }),
+            restrict,
+        }
+    }
+
+    /// Record that `id`'s process runs in this boot. Best-effort: without the
+    /// stamp a later boot cannot prove the process gone, and the session falls
+    /// back to `indeterminate` — today's behavior, not a failure.
+    fn stamp_boot(&self, id: &str) {
+        if let Some(boot) = &self.boot.id {
+            if let Err(e) = self.db.set_boot_id(id, boot) {
+                tracing::warn!(session = %id, "could not record the host boot: {e:#}");
+            }
         }
     }
 
@@ -252,7 +383,10 @@ impl SessionManager {
             .get(&req.agent_plugin_id)
             .ok_or_else(|| anyhow!("unknown agent plugin `{}`", req.agent_plugin_id))?;
 
-        let id = Uuid::new_v4().to_string();
+        let id = match &req.as_copilot {
+            Some(seat) => seat.id.clone(),
+            None => Uuid::new_v4().to_string(),
+        };
 
         let mut ctx = AgentContext {
             command: req.command.clone(),
@@ -283,8 +417,38 @@ impl SessionManager {
             }
         };
 
+        // A copilot is checked, and its pair's topic opened, before the main
+        // session exists: the main session's launch note names both.
+        let pair = match &req.copilot {
+            Some(spec) if req.as_copilot.is_none() => {
+                self.check_copilot(spec, req.workspace_id.as_deref())?;
+                let workspace = req.workspace_id.as_deref().unwrap_or_default();
+                Some((
+                    self.open_pair(&id, plugin.id(), workspace, &spec.agent_plugin_id)?,
+                    spec.clone(),
+                ))
+            }
+            _ => None,
+        };
+        let close_pair = || {
+            if let Some((pair, _)) = &pair {
+                self.close_pair(pair, req.workspace_id.as_deref().unwrap_or_default());
+            }
+        };
+
         // Resolve the working directory and (optionally) an isolated instance.
-        let (resolved_cwd, instance) = self.resolve_workspace(&id, &req)?;
+        // A copilot shares its main session's instead.
+        let resolved = match &req.as_copilot {
+            Some(seat) => self.copilot_instance(seat),
+            None => self.resolve_workspace(&id, &req),
+        };
+        let (resolved_cwd, instance) = match resolved {
+            Ok(r) => r,
+            Err(e) => {
+                close_pair();
+                return Err(e);
+            }
+        };
 
         // Past this point a worktree may exist on disk. Every failure from here
         // on has to put it back, so the fallible remainder runs as one unit and
@@ -299,9 +463,15 @@ impl SessionManager {
             instance.as_ref(),
         );
         match created {
-            Ok(session) => Ok(session),
+            Ok(session) => {
+                if let Some((pair, spec)) = pair {
+                    self.launch_copilot_soon(pair, spec, &session);
+                }
+                Ok(session)
+            }
             Err(e) => {
                 self.rollback_new_instance(instance.as_ref());
+                close_pair();
                 Err(e)
             }
         }
@@ -338,12 +508,7 @@ impl SessionManager {
             bail!("launch requires explicit approval (custom command)");
         }
 
-        // A session is "risky" if it enabled any of the plugin's danger toggles
-        // (e.g. skip-permissions / bypass-sandbox), so the UI can badge it.
-        let risky = plugin
-            .options()
-            .iter()
-            .any(|o| o.danger && ctx.opt(&o.key));
+        let risky = risky(plugin.as_ref(), ctx);
 
         if !Path::new(resolved_cwd).is_dir() {
             bail!("working directory does not exist: {resolved_cwd}");
@@ -352,16 +517,20 @@ impl SessionManager {
         // Apply after both fresh and fork launches have been assembled, and
         // before persisting argv / spawning. A fork must use its destination's
         // branch, not instructions remembered from the origin conversation.
+        let access = self.agent_access(&id, req.workspace_id.as_deref(), plugin.id(), risky);
         workspace_instructions::apply(
             plugin.id(),
             &mut launch,
             Path::new(resolved_cwd),
             instance.and_then(|inst| inst.branch.as_deref()),
+            access.forum.as_ref(),
             &self
                 .worktree_root
                 .join(".instructions")
                 .join(format!("{id}.md")),
         )?;
+        // Like the instructions, global flags: ahead of any subcommand.
+        launch.args.splice(0..0, access.restrict.iter().cloned());
 
         let now = now_millis();
         let session = Session {
@@ -396,11 +565,13 @@ impl SessionManager {
         // The stored session keeps the command as resolved (`codex.cmd`); what
         // is spawned bypasses an npm shim's cmd.exe (see `direct_launch`).
         let (command, args) = crate::plugins::direct_launch(&launch.command, launch.args);
+        let mut env = launch.env;
+        env.extend(access.env);
         let spec = BackendSpawnSpec {
             session_id: id.clone(),
             command,
             args,
-            env: launch.env,
+            env,
             cwd: resolved_cwd.to_string(),
             rows: req.rows,
             cols: req.cols,
@@ -428,6 +599,7 @@ impl SessionManager {
         };
 
         self.live.lock().insert(id.clone(), handle.clone());
+        self.stamp_boot(&id);
         self.db
             .update_status(&id, SessionStatus::Running, None, now_millis())?;
 
@@ -507,6 +679,13 @@ impl SessionManager {
     /// [`shutdown_all_live`](Self::shutdown_all_live)): it tears live sessions
     /// down unconditionally, which is correct — the process is going away either
     /// way, and refusing would leak children.
+    ///
+    /// Stop is also the one way out of `indeterminate`. Nothing else ever moves
+    /// a session out of that status (reconcile only revisits `starting`/
+    /// `running` rows), and archive refuses it, so without this an
+    /// indeterminate session sat in history forever. Stopping one kills
+    /// whatever the holder may still run under its id and records `stopped`:
+    /// the user, having checked the preserved output, decides it is over.
     pub fn stop_session(&self, id: &str, force: bool) -> Result<Session> {
         if !force {
             if let Some(s) = self.db.get_session(id)? {
@@ -536,10 +715,17 @@ impl SessionManager {
                     .db
                     .get_session(id)?
                     .ok_or_else(|| anyhow!("no such session"))?;
-                if !s.status.is_terminal() {
-                    // Not live and not terminal: reconcile to stopped.
-                    self.db
-                        .update_status(id, SessionStatus::Stopped, None, now_millis())?;
+                if !s.status.is_definitively_ended() {
+                    // No handle, yet not known to be over (`indeterminate`, or a
+                    // live row we hold no handle for). Stop means stop: end
+                    // anything the holder still runs under this id, then record
+                    // it as a deliberate stop. That includes dropping the
+                    // indeterminate advisory badge, as the monitor does for a
+                    // user-ended session.
+                    self.backend.kill_detached(id);
+                    let now = now_millis();
+                    self.db.update_status(id, SessionStatus::Stopped, None, now)?;
+                    self.db.set_attention(id, AttentionState::None, None, now)?;
                 }
             }
         }
@@ -636,7 +822,9 @@ impl SessionManager {
     /// - Out-of-process holder: adopt-or-reconcile against `holder_list()` —
     ///   alive in the holder → **adopt** (re-attach, mark `running`); a real exit
     ///   record → `exited`/`failed`; absent from the holder → **`indeterminate`**
-    ///   (the holder itself died, so no completion record exists).
+    ///   (the holder itself died, so no completion record exists). Then every
+    ///   `indeterminate` session whose process provably died with an earlier
+    ///   boot of the host is **relaunched in place** (`resume.rs`).
     ///
     /// Blocking (holder RPCs); [`Self::spawn_startup_reconcile`] is how the
     /// daemon runs it.
@@ -666,7 +854,9 @@ impl SessionManager {
                 return Ok(());
             }
         };
-        self.reconcile_from_holder(holder)
+        let in_holder: HashSet<String> = holder.iter().map(|h| h.id.clone()).collect();
+        self.reconcile_from_holder(holder)?;
+        self.resume_lost_sessions(&in_holder)
     }
 
     /// Repair duplicates produced by the old Codex matcher, which fell back to
@@ -805,6 +995,9 @@ impl SessionManager {
                     match self.backend.adopt(&id, sess.rows, sess.cols) {
                         Ok(Some(handle)) => {
                             self.live.lock().insert(id.clone(), handle.clone());
+                            // Alive now, so it started in this boot. Also stamps
+                            // rows from before `boot_id` existed.
+                            self.stamp_boot(&id);
                             self.db
                                 .update_status(&id, SessionStatus::Running, None, now_millis())?;
                             self.clone().spawn_monitor(
@@ -890,6 +1083,14 @@ impl SessionManager {
             )?;
         }
         Ok(())
+    }
+
+    /// Forget the terminal scrollback a fresh attach would replay for a live
+    /// session, keeping its current screen. `None` when the session is not
+    /// live. The recorded output and the agent's transcript are untouched, so
+    /// "Save conversation" still exports everything.
+    pub fn clear_terminal_history(&self, id: &str) -> Option<usize> {
+        self.live_handle(id).map(|h| h.clear_history())
     }
 
     pub fn resize_session(&self, id: &str, rows: u16, cols: u16) -> Result<()> {
@@ -983,8 +1184,55 @@ impl SessionManager {
     /// stores only; the badge itself updates on the next output or on view.
     pub fn note_interaction(&self, id: &str, data: &[u8]) {
         if let Some(sig) = self.interactions.lock().get(id) {
+            // A line the user submits makes the turn theirs: a new prompt, a
+            // retry after an error, or a message to a working agent. Enter on
+            // an approval doesn't: it lets the turn already running go on.
+            if submits(data) && !sig.blocked.load(Ordering::Relaxed) {
+                sig.agent_started.store(false, Ordering::Relaxed);
+            }
+        }
+        self.note_input(id, data);
+    }
+
+    /// ASM typed into a session itself: `for_agent` says whether it did so on
+    /// another agent's behalf (see [`Interaction::agent_started`]).
+    pub(super) fn note_prompt(&self, id: &str, data: &[u8], for_agent: bool) {
+        self.note_input(id, data);
+        if let Some(sig) = self.interactions.lock().get(id) {
+            sig.agent_started.store(for_agent, Ordering::Relaxed);
+        }
+    }
+
+    /// How many wheel-up reports `id`'s app is holding: how far it has been
+    /// scrolled back from its live tail, by any client (see [`wheel`]). An
+    /// attaching client reads it, because the app keeps that position after the
+    /// client that scrolled it has gone. `0` for a session that isn't live.
+    pub fn wheel_owed(&self, id: &str) -> u32 {
+        self.interactions
+            .lock()
+            .get(id)
+            .map_or(0, |sig| sig.wheel_up.load(Ordering::Relaxed))
+    }
+
+    /// Whether ASM started `id`'s current turn on another agent's behalf.
+    pub(super) fn agent_started(&self, id: &str) -> bool {
+        self.interactions
+            .lock()
+            .get(id)
+            .is_some_and(|sig| sig.agent_started.load(Ordering::Relaxed))
+    }
+
+    fn note_input(&self, id: &str, data: &[u8]) {
+        if let Some(sig) = self.interactions.lock().get(id) {
             sig.last_input_ms.store(now_millis(), Ordering::Relaxed);
-            if data.iter().any(|&b| b == b'\r' || b == b'\n') {
+            if data.contains(&0x1b) {
+                let _ = sig
+                    .wheel_up
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                        Some(wheel::apply(n, data))
+                    });
+            }
+            if submits(data) {
                 sig.submitted.store(true, Ordering::Relaxed);
             }
             sig.reset.store(true, Ordering::Relaxed);
@@ -996,6 +1244,18 @@ impl SessionManager {
             sig.reset.store(true, Ordering::Relaxed);
         }
     }
+}
+
+/// Whether a launch turns on any of its plugin's danger toggles (skip-permissions,
+/// bypass-sandbox, …): the session is badged for it, and a copilot's no-editing
+/// flags take it into account ([`crate::copilot::restriction_args`]).
+fn risky(plugin: &dyn AgentPlugin, ctx: &AgentContext) -> bool {
+    plugin.options().iter().any(|o| o.danger && ctx.opt(&o.key))
+}
+
+/// Whether input submits a line: it holds a CR or LF.
+fn submits(data: &[u8]) -> bool {
+    data.iter().any(|&b| b == b'\r' || b == b'\n')
 }
 
 /// Spell the worktree root the way git will report the worktrees under it.
@@ -1100,6 +1360,22 @@ fn trim_tail(tail: &mut String, max: usize) {
     *tail = tail.split_off(cut);
 }
 
+/// `path` as one word of a command line an agent pastes into a shell: bare when
+/// it is plain (the common case reads better), double-quoted otherwise. A
+/// Windows path counts as not plain: bare, Git Bash (Claude Code's shell there)
+/// would eat its backslashes, and inside double quotes it keeps them.
+fn shell_word(path: &str) -> String {
+    let plain = !path.is_empty()
+        && path
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+:@%,=".contains(c));
+    if plain {
+        path.to_string()
+    } else {
+        format!("\"{}\"", path.replace('"', "\\\""))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1194,11 +1470,18 @@ mod tests {
         /// Canned rendered screen returned by `screen_text` (for screen-based
         /// attention tests); empty for the byte-stream mocks.
         screen: String,
+        /// Where `send_input` records what was typed, under the session's id.
+        input_log: Option<(String, InputLog)>,
     }
 
+    type InputLog = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
     impl BackendSession for MockSession {
-        fn attach(&self) -> (Snapshot, broadcast::Receiver<Arc<[u8]>>) {
+        fn attach(&self, _replay_cap: usize) -> (Snapshot, broadcast::Receiver<Arc<[u8]>>) {
             (self.snapshot(), self.tx.subscribe())
+        }
+        fn clear_history(&self) -> usize {
+            0
         }
         fn snapshot(&self) -> Snapshot {
             Snapshot {
@@ -1211,7 +1494,10 @@ mod tests {
         fn screen_text(&self) -> String {
             self.screen.clone()
         }
-        fn send_input(&self, _data: &[u8]) -> Result<()> {
+        fn send_input(&self, data: &[u8]) -> Result<()> {
+            if let Some((id, log)) = &self.input_log {
+                log.lock().push((id.clone(), data.to_vec()));
+            }
             Ok(())
         }
         fn resize(&self, _rows: u16, _cols: u16) -> Result<()> {
@@ -1240,8 +1526,12 @@ mod tests {
             status_rx,
             seq: AtomicU64::new(0),
             screen: String::new(),
+            input_log: None,
         })
     }
+
+    /// One recorded `MockBackend::respawn`: the spec, and the banner it got.
+    type Respawn = (BackendSpawnSpec, Vec<u8>);
 
     /// A `SessionBackend` test double. `Default` is native-like — sessions die on
     /// shutdown and there is no holder. The holder knobs simulate an
@@ -1270,17 +1560,38 @@ mod tests {
         /// Make `create()` fail — the last thing that can go wrong after a
         /// worktree has already been built for the session.
         create_fails: bool,
+        /// Records `kill_detached` ids: holder kills issued without a handle.
+        detached_kills: Arc<Mutex<Vec<String>>>,
+        /// Records `respawn` calls: the spec and the banner it was given.
+        respawns: Arc<Mutex<Vec<Respawn>>>,
+        /// Make `respawn()` fail, as a full holder or a missing binary would.
+        respawn_fails: bool,
+        /// Records `create` calls: what each new session's process was given.
+        creates: Arc<Mutex<Vec<BackendSpawnSpec>>>,
+        /// Records what is typed into sessions `create` made.
+        inputs: InputLog,
     }
 
     impl SessionBackend for MockBackend {
         fn id(&self) -> &'static str {
             "mock"
         }
-        fn create(&self, _spec: BackendSpawnSpec) -> Result<Arc<dyn BackendSession>> {
+        fn create(&self, spec: BackendSpawnSpec) -> Result<Arc<dyn BackendSession>> {
             if self.create_fails {
                 bail!("mock spawn failure");
             }
-            Ok(mock_session())
+            let id = spec.session_id.clone();
+            self.creates.lock().push(spec);
+            let (tx, _) = broadcast::channel(16);
+            let (status_tx, status_rx) = watch::channel(BackendStatus::Running);
+            Ok(Arc::new(MockSession {
+                tx,
+                status_tx,
+                status_rx,
+                seq: AtomicU64::new(0),
+                screen: String::new(),
+                input_log: Some((id, self.inputs.clone())),
+            }))
         }
         fn keep_sessions_on_shutdown(&self) -> bool {
             self.keep_on_shutdown
@@ -1312,6 +1623,20 @@ mod tests {
                 .lock()
                 .push((id.to_string(), kind.to_string()));
         }
+        fn kill_detached(&self, id: &str) {
+            self.detached_kills.lock().push(id.to_string());
+        }
+        fn respawn(
+            &self,
+            spec: BackendSpawnSpec,
+            banner: &[u8],
+        ) -> Result<Arc<dyn BackendSession>> {
+            self.respawns.lock().push((spec, banner.to_vec()));
+            if self.respawn_fails {
+                bail!("mock respawn failure");
+            }
+            Ok(mock_session())
+        }
     }
 
     fn test_manager() -> (Arc<SessionManager>, PathBuf) {
@@ -1319,17 +1644,22 @@ mod tests {
     }
 
     fn test_manager_with(backend: Arc<dyn SessionBackend>) -> (Arc<SessionManager>, PathBuf) {
+        test_manager_booted(backend, BootInfo::current().clone())
+    }
+
+    /// A manager that believes the host is in `boot` — so a test can stage a
+    /// reboot by stamping its sessions with some other boot id.
+    fn test_manager_booted(
+        backend: Arc<dyn SessionBackend>,
+        boot: BootInfo,
+    ) -> (Arc<SessionManager>, PathBuf) {
         let dir = std::env::temp_dir().join(format!("asm-test-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let db = Db::open(&dir.join("test.sqlite3")).unwrap();
         let registry = Arc::new(PluginRegistry::with_builtins());
-        let manager = Arc::new(SessionManager::new(
-            db,
-            registry,
-            backend,
-            dir.join("worktrees"),
-        ));
-        (manager, dir)
+        let mut manager = SessionManager::new(db, registry, backend, dir.join("worktrees"));
+        manager.boot = boot;
+        (Arc::new(manager), dir)
     }
 
     /// Seed a session row already marked `running` (as if a prior daemon left it
@@ -1339,8 +1669,13 @@ mod tests {
     }
 
     fn insert_running_agent(db: &Db, id: &str, agent: &str) {
+        insert_with(db, id, agent, |_| {});
+    }
+
+    /// [`insert_running_agent`], with the row adjusted by `edit` first.
+    fn insert_with(db: &Db, id: &str, agent: &str, edit: impl FnOnce(&mut Session)) {
         let now = now_millis();
-        db.insert_session(&Session {
+        let mut session = Session {
             id: id.to_string(),
             agent_plugin_id: agent.into(),
             command: "sh".into(),
@@ -1362,8 +1697,9 @@ mod tests {
             agent_session_id: None,
             forked_from: None,
             state_since: now,
-        })
-        .unwrap();
+        };
+        edit(&mut session);
+        db.insert_session(&session).unwrap();
     }
 
     fn holder_entry(id: &str, alive: bool, exit_code: i32, exit_signal: i32) -> HolderEntry {
@@ -1372,6 +1708,7 @@ mod tests {
             alive,
             exit_code,
             exit_signal,
+            pid: 0,
         }
     }
 
@@ -1393,6 +1730,8 @@ mod tests {
             options: vec![],
             model: None,
             fork: None,
+            copilot: None,
+            as_copilot: None,
         }
     }
 
@@ -1668,6 +2007,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Reconcile only revisits `starting`/`running` rows and archive refuses
+    /// `indeterminate`, so before stop handled it an indeterminate session could
+    /// never leave history (seen live: six rows stranded by one holder restart).
+    /// Stopping one is the user's call that it is over: it kills anything the
+    /// holder still runs under the id (adopt may have failed on a session the
+    /// holder still had alive), records `stopped`, and drops the advisory badge.
+    #[tokio::test]
+    async fn stopping_an_indeterminate_session_resolves_it() {
+        let backend = Arc::new(MockBackend {
+            keep_on_shutdown: true,
+            ..Default::default()
+        });
+        let kills = backend.detached_kills.clone();
+        let (manager, dir) = test_manager_with(backend);
+        insert_running_agent(&manager.db, "s-lost", "claude");
+        manager.startup_reconcile().unwrap();
+        let s = manager.get_session("s-lost").unwrap().unwrap();
+        assert_eq!(s.status, SessionStatus::Indeterminate);
+        assert_eq!(s.attention_state, AttentionState::LikelyBlocked);
+
+        // The advisory badge reads as "blocked", but there is no turn in flight
+        // to protect — the stop needs no force.
+        let s = manager.stop_session("s-lost", false).unwrap();
+        assert_eq!(s.status, SessionStatus::Stopped);
+        assert_eq!(s.attention_state, AttentionState::None);
+        assert_eq!(s.attention_reason, None);
+        assert_eq!(kills.lock().as_slice(), ["s-lost".to_string()]);
+
+        // Now definitively ended, and nothing reconciles it back.
+        manager.startup_reconcile().unwrap();
+        assert_eq!(
+            manager.get_session("s-lost").unwrap().unwrap().status,
+            SessionStatus::Stopped
+        );
+        assert_eq!(
+            manager.archive_session("s-lost", false).unwrap().status,
+            SessionStatus::Archived
+        );
+
+        // An already-ended session is left alone: no second kill, no rewrite.
+        let s = manager.stop_session("s-lost", false).unwrap();
+        assert_eq!(s.status, SessionStatus::Archived);
+        assert_eq!(kills.lock().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn holder_list_failure_reconciles_all_indeterminate() {
         // If the holder cannot even be listed, every live session is unknown.
@@ -1883,7 +2268,7 @@ mod tests {
         let ws = manager
             .register_workspace("repo".into(), repo.to_string_lossy().into_owned())
             .unwrap();
-        for plugin_id in ["codex", "claude", "pi", "opencode"] {
+        for plugin_id in ["codex", "claude", "pi", "opencode", "agy"] {
             for direct in [false, true] {
                 let mut req = ws_req(&ws.id);
                 req.agent_plugin_id = plugin_id.into();
@@ -1912,9 +2297,29 @@ mod tests {
                     )
                     .unwrap();
                 let stored = manager.get_session(&session.id).unwrap().unwrap();
-                let text = if plugin_id == "opencode" {
+                let text = if plugin_id == "agy" {
+                    let at = stored.args.iter().position(|a| a == "--add-dir").unwrap();
+                    let folder = Path::new(&stored.args[at + 1]);
+                    assert!(
+                        !folder.starts_with(&cwd),
+                        "agy's instructions must stay outside the worktree"
+                    );
+                    std::fs::read_to_string(folder.join("AGENTS.md")).unwrap()
+                } else if plugin_id == "opencode" {
                     let config: serde_json::Value = serde_json::from_str(&stored.env[0].1).unwrap();
                     std::fs::read_to_string(config["instructions"][0].as_str().unwrap()).unwrap()
+                } else if plugin_id == "claude" {
+                    let at = stored
+                        .args
+                        .iter()
+                        .position(|a| a == "--append-system-prompt-file")
+                        .expect("claude gets an instruction file");
+                    let file = Path::new(&stored.args[at + 1]);
+                    assert!(
+                        !file.starts_with(&cwd),
+                        "claude's instructions must stay outside the worktree"
+                    );
+                    std::fs::read_to_string(file).unwrap()
                 } else if plugin_id == "codex" {
                     // A TOML string value: decode it, or a Windows cwd's escaped
                     // backslashes never match the plain path.
@@ -2155,9 +2560,10 @@ mod tests {
     /// An `indeterminate` session is unattachable but **not** known to be over —
     /// its holder died without a completion record, so the process may still be
     /// running as an orphan in its worktree. Every destructive path must refuse
-    /// it, which is what the client already assumes: `isTerminal` in
-    /// `client/src/status.ts` excludes `indeterminate`, so the UI offers neither
-    /// archive nor worktree cleanup. Before this, a direct API call did both.
+    /// it, matching `isTerminal` in `client/src/status.ts`, which excludes
+    /// `indeterminate`. Before this, a direct API call did both. The way out is
+    /// the user's explicit stop — the same call the client makes before
+    /// archiving one.
     #[tokio::test]
     async fn indeterminate_is_not_a_licence_to_discard_work() {
         let (manager, dir) = test_manager();
@@ -2210,11 +2616,12 @@ mod tests {
             SessionStatus::Indeterminate
         );
 
-        // Resolving the outcome unblocks all three.
-        manager
-            .db
-            .update_status(&s.id, SessionStatus::Stopped, None, now_millis())
-            .unwrap();
+        // Resolving the outcome — by stopping it, the only transition out of
+        // `indeterminate` — unblocks them.
+        assert_eq!(
+            manager.stop_session(&s.id, false).unwrap().status,
+            SessionStatus::Stopped
+        );
         assert_eq!(
             manager.archive_session(&s.id, true).unwrap().status,
             SessionStatus::Archived
@@ -2370,6 +2777,7 @@ mod tests {
             status_rx,
             seq: AtomicU64::new(0),
             screen: screen.to_string(),
+            input_log: None,
         })
     }
 
@@ -2835,6 +3243,1130 @@ mod tests {
             "last session deletes the branch"
         );
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ---- Relaunch after a host restart (resume.rs) --------------------------
+
+    /// The boot every reboot test runs "after".
+    fn rebooted() -> BootInfo {
+        BootInfo {
+            id: Some("boot-after".into()),
+            started_at_ms: Some(now_millis() - 3_600_000),
+        }
+    }
+
+    /// A holder backend that has just come up empty — what a reboot leaves.
+    fn fresh_holder() -> Arc<MockBackend> {
+        Arc::new(MockBackend {
+            keep_on_shutdown: true,
+            ..Default::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn a_session_lost_to_a_reboot_comes_back_in_place() {
+        let backend = fresh_holder();
+        let (manager, dir) = test_manager_booted(backend.clone(), rebooted());
+        insert_running(&manager.db, "s-shell");
+        manager.db.set_boot_id("s-shell", "boot-before").unwrap();
+
+        manager.startup_reconcile().unwrap();
+
+        // Same id, live again, and nothing left of the indeterminate advisory.
+        let s = manager.get_session("s-shell").unwrap().unwrap();
+        assert_eq!(s.status, SessionStatus::Running);
+        assert_eq!(s.attention_state, AttentionState::None);
+        assert!(manager.live_handle("s-shell").is_some());
+
+        let calls = backend.respawns.lock();
+        assert_eq!(calls.len(), 1);
+        let (spec, banner) = &calls[0];
+        assert_eq!(spec.session_id, "s-shell");
+        assert_eq!(spec.cwd, s.working_directory);
+        assert!(String::from_utf8_lossy(banner).contains("host restarted"));
+
+        // Restamped: the next restart in this boot adopts it, never relaunches it.
+        assert_eq!(
+            manager.db.get_boot_id("s-shell").unwrap().as_deref(),
+            Some("boot-after")
+        );
+        // The row records the line that is running now.
+        assert_eq!(s.command, spec.command);
+        assert_eq!(s.args, spec.args);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The holder died but the host did not: its children may still be running
+    /// in the worktree, so a relaunch could put two agents in one directory.
+    #[tokio::test]
+    async fn a_holder_lost_in_the_same_boot_is_not_relaunched() {
+        let backend = fresh_holder();
+        let (manager, dir) = test_manager_booted(backend.clone(), rebooted());
+        insert_running(&manager.db, "s-same-boot");
+        manager.db.set_boot_id("s-same-boot", "boot-after").unwrap();
+        // Unstamped and created after the boot: no proof either.
+        insert_running(&manager.db, "s-legacy-new");
+
+        manager.startup_reconcile().unwrap();
+
+        for id in ["s-same-boot", "s-legacy-new"] {
+            let s = manager.get_session(id).unwrap().unwrap();
+            assert_eq!(s.status, SessionStatus::Indeterminate, "{id}");
+        }
+        assert!(backend.respawns.lock().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Rows from before `boot_id` existed were spawned exactly once, at
+    /// `created_at`: created before this boot means gone. This is also how the
+    /// sessions already `indeterminate` when the daemon is upgraded come back.
+    #[tokio::test]
+    async fn an_unstamped_session_from_before_the_boot_is_relaunched() {
+        let backend = fresh_holder();
+        let (manager, dir) = test_manager_booted(backend.clone(), rebooted());
+        insert_with(&manager.db, "s-legacy", "shell", |s| {
+            s.status = SessionStatus::Indeterminate;
+            s.created_at = 1000;
+        });
+
+        manager.startup_reconcile().unwrap();
+
+        let s = manager.get_session("s-legacy").unwrap().unwrap();
+        assert_eq!(s.status, SessionStatus::Running);
+        assert_eq!(backend.respawns.lock().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A custom command acts the moment it starts, so it is never re-run
+    /// unattended — it stays indeterminate and says why.
+    #[tokio::test]
+    async fn a_custom_command_is_never_rerun_after_a_reboot() {
+        let backend = fresh_holder();
+        let (manager, dir) = test_manager_booted(backend.clone(), rebooted());
+        insert_running_agent(&manager.db, "s-custom", "custom_command");
+        manager.db.set_boot_id("s-custom", "boot-before").unwrap();
+
+        manager.startup_reconcile().unwrap();
+
+        let s = manager.get_session("s-custom").unwrap().unwrap();
+        assert_eq!(s.status, SessionStatus::Indeterminate);
+        assert!(
+            s.attention_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("never re-run unattended")),
+            "{:?}",
+            s.attention_reason
+        );
+        assert!(backend.respawns.lock().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Most reasons a relaunch fails pass (the binary isn't on PATH yet, the
+    /// holder is full), so the row is left exactly as it was and the next start
+    /// tries again.
+    #[tokio::test]
+    async fn a_failed_relaunch_is_retried_on_the_next_start() {
+        let backend = Arc::new(MockBackend {
+            keep_on_shutdown: true,
+            respawn_fails: true,
+            ..Default::default()
+        });
+        let (manager, dir) = test_manager_booted(backend.clone(), rebooted());
+        insert_running_agent(&manager.db, "s-flaky", "shell");
+        manager.db.set_boot_id("s-flaky", "boot-before").unwrap();
+        let before = manager.get_session("s-flaky").unwrap().unwrap();
+
+        manager.startup_reconcile().unwrap();
+        manager.startup_reconcile().unwrap();
+
+        let s = manager.get_session("s-flaky").unwrap().unwrap();
+        assert_eq!(s.status, SessionStatus::Indeterminate);
+        assert_eq!(s.args, before.args, "the old launch line is kept");
+        assert_eq!(
+            manager.db.get_boot_id("s-flaky").unwrap().as_deref(),
+            Some("boot-before"),
+            "still provably lost, so still a candidate"
+        );
+        assert_eq!(backend.respawns.lock().len(), 2, "tried on both starts");
+        assert!(manager.live_handle("s-flaky").is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_session_whose_directory_is_gone_is_not_relaunched() {
+        let backend = fresh_holder();
+        let (manager, dir) = test_manager_booted(backend.clone(), rebooted());
+        insert_with(&manager.db, "s-gone", "claude", |s| {
+            s.working_directory = "/nonexistent/asm-test".into();
+        });
+        manager.db.set_boot_id("s-gone", "boot-before").unwrap();
+
+        manager.startup_reconcile().unwrap();
+
+        let s = manager.get_session("s-gone").unwrap().unwrap();
+        assert_eq!(s.status, SessionStatus::Indeterminate);
+        assert!(s
+            .attention_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("working directory")));
+        assert!(backend.respawns.lock().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An agent with a recorded conversation is relaunched onto it — natively,
+    /// not forked, and with the flags it was started with.
+    #[tokio::test]
+    async fn an_agent_resumes_its_own_conversation_with_its_flags() {
+        if crate::plugins::builtin::ClaudePlugin.detect_binary().is_none() {
+            return; // building the launch line needs the binary
+        }
+        let backend = fresh_holder();
+        let (manager, dir) = test_manager_booted(backend.clone(), rebooted());
+        insert_with(&manager.db, "s-claude", "claude", |s| {
+            s.args = ["--dangerously-skip-permissions", "--model", "opus"]
+                .map(String::from)
+                .to_vec();
+            s.agent_session_id = Some("conv-1".into());
+        });
+        manager.db.set_boot_id("s-claude", "boot-before").unwrap();
+
+        manager.startup_reconcile().unwrap();
+
+        let calls = backend.respawns.lock();
+        let (spec, banner) = &calls[0];
+        let resume = spec.args.iter().position(|a| a == "--resume").unwrap();
+        assert_eq!(spec.args[resume + 1], "conv-1");
+        assert!(spec.args.iter().any(|a| a == "--dangerously-skip-permissions"));
+        assert!(spec.args.windows(2).any(|w| w == ["--model", "opus"]));
+        assert!(!spec.args.iter().any(|a| a == "--fork-session"));
+        assert!(String::from_utf8_lossy(banner).contains("resumed the Claude Code conversation"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ---- the workspace forum ----
+
+    /// `claude`, without needing Claude Code installed: what the forum note
+    /// keys on is the plugin id.
+    struct FakeClaude;
+
+    impl crate::plugins::AgentPlugin for FakeClaude {
+        fn id(&self) -> &'static str {
+            "claude"
+        }
+        fn display_name(&self) -> &'static str {
+            "Fake Claude"
+        }
+        fn supported_platforms(&self) -> &'static [&'static str] {
+            &["linux", "macos", "windows"]
+        }
+        fn detect_binary(&self) -> Option<String> {
+            Some("fake-claude".into())
+        }
+        fn build_launch(&self, _ctx: &AgentContext) -> Result<crate::plugins::LaunchSpec> {
+            Ok(crate::plugins::LaunchSpec {
+                command: "fake-claude".into(),
+                args: vec![],
+                env: vec![],
+                requires_approval: false,
+            })
+        }
+    }
+
+    fn env_of<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
+        env.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+
+    /// The forum note a session was launched with, if any. Claude's is in the
+    /// file its launch line names; the other agents carry it in their argv.
+    fn forum_note_of(s: &Session) -> Option<String> {
+        let note = match s.args.iter().position(|a| a == "--append-system-prompt-file") {
+            Some(at) => std::fs::read_to_string(&s.args[at + 1]).unwrap(),
+            None => s.args.iter().find(|a| a.contains("Workspace forum"))?.clone(),
+        };
+        note.contains("Workspace forum").then_some(note)
+    }
+
+    fn forum_workspace(manager: &SessionManager, dir: &Path) -> PathBuf {
+        let root = dir.join("shared");
+        std::fs::create_dir_all(&root).unwrap();
+        manager
+            .db
+            .insert_workspace(&crate::domain::Workspace {
+                id: "ws1".into(),
+                name: "shared".into(),
+                root_path: root.to_string_lossy().into_owned(),
+                is_git: false,
+                created_at: 1,
+            })
+            .unwrap();
+        manager.set_agent_api(AgentApi {
+            url: "http://127.0.0.1:4600".into(),
+            cli: PathBuf::from("/opt/asm dir/asm-daemon"),
+        });
+        root
+    }
+
+    #[tokio::test]
+    async fn a_workspace_session_is_given_its_forum() {
+        let backend = Arc::new(MockBackend::default());
+        let dir = std::env::temp_dir().join(format!("asm-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let manager = Arc::new(SessionManager::new(
+            Db::open(&dir.join("test.sqlite3")).unwrap(),
+            Arc::new(PluginRegistry::with_agents(vec![Arc::new(FakeClaude)])),
+            backend.clone(),
+            dir.join("worktrees"),
+        ));
+        let root = forum_workspace(&manager, &dir);
+        let root_str = root.to_string_lossy().into_owned();
+
+        let s = manager
+            .create_session(CreateSessionRequest {
+                agent_plugin_id: "claude".into(),
+                cwd: root_str.clone(),
+                workspace_id: Some("ws1".into()),
+                ..shell_req()
+            })
+            .unwrap();
+
+        // The process gets the CLI's environment…
+        let spec = backend.creates.lock().last().cloned().unwrap();
+        let token = manager.db.agent_token(&s.id, 0).unwrap();
+        assert_eq!(env_of(&spec.env, ENV_SESSION_ID), Some(s.id.as_str()));
+        assert_eq!(env_of(&spec.env, ENV_DAEMON_URL), Some("http://127.0.0.1:4600"));
+        assert_eq!(env_of(&spec.env, ENV_AGENT_TOKEN), Some(token.as_str()));
+        // …the stored launch line, which the API serves, never holds the token…
+        assert!(!format!("{:?}", s.env).contains(&token));
+        assert!(!s.args.iter().any(|a| a.contains(&token)));
+        // …and the agent is told how to use it, with a command it can paste.
+        let note = forum_note_of(&s).unwrap();
+        assert!(note.contains("ASM workspace \"shared\""));
+        assert!(note.contains("`\"/opt/asm dir/asm-daemon\" forum unread`"), "{note}");
+
+        // A session outside any workspace has no forum, and no token.
+        let loose = manager
+            .create_session(CreateSessionRequest {
+                agent_plugin_id: "claude".into(),
+                cwd: root_str,
+                ..shell_req()
+            })
+            .unwrap();
+        let spec = backend.creates.lock().last().cloned().unwrap();
+        assert_eq!(env_of(&spec.env, ENV_AGENT_TOKEN), None);
+        assert_eq!(forum_note_of(&loose), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_relaunched_session_keeps_its_forum_token() {
+        let backend = fresh_holder();
+        let (manager, dir) = test_manager_booted(backend.clone(), rebooted());
+        let root = forum_workspace(&manager, &dir);
+        insert_with(&manager.db, "s-ws", "shell", |s| {
+            s.workspace_id = Some("ws1".into());
+            s.working_directory = root.to_string_lossy().into_owned();
+        });
+        manager.db.set_boot_id("s-ws", "boot-before").unwrap();
+        let token = manager.db.agent_token("s-ws", 0).unwrap();
+
+        manager.startup_reconcile().unwrap();
+
+        let calls = backend.respawns.lock();
+        assert_eq!(calls.len(), 1);
+        let (spec, _) = &calls[0];
+        assert_eq!(env_of(&spec.env, ENV_AGENT_TOKEN), Some(token.as_str()), "the same token");
+        assert_eq!(env_of(&spec.env, ENV_SESSION_ID), Some("s-ws"));
+        let s = manager.get_session("s-ws").unwrap().unwrap();
+        assert!(!format!("{:?}", s.env).contains(&token), "not written back to the row");
+        drop(calls);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A session the holder kept from before the forum has no token in its
+    /// environment. A process inside it gets the session's token by asking,
+    /// and only for the session it really runs in.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_process_in_a_session_without_a_token_claims_its_own() {
+        // This test's parent stands in for an old session's root process, so
+        // the test runs "inside" it. A child of the test is the root of a
+        // session outside any workspace.
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let backend = Arc::new(MockBackend {
+            keep_on_shutdown: true,
+            holder: vec![
+                HolderEntry {
+                    pid: std::os::unix::process::parent_id(),
+                    ..holder_entry("s-old", true, 0, 0)
+                },
+                HolderEntry {
+                    pid: child.id(),
+                    ..holder_entry("s-loose", true, 0, 0)
+                },
+            ],
+            adopt_ok: true,
+            ..Default::default()
+        });
+        let (manager, dir) = test_manager_with(backend);
+        let root = forum_workspace(&manager, &dir);
+        insert_with(&manager.db, "s-old", "claude", |s| {
+            s.workspace_id = Some("ws1".into());
+            s.working_directory = root.to_string_lossy().into_owned();
+        });
+        insert_running(&manager.db, "s-loose");
+        manager.startup_reconcile().unwrap();
+        assert!(manager.live_handle("s-old").is_some(), "adopted");
+
+        let claim = manager.claim_agent_access(std::process::id()).unwrap();
+        assert_eq!(claim.session_id, "s-old");
+        assert_eq!(
+            claim.token,
+            manager.db.agent_token("s-old", 0).unwrap(),
+            "minted on the first claim, and kept"
+        );
+        assert!(matches!(
+            manager.claim_agent_access(child.id()),
+            Err(ClaimError::NoWorkspace)
+        ));
+        assert!(matches!(manager.claim_agent_access(1), Err(ClaimError::NoSession)));
+
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_cli_path_is_quoted_only_when_a_shell_would_mangle_it() {
+        assert_eq!(shell_word("/home/u/.local/bin/asm-daemon"), "/home/u/.local/bin/asm-daemon");
+        assert_eq!(shell_word("/opt/my apps/asm-daemon"), "\"/opt/my apps/asm-daemon\"");
+        assert_eq!(
+            shell_word(r"C:\Users\me\asm-daemon.exe"),
+            r#""C:\Users\me\asm-daemon.exe""#
+        );
+        assert_eq!(shell_word("/x/a\"b"), "\"/x/a\\\"b\"");
+    }
+
+
+    // ---- copilots ----
+
+    /// `codex`, without needing Codex installed: a second agent to pair with.
+    struct FakeCodex;
+
+    impl crate::plugins::AgentPlugin for FakeCodex {
+        fn id(&self) -> &'static str {
+            "codex"
+        }
+        fn display_name(&self) -> &'static str {
+            "Fake Codex"
+        }
+        fn supported_platforms(&self) -> &'static [&'static str] {
+            &["linux", "macos", "windows"]
+        }
+        fn detect_binary(&self) -> Option<String> {
+            Some("fake-codex".into())
+        }
+        fn options(&self) -> Vec<crate::plugins::AgentOption> {
+            vec![crate::plugins::AgentOption {
+                key: "bypass_approvals".into(),
+                label: "Bypass approvals & sandbox".into(),
+                description: String::new(),
+                danger: true,
+                default: false,
+            }]
+        }
+        fn option_args(&self, key: &str) -> Vec<String> {
+            match key {
+                "bypass_approvals" => vec!["--dangerously-bypass-approvals-and-sandbox".into()],
+                _ => Vec::new(),
+            }
+        }
+        fn build_launch(&self, ctx: &AgentContext) -> Result<crate::plugins::LaunchSpec> {
+            Ok(crate::plugins::LaunchSpec {
+                command: "fake-codex".into(),
+                args: ctx
+                    .options
+                    .iter()
+                    .filter(|(_, on)| *on)
+                    .flat_map(|(key, _)| self.option_args(key))
+                    .collect(),
+                env: vec![],
+                requires_approval: false,
+            })
+        }
+    }
+
+    /// A manager whose registry has a shell, Claude and Codex, with the forum's
+    /// workspace registered.
+    fn pair_manager() -> (Arc<SessionManager>, Arc<MockBackend>, PathBuf, String) {
+        let backend = Arc::new(MockBackend::default());
+        let dir = std::env::temp_dir().join(format!("asm-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shell = PluginRegistry::with_builtins().get("shell").unwrap();
+        let manager = Arc::new(SessionManager::new(
+            Db::open(&dir.join("test.sqlite3")).unwrap(),
+            Arc::new(PluginRegistry::with_agents(vec![
+                shell,
+                Arc::new(FakeClaude),
+                Arc::new(FakeCodex),
+            ])),
+            backend.clone(),
+            dir.join("worktrees"),
+        ));
+        let root = forum_workspace(&manager, &dir).to_string_lossy().into_owned();
+        (manager, backend, dir, root)
+    }
+
+    fn with_copilot(root: &str, agent: &str) -> CreateSessionRequest {
+        CreateSessionRequest {
+            agent_plugin_id: "claude".into(),
+            cwd: root.into(),
+            workspace_id: Some("ws1".into()),
+            copilot: Some(CopilotSpec {
+                agent_plugin_id: agent.into(),
+                model: None,
+                options: Vec::new(),
+            }),
+            ..shell_req()
+        }
+    }
+
+    /// Start a Claude session with a Codex copilot; returns (main, copilot).
+    fn start_pair(manager: &Arc<SessionManager>, root: &str) -> (Session, Session) {
+        let main = manager.create_session(with_copilot(root, "codex")).unwrap();
+        let pair = manager.db.copilots_of(&main.id).unwrap().pop().unwrap();
+        let copilot = manager.get_session(&pair.copilot_id).unwrap().expect("launched at once");
+        (main, copilot)
+    }
+
+    fn typed_into(backend: &MockBackend, id: &str) -> Vec<String> {
+        backend
+            .inputs
+            .lock()
+            .iter()
+            .filter(|(to, _)| to == id)
+            .map(|(_, bytes)| String::from_utf8_lossy(bytes).into_owned())
+            .collect()
+    }
+
+    fn set_sig(manager: &SessionManager, id: &str, idle: bool, working: bool) {
+        let sigs = manager.interactions.lock();
+        let sig = sigs.get(id).expect("a live session has a signal");
+        sig.idle.store(idle, Ordering::Relaxed);
+        sig.working.store(working, Ordering::Relaxed);
+    }
+
+    /// An agent session in the forum workspace, idle at its prompt.
+    fn forum_agent(manager: &Arc<SessionManager>, root: &str, agent: &str) -> Session {
+        let s = manager
+            .create_session(CreateSessionRequest {
+                agent_plugin_id: agent.into(),
+                cwd: root.into(),
+                workspace_id: Some("ws1".into()),
+                ..shell_req()
+            })
+            .unwrap();
+        set_sig(manager, &s.id, true, false);
+        s
+    }
+
+    /// Who `s` posts as: a copilot signs as one.
+    fn author(manager: &SessionManager, s: &Session) -> crate::forum::Author {
+        if manager.db.copilot_seat(&s.id).unwrap().is_some() {
+            crate::forum::Author::copilot(&s.id, &s.agent_plugin_id)
+        } else {
+            crate::forum::Author::session(&s.id, &s.agent_plugin_id)
+        }
+    }
+
+    /// A topic opened by `by`, or by the user, the way the routes write it.
+    fn post(manager: &SessionManager, by: Option<&Session>, title: &str, body: &str) -> i64 {
+        let Some(by) = by else {
+            let (thread, _) = manager
+                .db
+                .forum_create_thread("ws1", &crate::forum::Author::user(), "question", title, body, now_millis())
+                .unwrap();
+            return thread.id;
+        };
+        let author = author(manager, by);
+        let (thread, _, _) = manager
+            .forum_agent_post(&by.id, |db| {
+                db.forum_create_thread("ws1", &author, "question", title, body, now_millis())
+                    .map(Some)
+            })
+            .unwrap()
+            .unwrap();
+        thread.id
+    }
+
+    /// `by` replies in `thread` as its CLI would. Whether its tags prompt no one.
+    fn reply(manager: &SessionManager, by: &Session, thread: i64, body: &str) -> bool {
+        let author = author(manager, by);
+        let (_, _, quiet) = manager
+            .forum_agent_post(&by.id, |db| {
+                db.forum_reply("ws1", thread, &author, "answer", body, now_millis())
+            })
+            .unwrap()
+            .unwrap();
+        quiet
+    }
+
+    fn set_blocked(manager: &SessionManager, id: &str, blocked: bool) {
+        manager.interactions.lock()[id].blocked.store(blocked, Ordering::Relaxed);
+    }
+
+    /// What was prompted into `id`: each line typed, without the Enter after it.
+    fn prompts(backend: &MockBackend, id: &str) -> Vec<String> {
+        let typed = typed_into(backend, id);
+        assert!(typed.iter().skip(1).step_by(2).all(|t| t == "\r"), "{typed:?}");
+        typed.into_iter().step_by(2).collect()
+    }
+
+    #[tokio::test]
+    async fn the_users_post_prompts_every_idle_agent_in_its_workspace() {
+        let (manager, backend, dir, root) = pair_manager();
+        let a = forum_agent(&manager, &root, "claude");
+        let b = forum_agent(&manager, &root, "codex");
+        let shell = forum_agent(&manager, &root, "shell");
+        let loose = manager
+            .create_session(CreateSessionRequest {
+                agent_plugin_id: "claude".into(),
+                cwd: root.clone(),
+                ..shell_req()
+            })
+            .unwrap();
+        set_sig(&manager, &loose.id, true, false);
+        // Posts from before the first look prompt no one: a restarted daemon
+        // doesn't replay the forum.
+        post(&manager, None, "Old news", "From before.");
+        let t0 = now_millis() + 60_000;
+        manager.forum_tick(t0);
+        assert!(backend.inputs.lock().is_empty());
+
+        let topic = post(&manager, None, "Training strategy", "What could we be overlooking?");
+        set_sig(&manager, &b.id, false, true);
+        manager.forum_tick(t0 + 5_000);
+        let got = prompts(&backend, &a.id);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(
+            got[0].starts_with(&format!(
+                "[ASM] Forum of workspace \"shared\": the user posted in #{topic} \"Training strategy\""
+            )),
+            "{}",
+            got[0]
+        );
+        assert!(got[0].contains("`\"/opt/asm dir/asm-daemon\" forum unread`"), "{}", got[0]);
+        assert!(prompts(&backend, &b.id).is_empty(), "busy: it waits");
+        assert!(typed_into(&backend, &shell.id).is_empty(), "a shell takes no prompts");
+        assert!(typed_into(&backend, &loose.id).is_empty(), "outside the workspace");
+
+        set_sig(&manager, &b.id, true, false);
+        manager.forum_tick(t0 + 10_000);
+        assert_eq!(prompts(&backend, &b.id).len(), 1, "free: its turn");
+        manager.forum_tick(t0 + 15_000);
+        assert_eq!(prompts(&backend, &a.id).len() + prompts(&backend, &b.id).len(), 2, "once each");
+
+        // A post by the user that tags a session is for that session only.
+        post(&manager, None, "Just you", &format!("{} can you check this?", crate::forum::tag(&b.id)));
+        manager.forum_tick(t0 + 60_000);
+        assert_eq!(prompts(&backend, &a.id).len(), 1);
+        assert_eq!(prompts(&backend, &b.id).len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_agents_post_prompts_only_the_sessions_it_tags_within_an_allowance() {
+        let (manager, backend, dir, root) = pair_manager();
+        let a = forum_agent(&manager, &root, "claude");
+        let b = forum_agent(&manager, &root, "claude");
+        let c = forum_agent(&manager, &root, "codex");
+        let t0 = now_millis() + 60_000;
+        manager.forum_tick(t0);
+        let tags = |ids: &[&Session]| {
+            ids.iter().map(|s| crate::forum::tag(&s.id)).collect::<Vec<_>>().join(" ")
+        };
+
+        // A tags B, and itself; C isn't tagged.
+        let topic = post(&manager, Some(&a), "Schema change", &format!("{} does this break you?", tags(&[&b, &a])));
+        manager.forum_tick(t0 + 1_000);
+        let got = prompts(&backend, &b.id);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].contains(&format!("claude ({}) tagged you in #{topic}", &a.id[..8])), "{}", got[0]);
+        assert!(typed_into(&backend, &a.id).is_empty() && typed_into(&backend, &c.id).is_empty());
+
+        // Tagged again a minute later: it waits out the gap between agents' prompts.
+        post(&manager, Some(&a), "Another", &tags(&[&b]));
+        manager.forum_tick(t0 + 61_000);
+        assert_eq!(prompts(&backend, &b.id).len(), 1, "too soon");
+        let gap = crate::forum::AGENT_PROMPT_GAP.as_millis() as i64;
+        manager.forum_tick(t0 + 1_000 + gap);
+        assert_eq!(prompts(&backend, &b.id).len(), 2, "after the gap");
+
+        // What it reads on its own isn't prompted.
+        post(&manager, Some(&c), "Read already", &tags(&[&b]));
+        manager.forum_tick(t0 + 2_000 + gap);
+        manager.db.forum_take_unread("ws1", &b.id, 40).unwrap();
+        manager.forum_tick(t0 + 1_000 + 2 * gap);
+        assert_eq!(prompts(&backend, &b.id).len(), 2, "it read the post itself");
+
+        // An hour holds a few such prompts, then they wait…
+        let mut now = t0 + 1_000 + 2 * gap;
+        for n in 0..crate::forum::AGENT_PROMPTS_PER_HOUR {
+            post(&manager, Some(&c), &format!("Ping {n}"), &tags(&[&b]));
+            now += gap;
+            manager.forum_tick(now);
+        }
+        let capped = prompts(&backend, &b.id).len();
+        assert!(capped < 2 + crate::forum::AGENT_PROMPTS_PER_HOUR, "the hour's allowance ran out");
+        // …but the user's post doesn't.
+        post(&manager, None, "From the user", &tags(&[&b]));
+        manager.forum_tick(now + 1_000);
+        let last = prompts(&backend, &b.id);
+        assert_eq!(last.len(), capped + 1);
+        assert!(last.last().unwrap().contains("the user posted in"), "{last:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn notify_prompts_the_chosen_sessions_even_about_what_they_read() {
+        let (manager, backend, dir, root) = pair_manager();
+        let a = forum_agent(&manager, &root, "claude");
+        let b = forum_agent(&manager, &root, "codex");
+        let shell = forum_agent(&manager, &root, "shell");
+        let t0 = now_millis() + 60_000;
+        manager.forum_tick(t0);
+        let topic = post(&manager, Some(&a), "Plan", "Untagged: nobody is prompted.");
+        manager.forum_tick(t0 + 1_000);
+        assert!(backend.inputs.lock().is_empty());
+        manager.db.forum_take_unread("ws1", &b.id, 40).unwrap();
+
+        let reachable: Vec<String> = manager
+            .forum_promptable("ws1")
+            .unwrap()
+            .into_iter()
+            .map(|p| p.session_id)
+            .collect();
+        assert!(reachable.contains(&a.id) && reachable.contains(&b.id) && !reachable.contains(&shell.id));
+
+        let out = manager
+            .forum_notify("ws1", topic, &[b.id.clone(), shell.id.clone(), "nope".into()])
+            .unwrap();
+        assert_eq!(out.queued, std::slice::from_ref(&b.id));
+        assert_eq!(out.skipped, [shell.id.clone(), "nope".to_string()]);
+        manager.forum_tick(t0 + 2_000);
+        let got = prompts(&backend, &b.id);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].contains(&format!("the user asks you to look at #{topic} \"Plan\"")), "{}", got[0]);
+        assert!(got[0].contains(&format!("(`read {topic}`)")), "{}", got[0]);
+        assert!(manager.forum_notify("ws1", 999, std::slice::from_ref(&b.id)).is_err(), "no such topic");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_archived_topic_drops_the_prompts_owed_for_it() {
+        let (manager, backend, dir, root) = pair_manager();
+        let a = forum_agent(&manager, &root, "claude");
+        let b = forum_agent(&manager, &root, "codex");
+        let t0 = now_millis() + 60_000;
+        manager.forum_tick(t0);
+
+        // The user posts while A is busy, then archives the topic before A is
+        // free: A is owed nothing it could answer.
+        let topic = post(&manager, None, "Settled", "No need to reply.");
+        let open = post(&manager, None, "Still open", "Thoughts?");
+        set_sig(&manager, &a.id, false, true);
+        manager.forum_tick(t0 + 1_000);
+        assert_eq!(prompts(&backend, &b.id).len(), 1, "B was free");
+        manager.db.forum_set_archived("ws1", topic, true, t0 + 1_500).unwrap();
+        set_sig(&manager, &a.id, true, false);
+        manager.forum_tick(t0 + 2_000);
+        let got = prompts(&backend, &a.id);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].contains(&format!("#{open} \"Still open\"")), "{}", got[0]);
+        assert!(!got[0].contains(&format!("#{topic} ")), "the archived one is dropped: {}", got[0]);
+
+        // Notify is refused for it, and works again once it is unarchived.
+        let err = manager.forum_notify("ws1", topic, std::slice::from_ref(&b.id)).unwrap_err();
+        assert!(err.downcast_ref::<crate::forum::TopicArchived>().is_some(), "{err:#}");
+        manager.db.forum_set_archived("ws1", topic, false, t0 + 3_000).unwrap();
+        let out = manager.forum_notify("ws1", topic, std::slice::from_ref(&b.id)).unwrap();
+        assert_eq!(out.queued, std::slice::from_ref(&b.id));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_answer_to_a_tag_prompts_no_one() {
+        let (manager, backend, dir, root) = pair_manager();
+        let a = forum_agent(&manager, &root, "claude");
+        let b = forum_agent(&manager, &root, "codex");
+        let tag = |s: &Session| crate::forum::tag(&s.id);
+        let t0 = now_millis() + 60_000;
+        manager.forum_tick(t0);
+
+        // A asks B, in a turn of its own: B is prompted, and told to answer
+        // without tagging.
+        let topic = post(&manager, Some(&a), "Schema", &format!("{} does this break you?", tag(&b)));
+        manager.forum_tick(t0 + 1_000);
+        let got = prompts(&backend, &b.id);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].contains("answer without tagging"), "{}", got[0]);
+
+        // B's answer tags A back, and so does a topic B opens in that turn:
+        // neither prompts A.
+        assert!(reply(&manager, &b, topic, &format!("{} no, it doesn't.", tag(&a))));
+        post(&manager, Some(&b), "Follow-up", &format!("{} and the migration?", tag(&a)));
+        assert!(!reply(&manager, &b, topic, "Untagged: nothing to hold back."));
+        manager.forum_tick(t0 + 2_000);
+        // Enter on an approval inside that turn doesn't make it the user's.
+        set_blocked(&manager, &b.id, true);
+        manager.note_interaction(&b.id, b"\r");
+        set_blocked(&manager, &b.id, false);
+        assert!(reply(&manager, &b, topic, &tag(&a)));
+        manager.forum_tick(t0 + 3_000);
+        assert!(typed_into(&backend, &a.id).is_empty(), "the exchange ended with the answer");
+
+        // A line the user submits makes B's turn theirs: its tags work again.
+        manager.note_interaction(&b.id, b"\r");
+        assert!(!reply(&manager, &b, topic, &format!("{} one more thing.", tag(&a))));
+        manager.forum_tick(t0 + 4_000);
+        let got = prompts(&backend, &a.id);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].contains(&format!("codex ({}) tagged you in #{topic}", &b.id[..8])), "{}", got[0]);
+        assert!(reply(&manager, &a, topic, &tag(&b)), "A answers in a turn a tag started");
+
+        // A turn the user's post starts is the user's, even with a tag owed
+        // beside it.
+        post(&manager, None, "For everyone", "Status, please.");
+        manager.forum_tick(t0 + 5_000);
+        assert_eq!(prompts(&backend, &a.id).len(), 2);
+        assert!(!reply(&manager, &a, topic, &tag(&b)), "A's tags work in the user's turn");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_copilot_and_its_main_session_answer_each_other_once() {
+        let (manager, backend, dir, root) = pair_manager();
+        let (main, copilot) = start_pair(&manager, &root);
+        let thread = manager.db.copilot_seat(&copilot.id).unwrap().unwrap().thread_id;
+        set_sig(&manager, &main.id, true, false);
+        set_sig(&manager, &copilot.id, true, false);
+        let t0 = now_millis() + 60_000;
+        manager.forum_tick(t0);
+
+        // Both are told how to reach the other.
+        let note = |s: &Session| forum_note_of(s).unwrap();
+        assert!(note(&main).contains(&format!("Tag it (`@{}`) only to ask", &copilot.id[..8])));
+        assert!(note(&copilot).contains(&format!("tag it (`@{}`)", &main.id[..8])));
+        let tag_main = format!("@{}", &main.id[..8]);
+        let tag_copilot = format!("@{}", &copilot.id[..8]);
+
+        // The user's turn of the main agent ends: the copilot reviews it, and
+        // its tag prompts the main agent.
+        manager.copilot_turn_ended(&main.id);
+        manager.copilot_tick(t0);
+        let reviews = prompts(&backend, &copilot.id);
+        assert_eq!(reviews.len(), 1);
+        assert!(!reviews[0].contains("prompt no one"), "{}", reviews[0]);
+        assert!(!reply(&manager, &copilot, thread, &format!("{tag_main} the parser drops the last line.")));
+        manager.forum_tick(t0 + 1_000);
+        let got = prompts(&backend, &main.id);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].contains(&format!("codex copilot ({}) tagged you in #{thread}", &copilot.id[..8])));
+
+        // Its answer tags the copilot back: that prompts no one.
+        assert!(reply(&manager, &main, thread, &format!("Not a bug: see the test. {tag_copilot}")));
+        manager.forum_tick(t0 + 2_000);
+        assert_eq!(prompts(&backend, &copilot.id).len(), 1);
+
+        // The answering turn ends: the copilot reviews it, but can't tag.
+        manager.copilot_turn_ended(&main.id);
+        manager.copilot_tick(t0 + 3_000);
+        let reviews = prompts(&backend, &copilot.id);
+        assert_eq!(reviews.len(), 2);
+        assert!(reviews[1].contains("prompt no one: post untagged"), "{}", reviews[1]);
+        assert!(reply(&manager, &copilot, thread, &format!("{tag_main} it still drops it.")));
+        let gap = crate::forum::AGENT_PROMPT_GAP.as_millis() as i64;
+        manager.forum_tick(t0 + 2 * gap);
+        assert_eq!(prompts(&backend, &main.id).len(), 1, "the exchange ended");
+
+        // The user's next turn of the main agent starts a new one.
+        manager.note_interaction(&main.id, b"\r");
+        manager.copilot_turn_ended(&main.id);
+        manager.copilot_tick(t0 + 2 * gap);
+        let reviews = prompts(&backend, &copilot.id);
+        assert_eq!(reviews.len(), 3);
+        assert!(!reviews[2].contains("prompt no one"), "{}", reviews[2]);
+        assert!(!reply(&manager, &copilot, thread, &format!("{tag_main} the fix missed a case.")));
+        manager.forum_tick(t0 + 2 * gap + 1_000);
+        assert_eq!(prompts(&backend, &main.id).len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_session_can_start_with_a_copilot_that_reads_its_directory() {
+        let (manager, backend, dir, root) = pair_manager();
+        let (main, copilot) = start_pair(&manager, &root);
+        let pair = manager.db.copilot_seat(&copilot.id).unwrap().unwrap();
+        assert_eq!(pair.main_id, main.id);
+        assert_eq!(copilot.agent_plugin_id, "codex");
+        assert_eq!(copilot.workspace_id.as_deref(), Some("ws1"));
+
+        // It works in the main session's directory, sharing without owning it.
+        assert_eq!(copilot.working_directory, main.working_directory);
+        let inst = manager.db.get_instance_for_session(&copilot.id).unwrap().unwrap();
+        assert!(!inst.owns_worktree && !inst.owns_branch);
+
+        // The main agent is told about its copilot and where its reviews go…
+        let short = |id: &str| id[..8].to_string();
+        let main_note = forum_note_of(&main).unwrap();
+        assert!(
+            main_note.contains(&format!("`codex copilot ({})` is this session's copilot", short(&copilot.id))),
+            "{main_note}"
+        );
+        assert!(main_note.contains(&format!("forum topic #{}", pair.thread_id)));
+        // …and the copilot about its role, with its editing taken away.
+        assert_eq!(&copilot.args[..2], ["--sandbox", "read-only"]);
+        let note = copilot.args.iter().find(|a| a.contains("Workspace forum")).unwrap();
+        assert!(note.contains(&format!("copilot of the session `claude ({})`", short(&main.id))));
+        assert!(note.contains("pilot`"));
+        // Both get the forum's environment.
+        let specs = backend.creates.lock().clone();
+        assert_eq!(specs.len(), 2);
+        assert_eq!(env_of(&specs[1].env, ENV_SESSION_ID), Some(copilot.id.as_str()));
+
+        // The pair's topic exists, opened by the copilot.
+        let (thread, posts) = manager
+            .db
+            .forum_thread("ws1", pair.thread_id, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(thread.title, format!("Copilot review: claude ({})", short(&main.id)));
+        assert_eq!(posts[0].author_label, format!("codex copilot ({})", short(&copilot.id)));
+
+        // A second copilot is refused while this one runs.
+        let again = manager.start_copilot(&main.id, CopilotSpec {
+            agent_plugin_id: "codex".into(),
+            model: None,
+            options: Vec::new(),
+        });
+        assert!(again.unwrap_err().to_string().contains("already has a copilot"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_copilot_can_start_without_its_permission_prompts() {
+        let (manager, _backend, dir, root) = pair_manager();
+        let mut req = with_copilot(&root, "codex");
+        req.copilot.as_mut().unwrap().options = vec![("bypass_approvals".into(), true)];
+        let main = manager.create_session(req).unwrap();
+        let pair = manager.db.copilots_of(&main.id).unwrap().pop().unwrap();
+        let copilot = manager.get_session(&pair.copilot_id).unwrap().unwrap();
+
+        // The toggle is the copilot's alone, and it is badged for it.
+        assert!(copilot.args.iter().any(|a| a == "--dangerously-bypass-approvals-and-sandbox"));
+        assert!(copilot.risky && !main.risky);
+        assert!(!main.args.iter().any(|a| a.starts_with("--dangerously")));
+        // Codex's bypass replaces its sandbox, so no read-only flag claims one,
+        // and the note still tells it to change nothing.
+        assert!(!copilot.args.iter().any(|a| a == "--sandbox"), "{:?}", copilot.args);
+        let note = copilot.args.iter().find(|a| a.contains("Workspace forum")).unwrap();
+        assert!(note.contains("Change nothing"));
+
+        // Started later, from the Details panel, it takes the toggle too.
+        manager.stop_session(&copilot.id, true).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !manager.get_session(&copilot.id).unwrap().unwrap().status.is_terminal() {
+            assert!(std::time::Instant::now() < deadline, "the copilot didn't stop");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let later = manager
+            .start_copilot(
+                &main.id,
+                CopilotSpec {
+                    agent_plugin_id: "codex".into(),
+                    model: None,
+                    options: vec![("bypass_approvals".into(), true)],
+                },
+            )
+            .unwrap();
+        let later = manager.get_session(&later.copilot_id).unwrap().unwrap();
+        assert!(later.risky);
+        assert!(!later.args.iter().any(|a| a == "--sandbox"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_copilot_request_that_cannot_work_starts_nothing() {
+        let (manager, backend, dir, root) = pair_manager();
+        // No workspace: no forum to review in.
+        let mut loose = with_copilot(&root, "codex");
+        loose.workspace_id = None;
+        let e = manager.create_session(loose).unwrap_err();
+        assert!(e.to_string().contains("needs a registered workspace"), "{e}");
+        // A shell takes no instructions.
+        let e = manager.create_session(with_copilot(&root, "shell")).unwrap_err();
+        assert!(e.to_string().contains("can't be a copilot"), "{e}");
+        assert!(backend.creates.lock().is_empty(), "the main session never started either");
+        assert!(manager.db.forum_threads("ws1", None).unwrap().is_empty(), "and no topic was left");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_copilot_is_asked_to_review_each_finished_turn_once_it_is_free() {
+        let (manager, backend, dir, root) = pair_manager();
+        let (main, copilot) = start_pair(&manager, &root);
+        let thread = manager.db.copilot_seat(&copilot.id).unwrap().unwrap().thread_id;
+        let t0 = now_millis();
+
+        // A turn ends while the copilot is busy: the request waits.
+        manager.copilot_turn_ended(&main.id);
+        set_sig(&manager, &copilot.id, false, true);
+        manager.copilot_tick(t0);
+        assert!(typed_into(&backend, &copilot.id).is_empty());
+        assert!(manager.copilot_defers_capture(&copilot.id), "no transcript of its own yet");
+
+        // Free: one request, then Enter on its own.
+        set_sig(&manager, &copilot.id, true, false);
+        manager.copilot_tick(t0 + 1_000);
+        let typed = typed_into(&backend, &copilot.id);
+        assert_eq!(typed.len(), 2, "{typed:?}");
+        assert!(typed[0].starts_with(&format!("[ASM] claude ({}) finished a turn", &main.id[..8])));
+        assert!(typed[0].contains(&format!("#{thread}")) && !typed[0].contains('\r'));
+        assert_eq!(typed[1], "\r");
+        assert!(typed_into(&backend, &main.id).is_empty(), "nothing is ever typed into the main agent");
+
+        // Owed nothing more, it is left alone.
+        manager.copilot_tick(t0 + 2_000);
+        assert_eq!(typed_into(&backend, &copilot.id).len(), 2);
+
+        // The user typing to the copilot holds the next request back.
+        manager.copilot_turn_ended(&main.id);
+        let typed_at = t0 + 10_000;
+        manager.interactions.lock()[&copilot.id]
+            .last_input_ms
+            .store(typed_at, Ordering::Relaxed);
+        manager.copilot_tick(typed_at + 3_000);
+        assert_eq!(typed_into(&backend, &copilot.id).len(), 2, "held while they type");
+        let grace = crate::copilot::USER_TYPING_GRACE.as_millis() as i64;
+        manager.copilot_tick(typed_at + grace);
+        assert_eq!(typed_into(&backend, &copilot.id).len(), 4, "delivered once they stop");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_copilot_whose_topic_is_archived_is_asked_for_no_review() {
+        let (manager, backend, dir, root) = pair_manager();
+        let (main, copilot) = start_pair(&manager, &root);
+        let thread = manager.db.copilot_seat(&copilot.id).unwrap().unwrap().thread_id;
+        set_sig(&manager, &copilot.id, true, false);
+        let t0 = now_millis();
+
+        // Archived: a finished turn owes it nothing, even after the topic opens.
+        manager.db.forum_set_archived("ws1", thread, true, t0).unwrap();
+        manager.copilot_turn_ended(&main.id);
+        manager.copilot_tick(t0 + 1_000);
+        assert!(typed_into(&backend, &copilot.id).is_empty(), "nowhere to post a review");
+        manager.db.forum_set_archived("ws1", thread, false, t0 + 2_000).unwrap();
+        manager.copilot_tick(t0 + 3_000);
+        assert!(typed_into(&backend, &copilot.id).is_empty(), "the dropped request stays dropped");
+
+        // Open again: the next finished turn is reviewed.
+        manager.copilot_turn_ended(&main.id);
+        manager.copilot_tick(t0 + 4_000);
+        let typed = typed_into(&backend, &copilot.id);
+        assert_eq!(typed.len(), 2, "{typed:?}");
+        assert!(typed[0].contains(&format!("#{thread}")), "{}", typed[0]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_long_turn_gets_a_checkpoint_review() {
+        let (manager, backend, dir, root) = pair_manager();
+        let (main, copilot) = start_pair(&manager, &root);
+        set_sig(&manager, &copilot.id, true, false);
+        set_sig(&manager, &main.id, false, true);
+        let t0 = now_millis();
+        let every = crate::copilot::CHECKPOINT_EVERY.as_millis() as i64;
+
+        manager.copilot_tick(t0);
+        manager.copilot_tick(t0 + every - 1_000);
+        assert!(typed_into(&backend, &copilot.id).is_empty(), "not yet");
+        manager.copilot_tick(t0 + every);
+        let typed = typed_into(&backend, &copilot.id);
+        assert_eq!(typed.len(), 2);
+        assert!(typed[0].contains("has been working for 10 minutes"), "{}", typed[0]);
+        // The clock restarts from that look.
+        manager.copilot_tick(t0 + every + 60_000);
+        assert_eq!(typed_into(&backend, &copilot.id).len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_copilot_ends_and_is_archived_with_its_session() {
+        let (manager, _backend, dir, root) = pair_manager();
+        let (main, copilot) = start_pair(&manager, &root);
+
+        manager.stop_session(&main.id, true).unwrap();
+        // The main session's monitor ends the copilot when it sees the exit.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let c = manager.get_session(&copilot.id).unwrap().unwrap();
+            if c.status.is_definitively_ended() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "copilot still {:?}", c.status);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // The pair's main session is now no copilot's: nothing to restart.
+        assert!(manager.current_copilot(&main.id).unwrap().is_none());
+
+        manager.archive_session(&main.id, false).unwrap();
+        let c = manager.get_session(&copilot.id).unwrap().unwrap();
+        assert_eq!(c.status, SessionStatus::Archived);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_relaunched_copilot_keeps_its_role_and_restrictions() {
+        let backend = fresh_holder();
+        let (manager, dir) = test_manager_booted(backend.clone(), rebooted());
+        let root = forum_workspace(&manager, &dir).to_string_lossy().into_owned();
+        for (id, agent) in [("main-1", "shell"), ("cop-1", "codex")] {
+            insert_with(&manager.db, id, agent, |s| {
+                s.workspace_id = Some("ws1".into());
+                s.working_directory = root.clone();
+            });
+            manager.db.set_boot_id(id, "boot-before").unwrap();
+        }
+        // A second pair, whose copilot was started skipping its approvals.
+        for (id, agent) in [("main-2", "shell"), ("cop-2", "codex")] {
+            insert_with(&manager.db, id, agent, |s| {
+                s.workspace_id = Some("ws1".into());
+                s.working_directory = root.clone();
+                if id == "cop-2" {
+                    s.args = vec!["--dangerously-bypass-approvals-and-sandbox".into()];
+                }
+            });
+            manager.db.set_boot_id(id, "boot-before").unwrap();
+        }
+        manager.db.insert_copilot("cop-1", "main-1", "codex", 5, 0).unwrap();
+        manager.db.insert_copilot("cop-2", "main-2", "codex", 6, 0).unwrap();
+
+        manager.startup_reconcile().unwrap();
+
+        let calls = backend.respawns.lock();
+        let Some((spec, _)) = calls.iter().find(|(s, _)| s.session_id == "cop-1") else {
+            return; // no `codex` on this host, so the copilot can't be relaunched here
+        };
+        assert_eq!(&spec.args[..2], ["--sandbox", "read-only"]);
+        assert!(spec.args.iter().any(|a| a.contains("copilot of the session `shell (main-1)`")));
+        // The one started without approvals comes back so, and without the
+        // sandbox flag its bypass would override.
+        let (spec, _) = calls.iter().find(|(s, _)| s.session_id == "cop-2").unwrap();
+        assert!(spec.args.iter().any(|a| a == "--dangerously-bypass-approvals-and-sandbox"));
+        assert!(!spec.args.iter().any(|a| a == "--sandbox"), "{:?}", spec.args);
+        assert!(spec.args.iter().any(|a| a.contains("copilot of the session `shell (main-2)`")));
+        drop(calls);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

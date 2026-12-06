@@ -1,0 +1,301 @@
+// Headless-Chrome proof of the terminal's host-file links: a path a session
+// prints is underlined on hover and, on click, downloads the file from the
+// daemon host (POST …/files/stat + GET …/files/download; client
+// terminalLinks.ts / terminalPaths.ts).
+//
+// The session is a real shell printing real paths, in two rounds:
+//
+//   1. Plain shell output: a cwd-relative path, an absolute one, and a path that
+//      names nothing (which must NOT become a link).
+//   2. What Claude Code does (session 12c4779e, the case that motivated this): a
+//      path too long for the row, cut at the last column and continued on the
+//      next row after an indent — two unrelated rows as far as xterm knows —
+//      printed while the app holds SGR any-motion mouse reporting
+//      (?1000h ?1003h ?1006h). Clicking it must download the joined path, and
+//      the press must never be reported to the app.
+//
+//   cargo build -p asm-daemon && (cd client && npm run build)
+//   node scripts/host-file-link-test.mjs     # sandboxed: daemon + chrome
+//
+// The app is served same-origin on loopback (no token). See testenv.mjs.
+
+import fs from "node:fs";
+import { join } from "node:path";
+import { randomBytes } from "node:crypto";
+import { createSandbox, checker, sleep, TINY_PNG } from "./lib/testenv.mjs";
+
+const { check, report } = checker();
+const sb = await createSandbox("asm-links");
+
+async function main() {
+  await sb.startAppDaemon();
+
+  // round-1 files: one under the session cwd, one far outside it
+  fs.mkdirSync(join(sb.cwd, "shots"), { recursive: true });
+  fs.writeFileSync(join(sb.cwd, "shots", "menu.png"), TINY_PNG);
+  fs.mkdirSync(join(sb.tmp, "out"), { recursive: true });
+  const absPath = join(sb.tmp, "out", "report.bin");
+  const absBytes = randomBytes(70_000);
+  fs.writeFileSync(absPath, absBytes);
+
+  const { session } = await sb.api("/api/sessions", {
+    method: "POST",
+    body: JSON.stringify({ agent_plugin_id: "shell", cwd: sb.cwd }),
+  });
+  check("shell session created", session.status === "running", session.id.slice(0, 8));
+
+  const chrome = await sb.startChrome();
+  // Browser-level CDP events (downloads) — cdpConnect only routes replies.
+  const events = [];
+  chrome.ws.addEventListener("message", (ev) => {
+    const m = JSON.parse(ev.data);
+    if (m.method) events.push(m);
+  });
+  const downloadDir = join(sb.tmp, "downloads");
+  fs.mkdirSync(downloadDir);
+  await chrome.send("Browser.setDownloadBehavior", {
+    behavior: "allowAndName",
+    downloadPath: downloadDir,
+    eventsEnabled: true,
+  });
+
+  const page = await chrome.openPage("about:blank");
+  const { S, evalJs, waitFor } = page;
+  await S("Network.enable");
+  await S("Network.setCacheDisabled", { cacheDisabled: true });
+  // Tap every frame the client sends: resize frames give the grid size, and
+  // input frames are where a mouse report to the app would show up.
+  await S("Page.addScriptToEvaluateOnNewDocument", {
+    source: `window.__sent = [];
+      const send = WebSocket.prototype.send;
+      WebSocket.prototype.send = function (d) {
+        if (typeof d === "string") window.__sent.push(d);
+        return send.call(this, d);
+      };`,
+  });
+  await S("Page.navigate", { url: `${sb.http}/` });
+
+  check("session row rendered", await waitFor("!!document.querySelector('.session-row')"));
+  await evalJs("document.querySelector('.session-row').click()");
+  check(
+    "terminal attached",
+    await waitFor(`window.__sent.some((f) => JSON.parse(f).t === "r")`),
+  );
+  const grid = JSON.parse(
+    await evalJs(
+      `JSON.stringify(window.__sent.map((f) => JSON.parse(f)).filter((f) => f.t === "r").at(-1))`,
+    ),
+  );
+  check("terminal grid known", grid.cols > 20 && grid.rows > 5, `${grid.cols}x${grid.rows}`);
+
+  // ── page helpers ───────────────────────────────────────────────────────────
+  const screenRect = async () =>
+    JSON.parse(
+      await evalJs(
+        `JSON.stringify(document.querySelector('.terminal-host .xterm-screen').getBoundingClientRect())`,
+      ),
+    );
+  /** Client px of the middle of the cell holding `needle`'s `offset`-th char. */
+  const cellOf = async (needle, offset = 0) => {
+    const at = JSON.parse(
+      await evalJs(`(() => {
+        const rows = [...document.querySelectorAll('.terminal-host .xterm-rows > div')];
+        for (let i = 0; i < rows.length; i++) {
+          const x = rows[i].textContent.indexOf(${JSON.stringify(needle)});
+          if (x >= 0) return JSON.stringify({ row: i, col: x });
+        }
+        return "null";
+      })()`),
+    );
+    if (!at) return null;
+    const r = await screenRect();
+    return {
+      x: r.left + (at.col + offset + 0.5) * (r.width / grid.cols),
+      y: r.top + (at.row + 0.5) * (r.height / grid.rows),
+    };
+  };
+  const mouse = (type, p, extra = {}) =>
+    S("Input.dispatchMouseEvent", { type, x: p.x, y: p.y, button: "none", ...extra });
+  const hoverState = () =>
+    evalJs(`JSON.stringify({
+      title: document.querySelector('.terminal-host .xterm')?.getAttribute('title') ?? null,
+      pointer: !!document.querySelector('.terminal-host .xterm-screen.xterm-cursor-pointer'),
+    })`).then(JSON.parse);
+  /** Hover `needle` and wait for the link to come up (the stat is a round trip). */
+  const hover = async (needle, offset = 0) => {
+    const p = await cellOf(needle, offset);
+    if (!p) return { p: null, state: null };
+    await mouse("mouseMoved", { x: p.x - 40, y: p.y }); // arrive from elsewhere
+    await mouse("mouseMoved", p);
+    let state = await hoverState();
+    for (let i = 0; i < 20 && !state.title; i++) {
+      await sleep(100);
+      state = await hoverState();
+    }
+    return { p, state };
+  };
+  const click = async (p) => {
+    await mouse("mousePressed", p, { button: "left", buttons: 1, clickCount: 1 });
+    await mouse("mouseReleased", p, { button: "left", buttons: 0, clickCount: 1 });
+  };
+  /** Wait for the next completed download; returns its bytes and suggested name. */
+  const nextDownload = async (since) => {
+    for (let i = 0; i < 60; i++) {
+      const fresh = events.slice(since);
+      const begin = fresh.find((e) => e.method === "Browser.downloadWillBegin");
+      const done = begin &&
+        fresh.find(
+          (e) =>
+            e.method === "Browser.downloadProgress" &&
+            e.params.guid === begin.params.guid &&
+            e.params.state === "completed",
+        );
+      if (done) {
+        return {
+          name: begin.params.suggestedFilename,
+          bytes: fs.readFileSync(join(downloadDir, begin.params.guid)),
+        };
+      }
+      await sleep(100);
+    }
+    return null;
+  };
+  const type = async (line) => {
+    await S("Input.insertText", { text: line });
+    // A real Enter: insertText's "\n" only echoes (see ui-repro notes).
+    for (const t of ["keyDown", "keyUp"]) {
+      await S("Input.dispatchKeyEvent", { type: t, key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: t === "keyDown" ? "\r" : undefined });
+    }
+  };
+
+  // Focus the terminal by clicking empty space at the bottom of the screen.
+  const r0 = await screenRect();
+  await click({ x: r0.left + r0.width / 2, y: r0.bottom - 5 });
+  await evalJs(`document.querySelector('.terminal-host textarea')?.focus(), true`);
+
+  // ── round 1: plain shell output ────────────────────────────────────────────
+  fs.writeFileSync(
+    join(sb.cwd, "a.sh"),
+    [
+      `printf 'REL saved shots/menu.png.\\n'`,
+      `printf 'ABS %s\\n' '${absPath}'`,
+      `printf 'NEG /nonexistent/nope.png\\n'`,
+    ].join("\n") + "\n",
+  );
+  await type("sh a.sh");
+  check("round-1 output rendered", await waitFor(`document.querySelector('.terminal-host .xterm-rows')?.textContent.includes('NEG /nonexistent')`));
+
+  {
+    const { p, state } = await hover("shots/menu.png", 3);
+    check("relative path: hover makes it a link", state?.pointer && /menu\.png/.test(state.title ?? ""), JSON.stringify(state));
+    const since = events.length;
+    await click(p);
+    const dl = await nextDownload(since);
+    check("relative path: click downloads the file", dl && dl.bytes.equals(TINY_PNG), dl ? `${dl.name} ${dl.bytes.length}B` : "no download");
+    check("relative path: saved under its own name", dl?.name === "menu.png", dl?.name);
+  }
+  {
+    const { p, state } = await hover(absPath, 5);
+    check("absolute path outside the cwd: link with its size", /report\.bin \(68\.4 KB\)/.test(state?.title ?? ""), state?.title);
+    const since = events.length;
+    await click(p);
+    const dl = await nextDownload(since);
+    check("absolute path: click downloads the exact bytes", dl && dl.bytes.equals(absBytes), dl ? `${dl.bytes.length}B` : "no download");
+  }
+  {
+    const { state } = await hover("/nonexistent/nope.png", 4);
+    check("a path that names nothing is not a link", state && !state.pointer && !state.title, JSON.stringify(state));
+  }
+
+  // ── round 2: Claude-style hard wrap under mouse reporting ──────────────────
+  // A path longer than the row: `- ` + (cols-2) chars fill row one exactly,
+  // the rest goes on row two after a two-space indent. The CR LF after a full
+  // row leaves xterm's isWrapped false — only the TUI knows these belong together.
+  const restLen = 24;
+  const prefix = join(sb.tmp, "wrap") + "/";
+  const leaf = "/deep-file.png";
+  const padLen = grid.cols - 2 + restLen - prefix.length - leaf.length;
+  const longDir = prefix + "d".repeat(Math.max(1, padLen));
+  fs.mkdirSync(longDir, { recursive: true });
+  const longPath = longDir + leaf;
+  const wrapBytes = randomBytes(4096);
+  fs.writeFileSync(longPath, wrapBytes);
+  const head = longPath.slice(0, grid.cols - 2);
+  const tail = longPath.slice(grid.cols - 2);
+  check("fixture really needs two rows", head.length === grid.cols - 2 && tail.length > 0 && tail.length < grid.cols - 2, `${head.length}+${tail.length}`);
+  fs.writeFileSync(
+    join(sb.cwd, "b.sh"),
+    [
+      `printf '\\033[H\\033[2J'`,
+      `printf 'Screenshots from the headless checks:\\n'`,
+      `printf -- '- %s\\r\\n' '${head}'`,
+      `printf '  %s\\n' '${tail}'`,
+      // What Claude Code holds while it runs; -echo so reports aren't echoed.
+      `printf '\\033[?1000h\\033[?1003h\\033[?1006h'`,
+      `stty -echo`,
+      `printf 'MODES-ON\\n'`,
+      `sleep 600`,
+    ].join("\n") + "\n",
+  );
+  await type("sh b.sh");
+  check("round-2 output rendered", await waitFor(`document.querySelector('.terminal-host .xterm-rows')?.textContent.includes('MODES-ON')`));
+
+  const sentBefore = await evalJs("window.__sent.length");
+  {
+    // Hover the CONTINUATION row: the link must still be the whole path.
+    const { p, state } = await hover(tail, 2);
+    check("wrapped path: hovering its second row links the joined path", state?.pointer && /deep-file\.png/.test(state.title ?? ""), JSON.stringify(state));
+    const since = events.length;
+    await click(p);
+    const dl = await nextDownload(since);
+    check("wrapped path: click downloads the joined file", dl && dl.bytes.equals(wrapBytes), dl ? `${dl.name} ${dl.bytes.length}B` : "no download");
+  }
+  {
+    // And from the first row's half.
+    const { p, state } = await hover(head.slice(-12), 3);
+    check("wrapped path: its first row is the same link", /deep-file\.png/.test(state?.title ?? ""), JSON.stringify(state));
+    const since = events.length;
+    await click(p);
+    const dl = await nextDownload(since);
+    check("wrapped path: click on the first row downloads it too", dl && dl.bytes.equals(wrapBytes), dl ? `${dl.bytes.length}B` : "no download");
+  }
+  const sent = JSON.parse(await evalJs(`JSON.stringify(window.__sent.slice(${sentBefore}))`))
+    .map((f) => JSON.parse(f))
+    .filter((f) => f.t === "i")
+    .map((f) => f.d)
+    .join("");
+  check("mouse reporting really was on (motion was reported)", /\x1b\[<35;\d+;\d+M/.test(sent), JSON.stringify(sent.slice(0, 60)));
+  check("a click on a link is never reported to the app", !/\x1b\[<0;\d+;\d+[Mm]/.test(sent), JSON.stringify(sent.match(/\x1b\[<0;[^Mm]*[Mm]/g)));
+
+  // A click off any link still reaches the app as usual.
+  {
+    // Mid-screen, on an empty row: the corner holds the 🧹/📎 buttons.
+    const r = await screenRect();
+    const p = { x: r.left + r.width / 2, y: r.top + r.height * 0.75 };
+    const before = await evalJs("window.__sent.length");
+    await mouse("mouseMoved", p);
+    await click(p);
+    await sleep(300);
+    const after = JSON.parse(await evalJs(`JSON.stringify(window.__sent.slice(${before}))`))
+      .map((f) => JSON.parse(f))
+      .filter((f) => f.t === "i")
+      .map((f) => f.d)
+      .join("");
+    check("a click elsewhere is still reported to the app", /\x1b\[<0;\d+;\d+M/.test(after), JSON.stringify(after.slice(0, 60)));
+  }
+
+  await chrome.send("Target.closeTarget", { targetId: page.targetId }).catch(() => {});
+  chrome.ws.close();
+  return report("printed host paths link, hover, and download — wrapped and under mouse reporting too");
+}
+
+main()
+  .then((pass) => {
+    sb.cleanup();
+    process.exit(pass ? 0 : 1);
+  })
+  .catch((e) => {
+    console.error(e);
+    sb.cleanup();
+    process.exit(1);
+  });

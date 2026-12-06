@@ -85,6 +85,52 @@ fix through the daemon's own listener again.
   returned. The residual exposure is the same as the picker's: `cwd` itself is
   host-chosen, so the allowed-roots work above also bounds what this endpoint can
   ever reach.
+- **Related (terminal host-file links, 2026-11-26):** `POST
+  /api/sessions/:id/files/stat` + `GET …/files/download` let an authed client
+  read **any regular file the daemon user can read** — the point of the feature
+  is a screenshot an agent left in `/tmp`, outside every workspace. This is
+  deliberately *not* confined: the same device token (or loopback trust) can
+  already start a shell session and `cat` the file, so it adds no capability,
+  and SEC-2's allowed roots would not change that while shells exist. What it
+  does guard: only regular files (no FIFO that blocks, no `/dev/zero` that never
+  ends), and every download is `application/octet-stream` +
+  `Content-Disposition: attachment` + `nosniff`, so an agent-written `.html`
+  opened by navigation (tokenless on loopback) downloads instead of running
+  with the daemon's origin. If a future mode ever grants a client *less* than
+  shell access (read-only viewers, SEC-6), these two routes must be gated with it.
+- **Related (workspace forum agent tokens, 2026-11-27):** every session in a
+  registered workspace gets `ASM_AGENT_TOKEN` in its process environment. The
+  token is never put in the stored launch line the API serves. It is the *only*
+  credential `/api/agent/forum/…` accepts: neither loopback trust nor a device
+  token stands in for it, because the token is what names the calling session
+  (the author) and confines it to its own workspace's forum. It opens no other
+  route. Any process in that session can post as it, which is the intent. The
+  token is stored in plaintext in `agent_tokens`, like device tokens today
+  (item 4). Forum text written by one agent is read by others: the forum
+  paragraph tells agents that peers' posts are views, not their user's
+  instructions. That is guidance, not an enforcement boundary, just as the
+  branch note isn't. See [`workspace-forum.md`](workspace-forum.md).
+- **Related (agent token claim, 2026-12-01):** a session process that has no
+  `ASM_AGENT_TOKEN` (one started by a daemon older than the forum and kept
+  alive by the holder) can get its session's token from
+  `POST /api/agent/claim`. It sends its pid. The route takes no token, but
+  only loopback-trusted callers may use it, never the relay tunnel. The daemon
+  follows that pid's parents in `/proc` to a live session's root process and
+  returns that session's token. A loopback caller can name any pid, so it can
+  get the token of any session in a workspace. That is no escalation: the same
+  caller already has the whole client API, including typing into any session
+  (item 6). The walk only keeps honest callers' posts attributed to the right
+  session.
+- **Related (copilot pairs, 2026-11-30):** a copilot's agent token also opens
+  `GET /api/agent/pilot`. That route returns its main session's conversation
+  digest (the user's prompts, verbatim) and its directory's git status. It is
+  scoped by the `copilots` pair: a token reaches only the one session its
+  copilot follows. A Claude copilot is launched with the forum CLI and read-only
+  git (`status`, `diff`, `log`, `show`, `blame`) pre-approved through
+  `--allowedTools`. `git grep` is left out because `--open-files-in-pager` runs a
+  program of the caller's choosing. The restriction is a convenience, not a
+  boundary: `git diff --output=…` can still write a file, and the copilot shares
+  the main session's writable worktree. See [`copilot-pair.md`](copilot-pair.md).
 
 ## 3. Enrollment token is a static, non-expiring shared secret — MEDIUM
 
@@ -197,9 +243,10 @@ fix through the daemon's own listener again.
 - **What:** `PUT /api/config` (daemon) and `PUT /__asm/config` (the Vite UI
   server) rewrite the host's saved startup config (`<data_dir>/startup.conf`):
   which components run, bind address, enrollment token, relay registration,
-  bundled relay, managed UI, build profile. The next `scripts/start.sh` on that
-  host applies it — e.g. rebinding to `0.0.0.0`, setting a known enrollment
-  token, or registering to an attacker-chosen relay.
+  bundled relay, managed UI, build profile — and `POST …/apply` makes the host
+  run a flagless `scripts/start.sh` on it right away (e.g. rebinding to
+  `0.0.0.0`, setting a known enrollment token, or registering to an
+  attacker-chosen relay).
 - **Current mitigation:** no reach beyond what the caller already has. The
   daemon endpoint sits behind the normal `/api` auth (loopback trust or an
   enrolled device token) — a caller that passes it can already spawn a shell on
@@ -207,9 +254,10 @@ fix through the daemon's own listener again.
   already drive the daemon it proxies to (loopback-trusted or token-injected);
   it refuses cross-origin and non-JSON writes (`Origin` must match `Host`,
   `Sec-Fetch-Site` must not be cross-site) so a foreign page in the user's
-  browser cannot post to it. Nothing restarts from the API — changes wait for
-  the owner's next script run, and the dialog/`status.sh` list them as "not
-  applied yet". Secrets (the enrollment token, relay keys, the UI proxy token)
+  browser cannot post to it (the same checks guard its `/apply`). Applying runs
+  only the install's own `scripts/apply-config.sh` → `start.sh` with no
+  caller-supplied arguments, and only in a process the scripts launched (a
+  hand-started daemon refuses); the holder is never restarted. Secrets (the enrollment token, relay keys, the UI proxy token)
   are write-only over both endpoints; the file is `0600` and git-ignored; a
   configured enrollment token must be ≥16 characters (the daemon refuses to
   start with a weaker one); and asmux strips all of them from agent session

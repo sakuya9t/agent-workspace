@@ -1,7 +1,15 @@
 import { DragEvent, useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import { api, BaseCommit, ChangedFile, Commit, MAX_ATTACHMENT_BYTES, Session } from "../api";
+import {
+  api,
+  BaseCommit,
+  ChangedFile,
+  Commit,
+  MAX_ATTACHMENT_BYTES,
+  ScmOpReport,
+  Session,
+} from "../api";
 import { Target } from "../connectionStore";
 import { formatBytes } from "../format";
 import { buildVscodeLaunch, launchVscode, vscodeReachable, VscodeLaunch } from "../vscode";
@@ -15,6 +23,10 @@ import { PromptSubmitter } from "../terminalTypes";
 import { DiffModal, DiffMode } from "./DiffModal";
 import { CommitModal } from "./CommitModal";
 import { FileViewActions } from "./FileViewActions";
+import { ForumModal } from "./ForumModal";
+import { CopilotEntry } from "./CopilotEntry";
+import { ForumIcon } from "./icons";
+import { useForumSeen } from "../forumSeen";
 
 interface Props {
   target: Target | undefined;
@@ -27,35 +39,105 @@ type ConflictOperation = "merge" | "rebase";
 
 type ConflictError = Error & { status?: number; promptSubmitted?: boolean };
 
+/** A rebase/merge result, plus whether a restore conflict reached the agent. */
+type ScmOpResult = ScmOpReport & { promptSubmitted?: boolean };
+
+/**
+ * What a rebase/merge captures when it starts, before anything is awaited: the
+ * initiating session's terminal, and whether its worktree had uncommitted work.
+ */
+interface ScmOpContext {
+  submit?: PromptSubmitter;
+  dirty: boolean;
+}
+
 async function handoffConflict(
   error: ConflictError,
   operation: ConflictOperation,
   target: string,
-  submit?: PromptSubmitter,
+  context?: ScmOpContext,
 ) {
   if (error.status !== 409) return;
   // Store the result on this mutation's error, never on a different session's
   // panel state if the user switches while Git or the delayed Enter is pending.
   error.promptSubmitted = false;
   try {
-    error.promptSubmitted = (await submit?.(conflictResolutionPrompt(operation, target))) ?? false;
+    error.promptSubmitted =
+      (await context?.submit?.(conflictResolutionPrompt(operation, target, context.dirty))) ??
+      false;
   } catch {
     // A lost terminal connection leaves the Git conflict available for manual retry.
   }
 }
 
 /**
+ * The rebase went through, but re-applying the worktree's uncommitted changes
+ * on top of it conflicted. Hand that to the same session, the same way.
+ */
+async function handoffRestoreConflict(
+  result: ScmOpResult,
+  target: string,
+  submit?: PromptSubmitter,
+) {
+  const uncommitted = result.uncommitted;
+  if (uncommitted?.state !== "conflicted") return;
+  result.promptSubmitted = false;
+  try {
+    result.promptSubmitted =
+      (await submit?.(
+        restoreConflictPrompt(target, uncommitted.files, uncommitted.stash),
+      )) ?? false;
+  } catch {
+    // As above: the conflict stays on disk for manual resolution.
+  }
+}
+
+const CAREFUL =
+  "Be careful: preserve the intent of both sides, and if any conflict is difficult or ambiguous, stop and leave it for a human rather than guessing.";
+
+/**
  * Ask the session that owns this worktree to retry a conflicted operation.
  * Keep the operation as the first sentence so it is immediately actionable,
  * while explicitly leaving ambiguous decisions to the user instead of inviting
- * the agent to guess merely to make Git clean.
+ * the agent to guess merely to make Git clean. `dirty` says the worktree had
+ * uncommitted changes, which the daemon put back after aborting: the agent has
+ * to keep them out of the operation, and intact, too.
  */
-export function conflictResolutionPrompt(operation: ConflictOperation, target: string): string {
+export function conflictResolutionPrompt(
+  operation: ConflictOperation,
+  target: string,
+  dirty = false,
+): string {
   const action =
     operation === "merge"
       ? `merge current branch to target branch ${target}, resolving conflicts`
       : `rebase current branch onto target branch ${target}, resolving conflicts`;
-  return `${action}. Be careful: preserve the intent of both sides, and if any conflict is difficult or ambiguous, stop and leave it for a human rather than guessing.`;
+  const uncommitted = !dirty
+    ? ""
+    : operation === "merge"
+      ? " This worktree also has uncommitted changes. They are not part of the merge, so leave them as they are."
+      : " This worktree also has uncommitted changes: set them aside before rebasing (for example with `git rebase --autostash`) and restore them afterwards, still uncommitted.";
+  return `${action}.${uncommitted} ${CAREFUL}`;
+}
+
+/** Most file names a restore-conflict prompt spells out before summarizing. */
+const PROMPT_FILE_LIMIT = 20;
+
+/**
+ * Ask the session to finish re-applying its uncommitted changes after a rebase.
+ * The daemon has already left git's conflict markers on disk, so this is a fix
+ * in place, not a retry. The result must stay uncommitted, and `stash` lets the
+ * agent read what the changes originally were.
+ */
+export function restoreConflictPrompt(target: string, files: string[], stash: string): string {
+  const shown = files.slice(0, PROMPT_FILE_LIMIT).join(", ");
+  const more =
+    files.length > PROMPT_FILE_LIMIT ? `, and ${files.length - PROMPT_FILE_LIMIT} more` : "";
+  return (
+    `resolve the conflicts left by re-applying this worktree's uncommitted changes after the rebase onto ${target}, in: ${shown}${more}. ` +
+    "Edit the conflict markers out so the uncommitted changes carry over onto the rebased code, then run `git restore --staged` on those files so they are plain uncommitted changes again. Do not commit. " +
+    `The original uncommitted changes are saved at ${stash} (see \`git stash show -p ${stash}\`). ${CAREFUL}`
+  );
 }
 
 type VscodeState =
@@ -113,6 +195,29 @@ export function RightPanel({ target, session, preparePrompt }: Props) {
     mutationFn: (force: boolean) => api.cleanupInstance(target!, session!.id, force),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["instance", base, session?.id] }),
   });
+
+  // The workspace forum, shared by every session in this workspace. Polled
+  // slowly here only to light the button when an agent has posted; the open
+  // forum refreshes itself faster.
+  const workspaceId = session?.workspace_id ?? null;
+  const [forumOpen, setForumOpen] = useState(false);
+  // The topic to open the forum at (a copilot's reviews), or null for its list.
+  const [forumTopic, setForumTopic] = useState<number | null>(null);
+  const openForum = (topic: number | null) => {
+    setForumTopic(topic);
+    setForumOpen(true);
+  };
+  const { data: forum } = useQuery({
+    queryKey: ["forum", base, workspaceId],
+    queryFn: () => api.forum(target!, workspaceId!),
+    enabled: !!target && !!workspaceId,
+    refetchInterval: 15000,
+    retry: false,
+  });
+  const forumSeenId = useForumSeen(base, workspaceId);
+  const forumHasNew = !!forum && forum.latest_post_id > forumSeenId;
+  // Another workspace's session selected underneath: that's another forum.
+  useEffect(() => setForumOpen(false), [workspaceId, base]);
 
   // "Continue in VS Code" launches the editor on the *client's* machine via a
   // vscode:// deep link (Remote-SSH for remote daemons). If nothing handles
@@ -303,27 +408,34 @@ export function RightPanel({ target, session, preparePrompt }: Props) {
     onSuccess: refreshScm,
   });
 
-  const rebase = useMutation({
+  // Captured at click time, with the terminal: what the panel last saw. A rebase
+  // only cares about tracked changes (untracked files stay put through it), and
+  // a merge leaves both kinds behind.
+  const hasTrackedChanges = !!scm?.changed_files.some((f) => !f.untracked);
+  const hasAnyChanges = (scm?.changed_files_total ?? scm?.changed_files.length ?? 0) > 0;
+
+  const rebase = useMutation<ScmOpResult, ConflictError, string, ScmOpContext>({
     mutationFn: (onto: string) => api.scmRebase(target!, session!.id, onto),
-    onMutate: () => ({ submit: preparePrompt?.() }),
-    onSuccess: () => {
+    onMutate: () => ({ submit: preparePrompt?.(), dirty: hasTrackedChanges }),
+    onSuccess: async (result, onto, context) => {
       setRebaseOpen(false);
       setRebaseOnto("");
       refreshScm();
+      await handoffRestoreConflict(result, onto, context?.submit);
     },
-    onError: (error, onto, context) => handoffConflict(error, "rebase", onto, context?.submit),
+    onError: (error, onto, context) => handoffConflict(error, "rebase", onto, context),
   });
 
-  const merge = useMutation({
+  const merge = useMutation<ScmOpResult, ConflictError, string, ScmOpContext>({
     mutationFn: (targetBranch: string) => api.scmMerge(target!, session!.id, targetBranch),
-    onMutate: () => ({ submit: preparePrompt?.() }),
+    onMutate: () => ({ submit: preparePrompt?.(), dirty: hasAnyChanges }),
     onSuccess: () => {
       setMergeOpen(false);
       setMergeTarget("");
       refreshScm();
     },
     onError: (error, targetBranch, context) =>
-      handoffConflict(error, "merge", targetBranch, context?.submit),
+      handoffConflict(error, "merge", targetBranch, context),
   });
 
   const discardFile = useMutation({
@@ -487,10 +599,11 @@ export function RightPanel({ target, session, preparePrompt }: Props) {
 
         <Field label={t("rightPanel.fieldAgent")} value={session.agent_plugin_id} />
         <Field label={t("rightPanel.fieldStatus")} value={statusLabel(session.status)} />
-        <Field
+        {/* Keyed by session so every session's command starts folded again. */}
+        <FoldedField
+          key={session.id}
           label={t("rightPanel.fieldCommand")}
           value={[session.command, ...session.args].join(" ")}
-          mono
         />
         <Field label={t("rightPanel.fieldDirectory")} value={session.working_directory} mono />
         {/* Sits directly under the path it writes into, so "where does this go?"
@@ -570,6 +683,42 @@ export function RightPanel({ target, session, preparePrompt }: Props) {
             )}
             {cleanup.error && <div className="error">{String(cleanup.error)}</div>}
           </>
+        )}
+        {/* The forum belongs to the workspace, not to this session's instance:
+            every session in the workspace opens the same one. */}
+        {workspaceId && target && (
+          <div className="forum-entry">
+            <button
+              className={"icon-btn forum-btn" + (forumHasNew ? " has-new" : "")}
+              onClick={() => openForum(null)}
+              title={t(forumHasNew ? "forum.buttonTitleNew" : "forum.buttonTitle")}
+              aria-label={t(forumHasNew ? "forum.buttonTitleNew" : "forum.buttonTitle")}
+            >
+              <ForumIcon />
+            </button>
+            <button className="forum-entry-label" onClick={() => openForum(null)}>
+              {t("forum.button")}
+              {forum && (
+                <span className="dim">
+                  {" · "}
+                  {t("forum.topics", { count: forum.threads.length })}
+                </span>
+              )}
+              {forumHasNew && <span className="forum-new">{t("forum.newPosts")}</span>}
+            </button>
+          </div>
+        )}
+        {workspaceId && target && (
+          <CopilotEntry target={target} session={session} onOpenTopic={openForum} />
+        )}
+        {forumOpen && workspaceId && target && (
+          <ForumModal
+            target={target}
+            workspaceId={workspaceId}
+            sessionId={session.id}
+            initialThread={forumTopic ?? undefined}
+            onClose={() => setForumOpen(false)}
+          />
         )}
         {session.exit_code !== null && (
           <Field label={t("rightPanel.fieldExitCode")} value={String(session.exit_code)} />
@@ -762,6 +911,16 @@ export function RightPanel({ target, session, preparePrompt }: Props) {
                 />
               </div>
             ))}
+            {/* The daemon caps the list (tracked changes first), so a worktree
+                full of untracked outputs can't flood every poll. */}
+            {(scm.changed_files_total ?? 0) > scm.changed_files.length && (
+              <div className="changed-files-more dim small">
+                {t("rightPanel.moreChangedFiles", {
+                  count: scm.changed_files_total! - scm.changed_files.length,
+                  total: scm.changed_files_total!,
+                })}
+              </div>
+            )}
           </div>
         )}
 
@@ -1080,34 +1239,72 @@ export function RightPanel({ target, session, preparePrompt }: Props) {
                 onDismiss={push.reset}
               />
             )}
-            {rebase.data && (
-              <ScmOpNotice
-                status="success"
-                title={t("rightPanel.rebaseComplete")}
-                summary={
-                  rebase.data.toLowerCase().includes("up to date")
-                    ? t("rightPanel.rebaseUpToDate", {
-                        branch: scm.branch ?? t("rightPanel.currentBranch"),
-                        target: rebase.variables,
-                      })
-                    : t("rightPanel.rebaseSuccess", {
-                        branch: scm.branch ?? t("rightPanel.currentBranch"),
-                        target: rebase.variables,
-                      })
-                }
-                details={rebase.data}
-                onDismiss={rebase.reset}
-              />
-            )}
+            {rebase.data &&
+              (rebase.data.uncommitted?.state === "conflicted" ? (
+                <ScmOpNotice
+                  status="error"
+                  title={t("rightPanel.rebaseRestoreConflictTitle")}
+                  summary={
+                    rebase.data.promptSubmitted
+                      ? t("rightPanel.restoreConflictSummary", {
+                          count: rebase.data.uncommitted.files.length,
+                        })
+                      : t("rightPanel.restoreConflictManualSummary", {
+                          count: rebase.data.uncommitted.files.length,
+                          stash: rebase.data.uncommitted.stash.slice(0, 12),
+                        })
+                  }
+                  details={[
+                    t("rightPanel.restoreConflictFiles"),
+                    ...rebase.data.uncommitted.files,
+                    "",
+                    t("rightPanel.restoreConflictSavedAt", {
+                      stash: rebase.data.uncommitted.stash,
+                      ref: rebase.data.uncommitted.stash_ref,
+                    }),
+                    "",
+                    rebase.data.output,
+                  ].join("\n")}
+                  onDismiss={rebase.reset}
+                />
+              ) : (
+                <ScmOpNotice
+                  status="success"
+                  title={t("rightPanel.rebaseComplete")}
+                  summary={
+                    rebase.data.output.toLowerCase().includes("up to date")
+                      ? t("rightPanel.rebaseUpToDate", {
+                          branch: scm.branch ?? t("rightPanel.currentBranch"),
+                          target: rebase.variables,
+                        })
+                      : t(
+                          rebase.data.uncommitted?.state === "restored"
+                            ? "rightPanel.rebaseSuccessRestored"
+                            : "rightPanel.rebaseSuccess",
+                          {
+                            branch: scm.branch ?? t("rightPanel.currentBranch"),
+                            target: rebase.variables,
+                          },
+                        )
+                  }
+                  details={rebase.data.output}
+                  onDismiss={rebase.reset}
+                />
+              ))}
             {merge.data && (
               <ScmOpNotice
                 status="success"
                 title={t("rightPanel.mergeComplete")}
-                summary={t("rightPanel.mergeSuccess", {
-                  branch: scm.branch ?? t("rightPanel.currentBranch"),
-                  target: merge.variables,
-                })}
-                details={merge.data}
+                summary={t(
+                  merge.data.uncommitted?.state === "left_in_place"
+                    ? "rightPanel.mergeSuccessLeftInPlace"
+                    : "rightPanel.mergeSuccess",
+                  {
+                    branch: scm.branch ?? t("rightPanel.currentBranch"),
+                    target: merge.variables,
+                  },
+                )}
+                details={merge.data.output}
                 onDismiss={merge.reset}
               />
             )}
@@ -1295,5 +1492,24 @@ function Field({ label, value, mono }: { label: string; value: string; mono?: bo
       <div className="field-label">{label}</div>
       <div className={"field-value" + (mono ? " mono" : "")}>{value}</div>
     </div>
+  );
+}
+
+/** A monospace field that starts folded to a one-line preview. The launch
+ *  command can carry a whole appended system prompt, which would otherwise
+ *  push everything below it off the panel. The full text sits outside the
+ *  <summary>, so it can be selected without folding it again. */
+function FoldedField({ label, value }: { label: string; value: string }) {
+  return (
+    <details className="field folded-field">
+      <summary>
+        <span className="field-label">
+          <span className="chevron" aria-hidden="true" />
+          {label}
+        </span>
+        <span className="field-value mono folded-field-preview">{value}</span>
+      </summary>
+      <div className="field-value mono folded-field-full">{value}</div>
+    </details>
   );
 }

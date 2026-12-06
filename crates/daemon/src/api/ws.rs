@@ -4,11 +4,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::response::Response;
 use futures::{SinkExt, StreamExt};
 use parking_lot::Mutex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::Notify;
 use tokio::time::{interval, MissedTickBehavior};
@@ -23,22 +24,27 @@ pub const CLOSE_SUPERSEDED: u16 = 4001;
 /// How often the daemon pings an attached client to prove the socket is still
 /// live. Browsers auto-answer pings with pongs, so a healthy client keeps its
 /// attachment fresh without any app-level cooperation.
-const PING_INTERVAL: Duration = Duration::from_secs(15);
+pub(super) const PING_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Release the attachment once this long passes with no frame at all from the
 /// client (not even a pong). Without it, a client that slept, backgrounded, or
 /// dropped its socket without a clean close leaves the session reading as
 /// "in use" until OS-level TCP keepalive reaps it — on the order of hours.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(40);
+pub(super) const IDLE_TIMEOUT: Duration = Duration::from_secs(40);
 
 /// Tracks the single live attacher per session (single-attacher with takeover):
 /// a new live attach supersedes the previous one, which is signalled to close.
 /// This mirrors the product rule "one session, one active client" at the
 /// daemon↔client boundary (asmux enforces the same at its own layer).
-#[derive(Default)]
+///
+/// It is also the source of the list's "in use" badge, so every change to the
+/// *set* of attached sessions is published on [`Self::subscribe`] — the events
+/// socket (`api/events.rs`) pushes it to clients the moment it happens instead
+/// of leaving them to notice on their next list poll.
 pub struct Attachments {
     map: Mutex<HashMap<String, Attach>>,
     next: AtomicU64,
+    changed: broadcast::Sender<()>,
 }
 
 struct Attach {
@@ -51,12 +57,30 @@ impl Attachments {
         Arc::new(Attachments {
             map: Mutex::new(HashMap::new()),
             next: AtomicU64::new(1),
+            // A subscriber only ever needs "it changed" — it re-reads the whole
+            // set — so a lagged receiver loses nothing and a small buffer is
+            // plenty.
+            changed: broadcast::channel(16).0,
         })
     }
 
     /// Is any client currently attached (live) to this session?
     pub fn is_attached(&self, session_id: &str) -> bool {
         self.map.lock().contains_key(session_id)
+    }
+
+    /// Every session a client is attached to right now.
+    pub fn attached_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.map.lock().keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
+    /// Fires whenever a session joins or leaves [`Self::attached_ids`]. A
+    /// takeover does not fire: the session stays attached, only the client
+    /// holding it changes.
+    pub fn subscribe(&self) -> broadcast::Receiver<()> {
+        self.changed.subscribe()
     }
 
     fn next_id(&self) -> u64 {
@@ -66,18 +90,31 @@ impl Attachments {
     /// Install `conn_id` as the sole attacher, returning the superseded one's
     /// cancel handle (to notify) if there was one.
     fn attach(&self, session_id: &str, conn_id: u64, cancel: Arc<Notify>) -> Option<Arc<Notify>> {
-        self.map
+        let prev = self
+            .map
             .lock()
             .insert(session_id.to_string(), Attach { conn_id, cancel })
-            .map(|a| a.cancel)
+            .map(|a| a.cancel);
+        if prev.is_none() {
+            let _ = self.changed.send(()); // no subscribers is fine
+        }
+        prev
     }
 
     /// Drop this connection's attachment iff it is still the current one (a
     /// later takeover by another connection must not be cleared by this one).
     fn release(&self, session_id: &str, conn_id: u64) {
-        let mut m = self.map.lock();
-        if m.get(session_id).map(|a| a.conn_id) == Some(conn_id) {
-            m.remove(session_id);
+        let released = {
+            let mut m = self.map.lock();
+            if m.get(session_id).map(|a| a.conn_id) == Some(conn_id) {
+                m.remove(session_id);
+                true
+            } else {
+                false
+            }
+        };
+        if released {
+            let _ = self.changed.send(());
         }
     }
 }
@@ -93,18 +130,49 @@ enum ClientMsg {
     Resize { rows: u16, cols: u16 },
 }
 
+/// Control messages to a client that asked for them in its [`StreamQuery`]. On
+/// a live socket terminal output is always a binary frame, so a text frame is
+/// one of these. A client that doesn't ask gets none, so an older client never
+/// writes one into its terminal as text.
+#[derive(Debug, Serialize)]
+#[serde(tag = "t")]
+enum ServerMsg {
+    /// Sent once, right after the attach snapshot: how many wheel-up reports
+    /// the app is holding, from any client (see
+    /// [`crate::session_manager::SessionManager::wheel_owed`]). The client
+    /// needs it because a TUI that owns its scroll keeps that position across
+    /// attaches, while the screen gives no sign of it.
+    #[serde(rename = "wheel")]
+    Wheel { up: u32 },
+}
+
+/// Stream-socket query. `replay` is the client's terminal-history budget in
+/// bytes — how much raw history the attach snapshot (live) or the history
+/// frame (ended) may carry. Clamped by [`crate::backend::replay_budget`]; absent
+/// means the whole in-memory ring. `wheel=true` asks for [`ServerMsg::Wheel`]
+/// after the snapshot. Unknown params (`access_token`, `relay_key`) are ignored
+/// here — auth reads them on its own.
+#[derive(Debug, Default, Deserialize)]
+pub struct StreamQuery {
+    replay: Option<usize>,
+    #[serde(default)]
+    wheel: bool,
+}
+
 pub async fn stream(
     ws: WebSocketUpgrade,
     Path(id): Path<String>,
+    Query(q): Query<StreamQuery>,
     State(state): State<AppState>,
 ) -> Response {
-    ws.on_upgrade(move |socket| handle(socket, id, state))
+    let budget = crate::backend::replay_budget(q.replay);
+    ws.on_upgrade(move |socket| handle(socket, id, state, budget, q.wheel))
 }
 
-async fn handle(socket: WebSocket, id: String, state: AppState) {
+async fn handle(socket: WebSocket, id: String, state: AppState, budget: usize, wheel: bool) {
     match state.manager.live_handle(&id) {
-        Some(handle) => handle_live(socket, id, state, handle).await,
-        None => handle_history(socket, id, state).await,
+        Some(handle) => handle_live(socket, id, state, handle, budget, wheel).await,
+        None => handle_history(socket, id, state, budget).await,
     }
 }
 
@@ -116,6 +184,8 @@ async fn handle_live(
     id: String,
     state: AppState,
     handle: Arc<dyn crate::backend::BackendSession>,
+    budget: usize,
+    wheel: bool,
 ) {
     // Acknowledge attention as soon as a client actually attaches.
     let _ = state.manager.acknowledge_attention(&id);
@@ -138,7 +208,7 @@ async fn handle_live(
         prev.notify_one();
     }
 
-    let (snapshot, mut out_rx) = handle.attach();
+    let (snapshot, mut out_rx) = handle.attach(budget);
     let (mut sender, mut receiver) = socket.split();
 
     // Liveness clock for this attachment. The inbound loop stamps `last_seen`
@@ -150,12 +220,22 @@ async fn handle_live(
     let start = Instant::now();
     let last_seen = Arc::new(AtomicU64::new(0));
 
-    // Prime the client with the current terminal screen (ANSI repaint).
-    if sender
-        .send(Message::Binary(snapshot.repaint.to_vec()))
-        .await
-        .is_err()
-    {
+    // Prime the client with the current terminal screen (ANSI repaint), then,
+    // if it asked, with how far back the app on that screen is scrolled. Both go
+    // before any live output, so the client acts on the screen it was shown.
+    let primed = async {
+        sender
+            .send(Message::Binary(snapshot.repaint.to_vec()))
+            .await?;
+        if wheel {
+            let up = state.manager.wheel_owed(&id);
+            let msg = serde_json::to_string(&ServerMsg::Wheel { up }).unwrap_or_default();
+            sender.send(Message::Text(msg)).await?;
+        }
+        Ok::<_, axum::Error>(())
+    }
+    .await;
+    if primed.is_err() {
         state.attachments.release(&id, conn_id);
         tracing::debug!(
             session = %id,
@@ -301,12 +381,32 @@ async fn handle_live(
 }
 
 /// Exited session: replay persisted output as a diagnostic history frame.
-async fn handle_history(socket: WebSocket, id: String, state: AppState) {
+///
+/// Only the newest `budget` bytes are sent. A long session's full record runs
+/// to tens of MB (a week of claude repaints is 40 MB), and one frame that size
+/// stalls or crashes the browser tab while xterm.js parses it — and past 50 MB
+/// xterm.js drops the excess anyway. When older output is left out, the replay
+/// starts from a clean terminal and says so; the full record is still what
+/// "Save conversation" exports.
+async fn handle_history(socket: WebSocket, id: String, state: AppState, budget: usize) {
     let (mut sender, mut receiver) = socket.split();
 
-    match state.manager.db().read_events_after(&id, 0) {
-        Ok(bytes) if !bytes.is_empty() => {
-            let _ = sender.send(Message::Binary(bytes)).await;
+    let db = state.manager.db().clone();
+    let read = tokio::task::spawn_blocking(move || db.read_events_tail(&id, budget))
+        .await
+        .map_err(|e| anyhow::anyhow!("history task: {e}"))
+        .and_then(|r| r);
+    match read {
+        Ok((bytes, omitted)) if !bytes.is_empty() => {
+            let frame = if omitted > 0 {
+                let mut f = crate::backend::RAW_REPLAY_PREAMBLE.to_vec();
+                f.extend_from_slice(trimmed_history_marker(omitted).as_bytes());
+                f.extend_from_slice(&bytes);
+                f
+            } else {
+                bytes
+            };
+            let _ = sender.send(Message::Binary(frame)).await;
         }
         Ok(_) => {
             let _ = sender
@@ -328,6 +428,15 @@ async fn handle_history(socket: WebSocket, id: String, state: AppState) {
             break;
         }
     }
+}
+
+/// The dim notice an ended session's capped replay opens with.
+fn trimmed_history_marker(omitted: u64) -> String {
+    format!(
+        "\x1b[2m[asm: {:.1} MB of earlier output is not shown here. \
+         Save conversation exports all of it.]\x1b[m\r\n",
+        omitted as f64 / (1024.0 * 1024.0)
+    )
 }
 
 #[cfg(test)]
@@ -360,6 +469,33 @@ mod tests {
         // the first connection.
         superseded.notify_one();
         assert!(superseded.notified().now_or_never().is_some());
+    }
+
+    #[test]
+    fn publishes_changes_to_the_attached_set_but_not_takeovers() {
+        let attachments = Attachments::new();
+        let mut rx = attachments.subscribe();
+        let fired = |rx: &mut tokio::sync::broadcast::Receiver<()>| {
+            let mut n = 0;
+            while rx.try_recv().is_ok() {
+                n += 1;
+            }
+            n
+        };
+
+        attachments.attach("a", 1, Arc::new(Notify::new()));
+        assert_eq!(fired(&mut rx), 1, "a session became attached");
+        assert_eq!(attachments.attached_ids(), vec!["a".to_string()]);
+
+        attachments.attach("a", 2, Arc::new(Notify::new()));
+        assert_eq!(fired(&mut rx), 0, "a takeover leaves the set as it was");
+
+        attachments.release("a", 1);
+        assert_eq!(fired(&mut rx), 0, "a superseded client's late release changes nothing");
+
+        attachments.release("a", 2);
+        assert_eq!(fired(&mut rx), 1, "the session is no longer attached");
+        assert!(attachments.attached_ids().is_empty());
     }
 
     #[test]

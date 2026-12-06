@@ -5,31 +5,35 @@
 //! this module only reads what it wrote. Claude Code appends `ai-title` records
 //! to its per-session JSONL (last one wins), Codex keeps an id → `thread_name`
 //! index at `~/.codex/session_index.jsonl`, and opencode stores a `title`
-//! column in its sqlite db. pi is the exception: it never titles a session
+//! column in its sqlite db, as does Antigravity in the index beside its
+//! transcripts. pi is the exception: it never titles a session
 //! itself, and records only the name the *user* gave it (`/name`). When the
 //! agent hasn't titled the session (yet), the fallback is its first user prompt. All of these are undocumented internals
 //! of the CLIs and can shift between versions, so every reader is best-effort:
 //! `None` just means "the UI shows workspace/directory naming instead".
 //!
-//! Titles are cached for [`TITLE_TTL`], because the session list is polled
-//! continuously and a cache miss re-reads a transcript that can run to tens of
-//! MB. A finished session's title never changes but is still re-read once per
-//! TTL while a client polls — same cost envelope as the usage endpoint, which
-//! re-reads the same file on every poll of the selected session.
+//! Titles are cached, because the session list is fetched continuously and a
+//! read means a transcript that can run to tens of MB (and, for Codex, a walk
+//! of every rollout on the host). Only the first read of a session is paid
+//! inside a request: once an entry is older than [`TITLE_TTL`] the stale title
+//! is still answered, and one background thread re-reads it — an agent renames
+//! its session as it works, but no list request should wait for that. Ended
+//! and archived sessions are kept off this path entirely by the list itself
+//! (`agent_title` in `api/mod.rs`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 
-use super::conversation::{claude_title, pi_title, strip_reminders};
+use super::conversation::{agy_user_request, claude_title, pi_title, strip_reminders};
 use super::usage::{
-    claude_transcript_path, codex_file_id, codex_rollout_path, home_dir, pi_session_path,
-    read_head, TranscriptContext, SLACK_MS,
+    claude_transcript_path, codex_file_id, codex_rollout_path, home_dir, locate_agy_conversation,
+    pi_session_path, read_head, TranscriptContext, SLACK_MS,
 };
 
 const TITLE_TTL: Duration = Duration::from_secs(30);
@@ -48,7 +52,7 @@ static CACHE: Mutex<Option<HashMap<TitleCacheKey, CachedTitle>>> = Mutex::new(No
 /// Title of a Claude Code session: the last `ai-title` record in its own
 /// transcript, else its first user prompt.
 pub fn claude_session_title(cx: &TranscriptContext) -> Option<String> {
-    cached("claude", cx, || {
+    cached("claude", cx, |cx| {
         let path = claude_transcript_path(cx)?;
         let text = fs::read_to_string(&path).ok()?;
         claude_title(&text).or_else(|| claude_first_prompt(&text))
@@ -58,7 +62,7 @@ pub fn claude_session_title(cx: &TranscriptContext) -> Option<String> {
 /// Title of a Codex session: the `thread_name` its rollout id maps to in
 /// `~/.codex/session_index.jsonl`, else the rollout's first user prompt.
 pub fn codex_session_title(cx: &TranscriptContext) -> Option<String> {
-    cached("codex", cx, || {
+    cached("codex", cx, |cx| {
         let path = codex_rollout_path(cx)?;
         let named = codex_file_id(&read_head(&path, 64 * 1024)?).and_then(|id| {
             let index = home_dir()?.join(".codex").join("session_index.jsonl");
@@ -72,7 +76,7 @@ pub fn codex_session_title(cx: &TranscriptContext) -> Option<String> {
 /// Older opencode versions kept per-session JSON files instead; those installs
 /// simply get no title.
 pub fn opencode_session_title(cx: &TranscriptContext) -> Option<String> {
-    cached("opencode", cx, || {
+    cached("opencode", cx, |cx| {
         let conn = Connection::open_with_flags(
             opencode_db_path()?,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -90,43 +94,106 @@ pub fn opencode_session_title(cx: &TranscriptContext) -> Option<String> {
 /// its first prompt. pi never titles a session itself, so the fallback is the
 /// usual case here — unlike Claude and Codex, whose own LLMs name theirs.
 pub fn pi_session_title(cx: &TranscriptContext) -> Option<String> {
-    cached("pi", cx, || {
+    cached("pi", cx, |cx| {
         let text = fs::read_to_string(pi_session_path(cx)?).ok()?;
         pi_title(&text).or_else(|| pi_first_prompt(&text))
     })
 }
 
-/// TTL cache around a title computation. The lock is not held while computing —
-/// a miss does file IO; two racing misses for one key are harmless.
-fn cached(
-    agent: &str,
-    cx: &TranscriptContext,
-    compute: impl FnOnce() -> Option<String>,
-) -> Option<String> {
+/// Title of an Antigravity session: the name agy's own model gave the
+/// conversation (the `title` column of its index), else its first prompt.
+pub fn agy_session_title(cx: &TranscriptContext) -> Option<String> {
+    cached("agy", cx, |cx| {
+        let conv = locate_agy_conversation(cx)?;
+        clip_title(&conv.title)
+            .or_else(|| agy_first_prompt(&fs::read_to_string(&conv.transcript).ok()?))
+    })
+}
+
+/// How a plugin reads one session's title. A plain `fn`, not a closure, so a
+/// stale entry can be re-read later on the refresh thread from an owned context.
+type Compute = fn(&TranscriptContext) -> Option<String>;
+
+/// Cache around a title read. A fresh entry is answered as is; a stale one is
+/// answered too, and queued for a re-read in the background; only a session
+/// never read before is read here, on the caller's thread. The lock is never
+/// held across a read; two racing first reads of one key are harmless.
+fn cached(agent: &str, cx: &TranscriptContext, compute: Compute) -> Option<String> {
     let key = (
         agent.to_string(),
         cx.cwd.to_string_lossy().into_owned(),
         cx.started_at_ms,
         cx.native_session_id.clone(),
     );
-    if let Ok(mut guard) = CACHE.lock() {
-        if let Some((at, title)) = guard.get_or_insert_with(HashMap::new).get(&key) {
-            if at.elapsed() < TITLE_TTL {
-                return title.clone();
-            }
-        }
+    let stale = match CACHE.lock() {
+        Ok(mut guard) => match guard.get_or_insert_with(HashMap::new).get(&key) {
+            Some((at, title)) if at.elapsed() < TITLE_TTL => return title.clone(),
+            Some((_, title)) => Some(title.clone()),
+            None => None,
+        },
+        Err(_) => None,
+    };
+    if let Some(title) = stale {
+        refresh_later(key, cx.clone(), compute);
+        return title;
     }
-    let title = compute();
+    let title = compute(cx);
+    store(key, title.clone());
+    title
+}
+
+fn store(key: TitleCacheKey, title: Option<String>) {
     if let Ok(mut guard) = CACHE.lock() {
         let map = guard.get_or_insert_with(HashMap::new);
-        // Sessions come and go; drop expired entries once the map is big enough
-        // to matter.
+        // Sessions come and go; drop long-expired entries once the map is big
+        // enough to matter (a dropped live one is simply read afresh).
         if map.len() > 256 {
-            map.retain(|_, (at, _)| at.elapsed() < TITLE_TTL);
+            map.retain(|_, (at, _)| at.elapsed() < TITLE_TTL * 4);
         }
-        map.insert(key, (Instant::now(), title.clone()));
+        map.insert(key, (Instant::now(), title));
     }
-    title
+}
+
+type Refresh = (TitleCacheKey, TranscriptContext, Compute);
+
+/// Keys queued on the refresh thread, so a key is re-read at most once per
+/// expiry however many list requests see it stale meanwhile.
+static QUEUED: Mutex<Option<HashSet<TitleCacheKey>>> = Mutex::new(None);
+static REFRESH: OnceLock<Mutex<mpsc::Sender<Refresh>>> = OnceLock::new();
+
+/// Re-read an expired title on the `asm-title-refresh` thread. One thread, so
+/// a dozen live sessions expiring together are read one after another rather
+/// than all at once.
+fn refresh_later(key: TitleCacheKey, cx: TranscriptContext, compute: Compute) {
+    if let Ok(mut q) = QUEUED.lock() {
+        if !q.get_or_insert_with(HashSet::new).insert(key.clone()) {
+            return; // already queued
+        }
+    }
+    let tx = REFRESH.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Refresh>();
+        let _ = std::thread::Builder::new()
+            .name("asm-title-refresh".into())
+            .spawn(move || {
+                for (key, cx, compute) in rx {
+                    store(key.clone(), compute(&cx));
+                    if let Ok(mut q) = QUEUED.lock() {
+                        q.get_or_insert_with(HashSet::new).remove(&key);
+                    }
+                }
+            });
+        Mutex::new(tx)
+    });
+    let sent = tx
+        .lock()
+        .is_ok_and(|tx| tx.send((key.clone(), cx.clone(), compute)).is_ok());
+    if !sent {
+        // No refresh thread (it could not be spawned): read it here instead.
+        store(key.clone(), compute(&cx));
+        if let Ok(mut q) = QUEUED.lock() {
+            q.get_or_insert_with(HashSet::new).remove(&key);
+        }
+    }
 }
 
 /// First non-empty line of a prompt, clipped to [`TITLE_CHARS`] on a word
@@ -200,6 +267,16 @@ fn pi_first_prompt(text: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// First thing the user typed in an agy transcript. Only explicit input counts:
+/// agy also records implicit user-role steps the harness adds.
+fn agy_first_prompt(text: &str) -> Option<String> {
+    text.lines()
+        .filter(|l| l.contains("USER_INPUT"))
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v["type"] == "USER_INPUT" && v["source"] == "USER_EXPLICIT")
+        .find_map(|v| agy_user_request(v["content"].as_str()?).and_then(|t| clip_title(&t)))
 }
 
 /// Codex appends an `{id, thread_name}` record to its index whenever it
@@ -290,6 +367,36 @@ fn opencode_title_from(conn: &Connection, cwd: &str, min_created_ms: i64) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The list must never wait on a re-read: an expired entry is answered
+    /// with what it last said, and the fresh value lands shortly after.
+    #[test]
+    fn an_expired_title_is_answered_stale_and_refreshed_in_the_background() {
+        fn renamed(_: &TranscriptContext) -> Option<String> {
+            std::thread::sleep(Duration::from_millis(50)); // a slow transcript
+            Some("renamed".into())
+        }
+        let cx = TranscriptContext {
+            cwd: PathBuf::from(format!("/swr-test/{}", uuid::Uuid::new_v4())),
+            started_at_ms: 1,
+            native_session_id: None,
+        };
+        let key = ("test".to_string(), cx.cwd.to_string_lossy().into_owned(), 1, None);
+        CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(
+            key,
+            (Instant::now() - TITLE_TTL * 2, Some("original".into())),
+        );
+
+        let t0 = Instant::now();
+        assert_eq!(cached("test", &cx, renamed).as_deref(), Some("original"));
+        assert!(t0.elapsed() < Duration::from_millis(50), "answered without the read");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while cached("test", &cx, renamed).as_deref() != Some("renamed") {
+            assert!(Instant::now() < deadline, "the background re-read never landed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 
     #[test]
     fn clip_title_keeps_short_lines_and_breaks_long_ones_on_a_word() {
@@ -388,5 +495,19 @@ mod tests {
         // A schema this query doesn't fit (older opencode) degrades to None.
         let empty = Connection::open_in_memory().unwrap();
         assert_eq!(opencode_title_from(&empty, "/repo", 0), None);
+    }
+
+    #[test]
+    fn agy_first_prompt_is_the_users_explicit_request() {
+        let text = concat!(
+            r#"{"step_index":0,"source":"USER_IMPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>harness</USER_REQUEST>"}"#,
+            "\n",
+            r#"{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\nAdd a retry to the uploader\nand log it\n</USER_REQUEST>\n<ADDITIONAL_METADATA>t</ADDITIONAL_METADATA>"}"#,
+        );
+        assert_eq!(
+            agy_first_prompt(text).as_deref(),
+            Some("Add a retry to the uploader")
+        );
+        assert_eq!(agy_first_prompt("not json"), None);
     }
 }

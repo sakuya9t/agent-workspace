@@ -633,11 +633,15 @@ impl SessionManager {
                 bail!(
                     "cannot archive a session whose outcome is unknown: its holder \
                      exited without a completion record, so the process may still be \
-                     running in this worktree. Stop it first."
+                     running in this worktree. Check its preserved output, then stop \
+                     it to mark it over before archiving."
                 );
             }
             bail!("cannot archive a live session; stop it first");
         }
+        // Its copilots go first, so that this session is the last one out of
+        // the directory they shared and is the one to reclaim it.
+        self.archive_copilots_of(id);
         self.discard_instance(id, force)?;
         self.db
             .update_status(id, SessionStatus::Archived, s.exit_code, now_millis())?;

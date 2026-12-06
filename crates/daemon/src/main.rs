@@ -3,8 +3,12 @@ mod auth;
 mod backend;
 mod config;
 mod conflict_resolve;
+mod copilot;
 mod db;
 mod domain;
+mod forum;
+mod forum_cli;
+mod host_boot;
 mod plugins;
 mod session_manager;
 mod source_control;
@@ -38,6 +42,7 @@ async fn main() -> Result<()> {
     // Subcommands run without the tracing subscriber so stdout stays clean.
     match std::env::args().nth(1).as_deref() {
         Some("token") | Some("enrollment-token") => return print_enrollment_token(),
+        Some("forum") => std::process::exit(forum_cli::run(std::env::args().skip(2).collect())),
         Some("help") | Some("--help") | Some("-h") => {
             print_help();
             return Ok(());
@@ -162,6 +167,13 @@ async fn main() -> Result<()> {
         .await
         .with_context(|| format!("binding {}", config.bind))?;
     tracing::info!("listening on http://{}", config.bind);
+    match agent_api(&listener) {
+        Ok(api) => {
+            tracing::info!(url = %api.url, "agents reach the workspace forum at this address");
+            manager.set_agent_api(api);
+        }
+        Err(e) => tracing::warn!("sessions will start without the workspace forum: {e:#}"),
+    }
 
     // Only now reconcile the sessions a previous run left live: adopt survivors
     // from the holder, or mark them failed/indeterminate. (Native marks them
@@ -171,6 +183,7 @@ async fn main() -> Result<()> {
     // supervisor's health check timed out on a daemon that was fine. Requests
     // that need a live session wait for the pass (see `api::READY_WAIT`).
     manager.spawn_startup_reconcile();
+    manager.spawn_copilot_coordinator();
 
     // Connect-info exposes the peer address so auth can trust loopback. The
     // primary listener stamps `Primary`, so genuine loopback here is trusted.
@@ -196,6 +209,24 @@ async fn main() -> Result<()> {
         handle.abort();
     }
     Ok(())
+}
+
+/// How a session's own processes reach this daemon: the primary listener's
+/// port, on loopback when it listens on every address (`0.0.0.0` / `::`), and
+/// this executable for the forum CLI.
+fn agent_api(listener: &tokio::net::TcpListener) -> Result<session_manager::AgentApi> {
+    let mut addr = listener.local_addr().context("reading the listener address")?;
+    if addr.ip().is_unspecified() {
+        addr.set_ip(match addr {
+            SocketAddr::V4(_) => std::net::Ipv4Addr::LOCALHOST.into(),
+            SocketAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
+        });
+    }
+    let cli = std::env::current_exe().context("locating this executable")?;
+    Ok(session_manager::AgentApi {
+        url: format!("http://{addr}"),
+        cli,
+    })
 }
 
 /// If `ASM_RELAY_URL` + `ASM_RELAY_KEY` are set, bind a loopback tunnel listener
@@ -527,6 +558,7 @@ fn print_help() {
     println!("USAGE:");
     println!("  asm-daemon           run the daemon");
     println!("  asm-daemon token     print this host's enrollment token");
+    println!("  asm-daemon forum     the workspace forum, from inside a session (see `forum help`)");
     println!("  asm-daemon help      show this help\n");
     println!("ENV: ASM_BIND, ASM_DATA_DIR, ASM_CONFIG_DIR, ASM_RUNTIME_DIR, ASM_STATIC_DIR, ASM_LOG");
 }
