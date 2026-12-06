@@ -599,10 +599,11 @@ export function RightPanel({ target, session, preparePrompt }: Props) {
 
         <Field label={t("rightPanel.fieldAgent")} value={session.agent_plugin_id} />
         <Field label={t("rightPanel.fieldStatus")} value={statusLabel(session.status)} />
-        <Field
+        {/* Keyed by session so every session's command starts folded again. */}
+        <FoldedField
+          key={session.id}
           label={t("rightPanel.fieldCommand")}
           value={[session.command, ...session.args].join(" ")}
-          mono
         />
         <Field label={t("rightPanel.fieldDirectory")} value={session.working_directory} mono />
         {/* Sits directly under the path it writes into, so "where does this go?"
@@ -1491,5 +1492,24 @@ function Field({ label, value, mono }: { label: string; value: string; mono?: bo
       <div className="field-label">{label}</div>
       <div className={"field-value" + (mono ? " mono" : "")}>{value}</div>
     </div>
+  );
+}
+
+/** A monospace field that starts folded to a one-line preview. The launch
+ *  command can carry a whole appended system prompt, which would otherwise
+ *  push everything below it off the panel. The full text sits outside the
+ *  <summary>, so it can be selected without folding it again. */
+function FoldedField({ label, value }: { label: string; value: string }) {
+  return (
+    <details className="field folded-field">
+      <summary>
+        <span className="field-label">
+          <span className="chevron" aria-hidden="true" />
+          {label}
+        </span>
+        <span className="field-value mono folded-field-preview">{value}</span>
+      </summary>
+      <div className="field-value mono folded-field-full">{value}</div>
+    </details>
   );
 }

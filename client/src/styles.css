@@ -1515,6 +1515,45 @@ body.col-resizing iframe {
 .field-value {
   word-break: break-word;
 }
+/* Folded field (the launch command): the summary is the label plus a one-line
+   preview; opening it swaps the preview for the full, wrapped text. */
+.folded-field summary {
+  display: block;
+  list-style: none;
+  cursor: pointer;
+  user-select: none;
+}
+.folded-field summary::-webkit-details-marker {
+  display: none;
+}
+.folded-field summary:hover .field-label {
+  color: var(--text);
+}
+.folded-field .chevron {
+  display: inline-block;
+  width: 10px;
+}
+.folded-field .chevron::before {
+  content: "▸";
+}
+.folded-field[open] .chevron::before {
+  content: "▾";
+}
+.folded-field-preview {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--dim);
+}
+.folded-field[open] .folded-field-preview {
+  display: none;
+}
+.folded-field-full {
+  max-height: 40vh;
+  overflow: auto;
+  white-space: pre-wrap;
+}
 .section-title {
   margin: 16px 0 8px;
   color: var(--accent);
