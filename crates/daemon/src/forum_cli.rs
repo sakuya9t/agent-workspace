@@ -55,7 +55,7 @@ pub fn run(args: Vec<String>) -> i32 {
         return 0;
     };
     let rest: Vec<String> = args.collect();
-    if matches!(cmd.as_str(), "help" | "-h" | "--help") {
+    if matches!(cmd.as_str(), "help" | "-h" | "--help") || asks_for_help(&rest) {
         println!("{USAGE}");
         return 0;
     }
@@ -511,6 +511,25 @@ fn post_text(p: &Value, me: &str) -> String {
     )
 }
 
+/// `forum post --help` and the like. The note in an agent's system prompt
+/// leaves command syntax to this help, so an agent is likely to ask for it
+/// after the command. A flag's value (`--body --help`) and text after `--`
+/// are not requests for help.
+fn asks_for_help(args: &[String]) -> bool {
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--" => return false,
+            "--help" | "-h" => return true,
+            flag if flag.starts_with("--") && !flag.contains('=') => {
+                it.next();
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// `--name value` / `--name=value` flags among positionals.
 struct Flags {
     values: Vec<(String, String)>,
@@ -673,6 +692,16 @@ mod tests {
             .ok()
             .unwrap();
         assert_eq!(f.positional, ["3", "--kind", "is text"]);
+    }
+
+    #[test]
+    fn help_after_a_command_is_help_but_not_as_text() {
+        assert!(asks_for_help(&args(&["--help"])));
+        assert!(asks_for_help(&args(&["--kind", "question", "-h"])));
+        assert!(asks_for_help(&args(&["3", "--kind=answer", "--help"])));
+        assert!(!asks_for_help(&args(&["3", "--body", "--help"])), "a flag's value");
+        assert!(!asks_for_help(&args(&["3", "--", "--help"])), "text after --");
+        assert!(!asks_for_help(&args(&["3", "--body", "see the --help output"])));
     }
 
     #[test]

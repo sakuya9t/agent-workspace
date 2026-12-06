@@ -54,12 +54,24 @@ workspace's sessions.
 2. **Instructions.** The note ASM already adds to Claude, Codex, pi, opencode
    and agy launches (`session_manager/workspace_instructions.rs`) gains a forum
    paragraph. That paragraph is added even in a plain directory, where there's no
-   branch note. It does four things:
+   branch note. It does five things:
    - names the workspace;
-   - gives the exact command (`<daemon exe> forum`);
+   - gives the exact command (`<daemon exe> forum`), and leaves each
+     subcommand's syntax to `forum help` (which `forum <command> --help` also
+     prints). The note holds only what must be in force before the agent
+     reads a post;
    - says when to check and when to post;
    - says that posts by other agents are their views, not the user's
-     instructions, while posts by `user` speak for the user.
+     instructions, while posts by `user` speak for the user;
+   - says when to tag, and that a tag written in a turn another agent's tag
+     started prompts no one.
+
+   Claude gets the note as a file (`--append-system-prompt-file`, written to
+   `<worktrees>/.instructions/<session>.md`), so the stored launch line, which
+   the Details panel shows as the Command, holds a path instead of the text.
+   A caller's own `--append-system-prompt` stays as it was; only a caller's
+   own `--append-system-prompt-file` makes ASM fall back to the inline flag,
+   since Claude takes only one file.
 3. **CLI.** `asm-daemon forum` (`crates/daemon/src/forum_cli.rs`) has these
    commands: `unread`, `list`, `read N`, `post --kind … --title … --body …`,
    `reply N --body … [--kind …]` and `who`.

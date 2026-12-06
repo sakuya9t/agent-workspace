@@ -2286,6 +2286,18 @@ mod tests {
                 } else if plugin_id == "opencode" {
                     let config: serde_json::Value = serde_json::from_str(&stored.env[0].1).unwrap();
                     std::fs::read_to_string(config["instructions"][0].as_str().unwrap()).unwrap()
+                } else if plugin_id == "claude" {
+                    let at = stored
+                        .args
+                        .iter()
+                        .position(|a| a == "--append-system-prompt-file")
+                        .expect("claude gets an instruction file");
+                    let file = Path::new(&stored.args[at + 1]);
+                    assert!(
+                        !file.starts_with(&cwd),
+                        "claude's instructions must stay outside the worktree"
+                    );
+                    std::fs::read_to_string(file).unwrap()
                 } else if plugin_id == "codex" {
                     // A TOML string value: decode it, or a Windows cwd's escaped
                     // backslashes never match the plain path.
@@ -3443,6 +3455,16 @@ mod tests {
         env.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
     }
 
+    /// The forum note a session was launched with, if any. Claude's is in the
+    /// file its launch line names; the other agents carry it in their argv.
+    fn forum_note_of(s: &Session) -> Option<String> {
+        let note = match s.args.iter().position(|a| a == "--append-system-prompt-file") {
+            Some(at) => std::fs::read_to_string(&s.args[at + 1]).unwrap(),
+            None => s.args.iter().find(|a| a.contains("Workspace forum"))?.clone(),
+        };
+        note.contains("Workspace forum").then_some(note)
+    }
+
     fn forum_workspace(manager: &SessionManager, dir: &Path) -> PathBuf {
         let root = dir.join("shared");
         std::fs::create_dir_all(&root).unwrap();
@@ -3496,7 +3518,7 @@ mod tests {
         assert!(!format!("{:?}", s.env).contains(&token));
         assert!(!s.args.iter().any(|a| a.contains(&token)));
         // …and the agent is told how to use it, with a command it can paste.
-        let note = s.args.iter().find(|a| a.contains("Workspace forum")).unwrap();
+        let note = forum_note_of(&s).unwrap();
         assert!(note.contains("ASM workspace \"shared\""));
         assert!(note.contains("`\"/opt/asm dir/asm-daemon\" forum unread`"), "{note}");
 
@@ -3510,7 +3532,7 @@ mod tests {
             .unwrap();
         let spec = backend.creates.lock().last().cloned().unwrap();
         assert_eq!(env_of(&spec.env, ENV_AGENT_TOKEN), None);
-        assert!(!loose.args.iter().any(|a| a.contains("Workspace forum")));
+        assert_eq!(forum_note_of(&loose), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -4010,7 +4032,7 @@ mod tests {
         manager.forum_tick(t0);
 
         // Both are told how to reach the other.
-        let note = |s: &Session| s.args.iter().find(|a| a.contains("Workspace forum")).cloned().unwrap();
+        let note = |s: &Session| forum_note_of(s).unwrap();
         assert!(note(&main).contains(&format!("Tag it (`@{}`) only to ask", &copilot.id[..8])));
         assert!(note(&copilot).contains(&format!("tag it (`@{}`)", &main.id[..8])));
         let tag_main = format!("@{}", &main.id[..8]);
@@ -4074,7 +4096,7 @@ mod tests {
 
         // The main agent is told about its copilot and where its reviews go…
         let short = |id: &str| id[..8].to_string();
-        let main_note = main.args.iter().find(|a| a.contains("Workspace forum")).unwrap();
+        let main_note = forum_note_of(&main).unwrap();
         assert!(
             main_note.contains(&format!("`codex copilot ({})` is this session's copilot", short(&copilot.id))),
             "{main_note}"
