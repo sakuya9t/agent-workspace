@@ -285,6 +285,25 @@ Terminal screen.
   it likes, so neither model can say where "the end" is. The counter stays 0 and
   the pill never appears — better than appearing and lying.
 
+  **The app's scroll outlives the client** (fixed 2026-12-05). Claude keeps its
+  scroll position when the client that scrolled it detaches. The counter lived
+  in one socket and was zeroed on every open and reconnect. So a session left
+  scrolled back, on this device or another, opened mid-history with no pill,
+  and the pill then went back only to where the view had opened. Every report
+  reaches the app through the daemon, whichever client sent it, so the daemon
+  now keeps the count (`session_manager/wheel.rs`: SGR and X10 wheel reports,
+  never below 0). With `?wheel=true` on the stream URL it follows the attach
+  snapshot with a `{"t":"wheel","up":N}` text frame. The client applies it once
+  the snapshot is parsed, and only while the app holds mouse reporting:
+  - **opening** the session hands the app back all N, so it shows the latest
+    output, as a terminal-owned scrollback already does;
+  - after a **reconnect** the user may be reading back, so their place is kept
+    and N becomes the pill's count.
+
+  The daemon's count goes stale in the same harmless way as the client's.
+  `scripts/term-jump-test.mjs` part C covers reopening, another client's
+  scroll, and a reconnect.
+
   Phone-only, and a deliberate parity break in mobile's favor (the desktop has a
   wheel and a scrollbar). Live sessions *and* read-only replays, so it sits in the
   terminal body rather than the key bar, which ended sessions don't get.

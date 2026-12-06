@@ -394,11 +394,15 @@ export function TerminalView({
 
     const connect = () => {
       if (!mounted) return;
+      // Whether this attach is the user opening the session, or a later one (a
+      // reconnect, Clear history's re-attach) under a view already on screen.
+      const opening = !hasPainted;
       // The replay budget is read per connect, so a changed limit takes effect
       // on the next attach without rebuilding the terminal.
       const socket = new WebSocket(
         streamUrl(target, sessionId, {
           replayBytes: replayBytes(useTerminalPrefs.getState().historyChars),
+          wheel: live,
         }),
       );
       socket.binaryType = "arraybuffer";
@@ -412,14 +416,20 @@ export function TerminalView({
         // none), so leave the normal buffer's history alone while a TUI owns
         // the screen.
         if (term.buffer.active.type === "normal") term.clear();
-        // The snapshot repaints the app's CURRENT window, so whatever scroll the
-        // old socket's reports left it holding is not ours to give back.
-        wheelUp = 0;
+        // The wheel-up count is NOT reset here: the app keeps its scroll across
+        // attaches. The daemon's wheel frame (below) replaces it with the count
+        // from every client; from a daemon too old to send one, the count this
+        // view kept is still the best guess.
         scheduleScrollCheck();
         safeFit(fit);
         sendResize();
       };
       socket.onmessage = (ev) => {
+        // On a live socket output is always binary, so text is a control frame.
+        if (live && typeof ev.data === "string" && ev.data.startsWith('{"t":')) {
+          onControl(socket, ev.data, opening);
+          return;
+        }
         hasPainted = true;
         setStreamState("ready");
         if (typeof ev.data === "string") term.write(ev.data);
@@ -1106,6 +1116,34 @@ export function TerminalView({
       }
       wheelUp = 0;
       scheduleScrollCheck();
+    };
+
+    // How far back the app is scrolled, from the daemon, which counts the
+    // reports every client sent it. It follows the attach snapshot, and is
+    // applied once that has been parsed (an empty write's callback runs after
+    // it): the snapshot sets the mouse mode, and only with one does a wheel
+    // reach the app at all. Without one the count is about some earlier app and
+    // means nothing now.
+    //
+    // Opening the session takes the app back to its live tail, as a fresh
+    // terminal-owned scrollback already opens at its bottom. Otherwise, after a
+    // reconnect the user may be reading back, so their place is kept, and the
+    // pill knows how far its jump has to go.
+    const onControl = (socket: WebSocket, data: string, opening: boolean) => {
+      let msg: { t?: string; up?: unknown };
+      try {
+        msg = JSON.parse(data);
+      } catch {
+        return;
+      }
+      if (msg.t !== "wheel" || typeof msg.up !== "number") return;
+      const up = Math.max(0, Math.floor(msg.up));
+      term.write("", () => {
+        if (!mounted || ws !== socket) return;
+        wheelUp = term.modes.mouseTrackingMode === "none" ? 0 : up;
+        if (opening && wheelUp > 0) scrollToEnd();
+        else scheduleScrollCheck();
+      });
     };
 
     // The only place the app's scroll offset is observable: the reports leaving

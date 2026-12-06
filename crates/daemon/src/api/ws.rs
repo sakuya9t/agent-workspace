@@ -8,7 +8,7 @@ use axum::extract::{Path, Query, State};
 use axum::response::Response;
 use futures::{SinkExt, StreamExt};
 use parking_lot::Mutex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::Notify;
@@ -130,14 +130,33 @@ enum ClientMsg {
     Resize { rows: u16, cols: u16 },
 }
 
+/// Control messages to a client that asked for them in its [`StreamQuery`]. On
+/// a live socket terminal output is always a binary frame, so a text frame is
+/// one of these. A client that doesn't ask gets none, so an older client never
+/// writes one into its terminal as text.
+#[derive(Debug, Serialize)]
+#[serde(tag = "t")]
+enum ServerMsg {
+    /// Sent once, right after the attach snapshot: how many wheel-up reports
+    /// the app is holding, from any client (see
+    /// [`crate::session_manager::SessionManager::wheel_owed`]). The client
+    /// needs it because a TUI that owns its scroll keeps that position across
+    /// attaches, while the screen gives no sign of it.
+    #[serde(rename = "wheel")]
+    Wheel { up: u32 },
+}
+
 /// Stream-socket query. `replay` is the client's terminal-history budget in
 /// bytes — how much raw history the attach snapshot (live) or the history
 /// frame (ended) may carry. Clamped by [`crate::backend::replay_budget`]; absent
-/// means the whole in-memory ring. Unknown params (`access_token`,
-/// `relay_key`) are ignored here — auth reads them on its own.
+/// means the whole in-memory ring. `wheel=true` asks for [`ServerMsg::Wheel`]
+/// after the snapshot. Unknown params (`access_token`, `relay_key`) are ignored
+/// here — auth reads them on its own.
 #[derive(Debug, Default, Deserialize)]
 pub struct StreamQuery {
     replay: Option<usize>,
+    #[serde(default)]
+    wheel: bool,
 }
 
 pub async fn stream(
@@ -147,12 +166,12 @@ pub async fn stream(
     State(state): State<AppState>,
 ) -> Response {
     let budget = crate::backend::replay_budget(q.replay);
-    ws.on_upgrade(move |socket| handle(socket, id, state, budget))
+    ws.on_upgrade(move |socket| handle(socket, id, state, budget, q.wheel))
 }
 
-async fn handle(socket: WebSocket, id: String, state: AppState, budget: usize) {
+async fn handle(socket: WebSocket, id: String, state: AppState, budget: usize, wheel: bool) {
     match state.manager.live_handle(&id) {
-        Some(handle) => handle_live(socket, id, state, handle, budget).await,
+        Some(handle) => handle_live(socket, id, state, handle, budget, wheel).await,
         None => handle_history(socket, id, state, budget).await,
     }
 }
@@ -166,6 +185,7 @@ async fn handle_live(
     state: AppState,
     handle: Arc<dyn crate::backend::BackendSession>,
     budget: usize,
+    wheel: bool,
 ) {
     // Acknowledge attention as soon as a client actually attaches.
     let _ = state.manager.acknowledge_attention(&id);
@@ -200,12 +220,22 @@ async fn handle_live(
     let start = Instant::now();
     let last_seen = Arc::new(AtomicU64::new(0));
 
-    // Prime the client with the current terminal screen (ANSI repaint).
-    if sender
-        .send(Message::Binary(snapshot.repaint.to_vec()))
-        .await
-        .is_err()
-    {
+    // Prime the client with the current terminal screen (ANSI repaint), then,
+    // if it asked, with how far back the app on that screen is scrolled. Both go
+    // before any live output, so the client acts on the screen it was shown.
+    let primed = async {
+        sender
+            .send(Message::Binary(snapshot.repaint.to_vec()))
+            .await?;
+        if wheel {
+            let up = state.manager.wheel_owed(&id);
+            let msg = serde_json::to_string(&ServerMsg::Wheel { up }).unwrap_or_default();
+            sender.send(Message::Text(msg)).await?;
+        }
+        Ok::<_, axum::Error>(())
+    }
+    .await;
+    if primed.is_err() {
         state.attachments.release(&id, conn_id);
         tracing::debug!(
             session = %id,

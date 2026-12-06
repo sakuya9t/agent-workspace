@@ -1170,8 +1170,16 @@ function wsUrl(t: Target, path: string, extra: string[] = []): string {
  * (terminalPrefs.ts): how much raw history the attach snapshot, or an ended
  * session's history frame, may carry. The daemon clamps it.
  */
-export function streamUrl(t: Target, id: string, opts: { replayBytes?: number } = {}): string {
+/** `wheel` asks the daemon to follow the attach snapshot with a
+ *  `{"t":"wheel","up":N}` text frame: how far back the session's app is
+ *  scrolled (see TerminalView). A daemon that predates it ignores the param. */
+export function streamUrl(
+  t: Target,
+  id: string,
+  opts: { replayBytes?: number; wheel?: boolean } = {},
+): string {
   const extra = opts.replayBytes ? [`replay=${Math.floor(opts.replayBytes)}`] : [];
+  if (opts.wheel) extra.push("wheel=true");
   return wsUrl(t, `/api/sessions/${id}/stream`, extra);
 }
 

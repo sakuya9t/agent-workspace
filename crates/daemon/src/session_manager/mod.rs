@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -48,6 +48,7 @@ mod fork;
 mod forum_prompt;
 mod monitor;
 mod resume;
+mod wheel;
 mod workspace_instructions;
 mod workspaces;
 
@@ -192,6 +193,9 @@ struct Interaction {
     /// [`crate::forum`] → Prompts). Cleared when the user submits a line,
     /// other than an answer to a decision prompt: then the user is driving.
     agent_started: AtomicBool,
+    /// Net wheel-up reports the app has been sent, from any client: how far a
+    /// TUI that owns its scroll is back from its live tail (see [`wheel`]).
+    wheel_up: AtomicU32,
 }
 
 /// Owns session lifecycle: plugin resolution, backend spawn, persistence, and
@@ -1199,6 +1203,17 @@ impl SessionManager {
         }
     }
 
+    /// How many wheel-up reports `id`'s app is holding: how far it has been
+    /// scrolled back from its live tail, by any client (see [`wheel`]). An
+    /// attaching client reads it, because the app keeps that position after the
+    /// client that scrolled it has gone. `0` for a session that isn't live.
+    pub fn wheel_owed(&self, id: &str) -> u32 {
+        self.interactions
+            .lock()
+            .get(id)
+            .map_or(0, |sig| sig.wheel_up.load(Ordering::Relaxed))
+    }
+
     /// Whether ASM started `id`'s current turn on another agent's behalf.
     pub(super) fn agent_started(&self, id: &str) -> bool {
         self.interactions
@@ -1210,6 +1225,13 @@ impl SessionManager {
     fn note_input(&self, id: &str, data: &[u8]) {
         if let Some(sig) = self.interactions.lock().get(id) {
             sig.last_input_ms.store(now_millis(), Ordering::Relaxed);
+            if data.contains(&0x1b) {
+                let _ = sig
+                    .wheel_up
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                        Some(wheel::apply(n, data))
+                    });
+            }
             if submits(data) {
                 sig.submitted.store(true, Ordering::Relaxed);
             }

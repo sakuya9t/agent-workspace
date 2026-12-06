@@ -366,6 +366,19 @@ pick it up**.
   `scripts/dictation-input-test.mjs` reproduces WebKit's sequence in Chrome
   (setSelectionRange over the last guess + `Input.insertText`) and checks the
   frames and the line the shell received.
+- **A session left scrolled back opened in the middle** (2026-12-05, daemon +
+  client): a claude session left scrolled back opened mid-history with no ↓
+  pill. The pill appeared once you scrolled further up, but then went back only
+  to where the view had opened. Claude keeps its scroll position after the
+  client that scrolled it is gone. The client counted wheel-UPs per socket and
+  zeroed the count on every open and reconnect. The daemon now counts the wheel
+  reports every client sends (`session_manager/wheel.rs`). With `?wheel=true`
+  it follows the attach snapshot with `{"t":"wheel","up":N}`, the first
+  server→client control frame (see RF-WSPROTO). Opening a session hands the app
+  back all N; a reconnect keeps the user's place and gives the pill N. Proofs:
+  7 Rust units (SGR and X10 reports, modifiers, the clamp at the tail, what
+  isn't a wheel), `scripts/term-jump-test.mjs` part C (reopen, another client's
+  scroll, reconnect; the pre-fix client fails it).
 - **Client polish, uncredited:** `97cfe0d`/`3dad62e` two-level connection dialog
   (Existing/Add × Daemon/Relay); `f7c7640` app icons + blocked-session favicon
   blink and `d291a4e` tab-title blink (`f7c7640` also shipped most of MOB-PWA —
@@ -669,6 +682,14 @@ consumed by the client **and** the e2e scripts. ~1 day now, while there are
 exactly two frame types; MOB-PUSH, MVP-RICH and V3 each need a
 server→client frame and would otherwise each invent one. Detail:
 refactoring-plan.md → §6.3.
+
+**2026-12-05:** the first server→client control frame now exists: a JSON text
+frame, `{"t":"wheel","up":N}`, sent once after the live attach snapshot
+(`ServerMsg` in `api/ws.rs`). It is opt-in (`?wheel=true` on the stream URL),
+so an older client never gets one and never writes it to the screen. On a live
+socket output is always binary, so `Terminal.tsx` takes any text frame there
+as control (`onControl`). It is a stopgap, not this row's contract. The contract
+should take the frame's `t` tag over, along with the opt-in.
 
 ### SEC-1 (decided) / SEC-2 — the security items
 
