@@ -1771,6 +1771,10 @@ body.col-resizing iframe {
   color: var(--text);
   background: var(--accent-2);
 }
+.clone-preview {
+  margin-top: 4px;
+  overflow-wrap: anywhere;
+}
 .register-box {
   border: 1px dashed var(--border);
   border-radius: 8px;

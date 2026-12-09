@@ -551,6 +551,7 @@ at registration; a mismatched client entry reads as unreachable.
 | GET | `/api/plugins` | list agent plugins + binary detection |
 | GET | `/api/workspaces` | list registered workspaces |
 | POST | `/api/workspaces` | register a workspace (`{name, root_path}`) |
+| POST | `/api/workspaces/clone` | `git clone` a remote into a new folder and register it (`{url, parent?, folder?, name?}`; empty `parent` = home, `folder` = the name git picks from the URL, `name` = the folder). Uses the host's own git credentials; never prompts |
 | POST | `/api/workspaces/:id/init-git` | guided `git init` for a plain folder |
 | GET | `/api/workspaces/:id/branches` | local branches + current HEAD (for the branch picker) |
 | GET | `/api/sessions` | list sessions |

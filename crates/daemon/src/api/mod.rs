@@ -68,6 +68,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/plugins", get(list_plugins))
         .route("/api/plugins/:id/models", get(list_plugin_models))
         .route("/api/workspaces", get(list_workspaces).post(add_workspace))
+        .route("/api/workspaces/clone", post(clone_workspace))
         .route("/api/workspaces/:id", delete(remove_workspace))
         .route("/api/workspaces/:id/init-git", post(init_workspace_git))
         .route(
@@ -343,6 +344,39 @@ async fn add_workspace(
     Json(body): Json<AddWorkspaceBody>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let w = state.manager.register_workspace(body.name, body.root_path)?;
+    Ok(Json(json!({ "workspace": w })))
+}
+
+#[derive(Debug, Deserialize)]
+struct CloneWorkspaceBody {
+    /// Anything `git clone` accepts: an https/ssh URL, `git@host:owner/repo`,
+    /// or a path on the host.
+    url: String,
+    /// Directory to create the clone in; empty means the daemon user's home.
+    #[serde(default)]
+    parent: String,
+    /// Name of the new folder; empty means the one git would pick from the URL.
+    #[serde(default)]
+    folder: String,
+    /// Workspace name; empty means the folder's name.
+    #[serde(default)]
+    name: String,
+}
+
+/// Clone a remote repository into a new folder on the daemon host and register
+/// the folder as a workspace. A clone can take a while, so it runs on a
+/// blocking thread; the request answers when the clone is done.
+async fn clone_workspace(
+    State(state): State<AppState>,
+    Json(body): Json<CloneWorkspaceBody>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let w = tokio::task::spawn_blocking(move || {
+        state
+            .manager
+            .clone_workspace(&body.url, &body.parent, &body.folder, &body.name)
+    })
+    .await
+    .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, format!("task join: {e}")))??;
     Ok(Json(json!({ "workspace": w })))
 }
 
@@ -1254,6 +1288,92 @@ mod tests {
             "127.0.0.1:12345".parse::<SocketAddr>().unwrap(),
         ));
         req
+    }
+
+    #[tokio::test]
+    async fn clone_workspace_clones_and_registers_the_folder() {
+        let (app, dir) = test_router();
+        let git = |cwd: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        // A remote with one commit, and an empty folder to clone into.
+        let seed = dir.join("seed");
+        std::fs::create_dir_all(&seed).unwrap();
+        git(&seed, &["init", "-b", "main"]);
+        std::fs::write(seed.join("README.md"), "hi\n").unwrap();
+        git(&seed, &["add", "."]);
+        git(&seed, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "seed"]);
+        let remote = dir.join("Remote Repo.git");
+        git(&dir, &["clone", "--bare", "seed", "Remote Repo.git"]);
+        let parent = dir.join("clones");
+        std::fs::create_dir_all(&parent).unwrap();
+        let url = remote.to_string_lossy().into_owned();
+
+        // Folder and name both default from the URL.
+        let res = app
+            .clone()
+            .oneshot(local(
+                "POST",
+                "/api/workspaces/clone",
+                Some(serde_json::json!({ "url": url, "parent": parent })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let ws = json(res).await["workspace"].clone();
+        let canonical_parent = crate::util::canonicalize(&parent).unwrap();
+        assert_eq!(ws["name"], "Remote Repo");
+        assert_eq!(ws["is_git"], true);
+        assert_eq!(
+            ws["root_path"],
+            canonical_parent.join("Remote Repo").to_string_lossy().as_ref()
+        );
+        assert!(canonical_parent.join("Remote Repo/README.md").is_file());
+
+        // A given folder and name win; the folder must not exist yet.
+        let res = app
+            .clone()
+            .oneshot(local(
+                "POST",
+                "/api/workspaces/clone",
+                Some(serde_json::json!({
+                    "url": url, "parent": parent, "folder": "second", "name": "My WS"
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let ws = json(res).await["workspace"].clone();
+        assert_eq!(ws["name"], "My WS");
+        assert!(canonical_parent.join("second/README.md").is_file());
+
+        let res = app
+            .clone()
+            .oneshot(local(
+                "POST",
+                "/api/workspaces/clone",
+                Some(serde_json::json!({ "url": url, "parent": parent, "folder": "second" })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert!(json(res).await["error"].as_str().unwrap().contains("already exists"));
+
+        // Both clones are registered; the refused one added nothing.
+        let res = app
+            .clone()
+            .oneshot(local("GET", "/api/workspaces", None))
+            .await
+            .unwrap();
+        assert_eq!(json(res).await["workspaces"].as_array().unwrap().len(), 2);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

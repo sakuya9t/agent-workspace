@@ -103,6 +103,20 @@ pick it up**.
 
 ## Already done (context, do not re-plan)
 
+- **Clone a remote into a new workspace (2026-12-08).** The new-workspace
+  dialog has an *Existing folder / Clone from remote* switch. Clone takes a
+  repository URL (https, ssh, `git@host:owner/repo`, or a host path), a parent
+  directory (Browse, or empty for home) and a folder name that defaults to the
+  one git would pick; the daemon creates the folder with `git clone`, then
+  registers it like any workspace (`POST /api/workspaces/clone`). The clone uses
+  the host's own credentials through the shared `GIT_TERMINAL_PROMPT=0` builder,
+  so a remote that wants a password fails with git's message instead of
+  hanging; a failed clone leaves no folder and no workspace; an empty remote
+  gets the same bootstrap commit as init-git so sessions can start. The request
+  is synchronous (no progress, no cancel). Proofs: 5 Rust tests
+  (`workspace::tests::*clone*`, `repo_dir_name_follows_git_clone`, the route
+  test in `api/mod.rs`) and `scripts/clone-workspace-test.mjs` (28 API +
+  headless-Chrome checks, in CI).
 - **Agent Deck (2026-07-22).** `/deck` is a phone/Stream Deck-shaped,
   button-first surface for live working/blocked sessions and provider-neutral
   approval choices. `GET /api/sessions/:id/deck` parses the current screen;
@@ -729,7 +743,10 @@ divergent notions of allowed root — `fs::list` enforces none;
 check is **skipped entirely when no workspace is registered** and rides on
 `canonical()`'s fall-back-to-raw-path on error, so `..` segments survive
 into a textual `starts_with`. Plan SEC-2 as one new `allowed_roots` module
-consumed by all three call sites, not a patch. Detail:
+consumed by all three call sites, not a patch. A fourth caller arrived
+2026-12-08: `clone_workspace` writes a new folder under its `parent` before it
+reaches `register_workspace`, so SEC-2 must check `parent` ahead of the clone
+(as it must `/api/fs/mkdir`'s), not only the registered root. Detail:
 refactoring-plan.md → §6.6.
 
 ### V0–V3 — browser VS Code over the relay (P2)

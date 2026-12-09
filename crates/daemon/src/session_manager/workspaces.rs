@@ -237,6 +237,38 @@ impl SessionManager {
         Ok(w)
     }
 
+    /// Clone a remote repository into a new folder on this host and register
+    /// the folder as a workspace. Empty `parent` means the daemon user's home,
+    /// empty `folder` the name `git clone` would pick from the URL, and empty
+    /// `name` the folder's name. Network-bound: call it off the async runtime.
+    pub fn clone_workspace(
+        &self,
+        url: &str,
+        parent: &str,
+        folder: &str,
+        name: &str,
+    ) -> Result<Workspace> {
+        let parent = match parent.trim() {
+            "" => crate::util::home_dir()
+                .ok_or_else(|| anyhow!("no home directory; choose where to clone"))?,
+            p => PathBuf::from(p),
+        };
+        let parent = crate::util::canonicalize(&parent)
+            .map_err(|e| anyhow!("cannot resolve {}: {e}", parent.display()))?;
+        let folder = match folder.trim() {
+            "" => workspace::repo_dir_name(url).ok_or_else(|| {
+                anyhow!("cannot tell a folder name from the URL; give one")
+            })?,
+            f => f.to_string(),
+        };
+        let dest = workspace::clone_repo(&parent, url, &folder)?;
+        let name = match name.trim() {
+            "" => folder,
+            n => n.to_string(),
+        };
+        self.register_workspace(name, dest.to_string_lossy().into_owned())
+    }
+
     pub fn list_workspaces(&self) -> Result<Vec<Workspace>> {
         self.db.list_workspaces()
     }

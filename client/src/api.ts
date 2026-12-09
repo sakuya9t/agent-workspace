@@ -889,6 +889,20 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ name, root_path }),
     }).then((r) => r.workspace),
+  /**
+   * Clone a remote repository into a new folder on the daemon host and register
+   * it as a workspace. Empty `parent` means the daemon user's home, empty
+   * `folder` the name git picks from the URL, empty `name` the folder's name.
+   * Answers when the clone has finished.
+   */
+  cloneWorkspace: (
+    t: Target,
+    body: { url: string; parent: string; folder: string; name: string },
+  ) =>
+    req<{ workspace: Workspace }>(t, "/api/workspaces/clone", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }).then((r) => r.workspace),
   removeWorkspace: (t: Target, id: string) =>
     req<{ ok: boolean }>(t, `/api/workspaces/${id}`, { method: "DELETE" }),
   cleanupWorktrees: (t: Target, id: string, force: boolean) =>

@@ -101,6 +101,11 @@ jobs:
           CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}
         run: node scripts/config-ui-test.mjs
 
+      - name: Test cloning a remote into a new workspace
+        env:
+          CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}
+        run: node scripts/clone-workspace-test.mjs
+
   # Native Windows: ConPTY sessions, the named-pipe holder transport, and the
   # service scripts under Git Bash (preinstalled on the runner, as is Chrome).
   test-windows:

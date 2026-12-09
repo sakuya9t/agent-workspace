@@ -1726,7 +1726,7 @@ pub(crate) fn git(cwd: &Path, args: &[&str]) -> Result<String> {
 /// Run git and return the raw `Output` (both streams, exit status) without
 /// treating a non-zero exit as an error. Used by pull/rebase, which want git's
 /// message on both success and failure and decide how to react themselves.
-fn git_output(cwd: &Path, args: &[&str]) -> Result<std::process::Output> {
+pub(crate) fn git_output(cwd: &Path, args: &[&str]) -> Result<std::process::Output> {
     git_command(cwd, args)
         .output()
         .map_err(|e| anyhow!("failed to run git: {e}"))

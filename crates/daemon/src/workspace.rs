@@ -4,12 +4,12 @@
 //! worktree (separate working directory + index) on an app-managed branch, so
 //! they never share one writable working tree.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{anyhow, bail, Result};
 
-use crate::source_control::{current_branch, git};
+use crate::source_control::{current_branch, git, git_output};
 
 pub fn is_git_repo(root: &Path) -> bool {
     matches!(
@@ -32,6 +32,81 @@ pub fn init_repo(root: &Path) -> Result<()> {
         bootstrap_initial_commit(root)?;
     }
     Ok(())
+}
+
+/// The folder name `git clone` would choose for `url`: its last path component
+/// without a trailing `.git`. Covers URLs (`https://host/owner/repo.git`),
+/// scp-like remotes (`git@host:owner/repo.git`) and local paths. `None` when
+/// nothing usable is left, so the caller has to be given a name.
+pub fn repo_dir_name(url: &str) -> Option<String> {
+    let url = url.trim().trim_end_matches(['/', '\\']);
+    let url = url.strip_suffix(".git").unwrap_or(url);
+    let last = url
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\', ':'])
+        .next()?;
+    valid_folder_name(last).then(|| last.to_string())
+}
+
+/// A single path component that names a new folder: not empty, not `.`/`..`,
+/// no separators.
+fn valid_folder_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0'])
+}
+
+/// Clone `url` into a new folder `name` inside `parent` and return its path.
+///
+/// The folder must not exist yet: `git clone` creates it, and removes it again
+/// when the clone fails, so a failed clone leaves nothing behind. Credentials
+/// come from what the host already has (an SSH key, a credential helper, or a
+/// token in the URL); the shared git builder disables the terminal prompt, so a
+/// remote that wants a password fails with git's message instead of hanging.
+///
+/// An empty remote clones to an unborn HEAD, on which no worktree can be made;
+/// it gets the same empty initial commit as [`init_repo`], so sessions can
+/// start in it.
+pub fn clone_repo(parent: &Path, url: &str, name: &str) -> Result<PathBuf> {
+    let url = url.trim();
+    if url.is_empty() {
+        bail!("repository URL is empty");
+    }
+    if !valid_folder_name(name) {
+        bail!("invalid folder name: {name}");
+    }
+    if !parent.is_dir() {
+        bail!("not a directory: {}", parent.display());
+    }
+    let dest = parent.join(name);
+    if dest.exists() {
+        bail!("already exists: {}", dest.display());
+    }
+    // `--` so a URL that starts with `-` can't be read as an option.
+    let out = git_output(parent, &["clone", "--", url, name])?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        // Drop git's progress chatter, keep what went wrong.
+        let msg = stderr
+            .lines()
+            .filter(|l| !l.starts_with("Cloning into"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let hint = if msg.contains("terminal prompts disabled") {
+            " (the remote asked for a password, which the daemon can't type: \
+             use a remote this host can already reach, e.g. over an SSH key or \
+             a git credential helper)"
+        } else {
+            ""
+        };
+        bail!("git clone failed: {}{hint}", msg.trim());
+    }
+    if !head_exists(&dest) {
+        if let Err(e) = bootstrap_initial_commit(&dest) {
+            // Leave nothing half-made behind, so trying again is possible.
+            let _ = std::fs::remove_dir_all(&dest);
+            return Err(e);
+        }
+    }
+    Ok(dest)
 }
 
 /// Whether HEAD resolves to a commit (false in a freshly-init'd repo whose
@@ -407,6 +482,109 @@ mod tests {
         assert!(status.contains("?? existing.txt"), "{status}");
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn repo_dir_name_follows_git_clone() {
+        let cases = [
+            ("https://github.com/owner/repo.git", Some("repo")),
+            ("https://github.com/owner/repo", Some("repo")),
+            ("https://github.com/owner/repo/", Some("repo")),
+            ("https://github.com/owner/repo.git/", Some("repo")),
+            ("  git@github.com:owner/repo.git  ", Some("repo")),
+            ("git@host:repo.git", Some("repo")),
+            ("ssh://git@host:2222/owner/my.repo.git", Some("my.repo")),
+            ("/srv/git/project.git", Some("project")),
+            ("/srv/git/project/.git", Some("project")),
+            ("", None),
+            ("/", None),
+            ("..", None),
+        ];
+        for (url, want) in cases {
+            assert_eq!(repo_dir_name(url).as_deref(), want, "{url:?}");
+        }
+    }
+
+    fn bare_remote(label: &str, with_commit: bool) -> PathBuf {
+        let base = std::env::temp_dir().join(format!("asm-{label}-{}", uuid::Uuid::new_v4()));
+        let bare = base.join("remote.git");
+        fs::create_dir_all(&bare).unwrap();
+        git(&bare, &["init", "--bare", "-b", "main"]).unwrap();
+        if with_commit {
+            let seed = base.join("seed");
+            fs::create_dir_all(&seed).unwrap();
+            git(&seed, &["init", "-b", "main"]).unwrap();
+            fs::write(seed.join("README.md"), "hello\n").unwrap();
+            git(&seed, &["add", "README.md"]).unwrap();
+            git(
+                &seed,
+                &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "seed"],
+            )
+            .unwrap();
+            git(&seed, &["push", bare.to_str().unwrap(), "main"]).unwrap();
+        }
+        bare
+    }
+
+    #[test]
+    fn clone_repo_creates_the_folder_with_the_remote_checked_out() {
+        let bare = bare_remote("clone", true);
+        let parent = bare.parent().unwrap().join("dest");
+        fs::create_dir_all(&parent).unwrap();
+
+        let dest = clone_repo(&parent, bare.to_str().unwrap(), "proj").unwrap();
+        assert_eq!(dest, parent.join("proj"));
+        assert_eq!(fs::read_to_string(dest.join("README.md")).unwrap(), "hello\n");
+        assert!(is_git_repo(&dest));
+        assert_eq!(current_branch(&dest).as_deref(), Some("main"));
+        let origin = git(&dest, &["remote", "get-url", "origin"]).unwrap();
+        assert_eq!(origin.trim(), bare.to_str().unwrap());
+
+        // A second clone into the same folder is refused before git runs.
+        let err = clone_repo(&parent, bare.to_str().unwrap(), "proj").unwrap_err();
+        assert!(err.to_string().contains("already exists"), "{err}");
+
+        fs::remove_dir_all(bare.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn clone_repo_gives_an_empty_remote_a_branch() {
+        let bare = bare_remote("clone-empty", false);
+        let parent = bare.parent().unwrap().to_path_buf();
+
+        let dest = clone_repo(&parent, bare.to_str().unwrap(), "empty").unwrap();
+        // Without the bootstrap commit HEAD would be unborn and no session
+        // worktree could be created in the workspace.
+        assert!(head_exists(&dest));
+
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn clone_repo_leaves_nothing_behind_when_git_fails() {
+        let parent = std::env::temp_dir().join(format!("asm-clone-fail-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&parent).unwrap();
+
+        let missing = parent.join("no-such-remote.git");
+        let err = clone_repo(&parent, missing.to_str().unwrap(), "proj").unwrap_err();
+        assert!(err.to_string().starts_with("git clone failed:"), "{err}");
+        assert!(!err.to_string().contains("Cloning into"), "{err}");
+        assert!(!parent.join("proj").exists());
+
+        // Input checks run before git: a dash-led URL can't become an option.
+        for (url, name, needle) in [
+            ("  ", "proj", "URL is empty"),
+            ("x", "a/b", "invalid folder name"),
+            ("x", "..", "invalid folder name"),
+        ] {
+            let err = clone_repo(&parent, url, name).unwrap_err().to_string();
+            assert!(err.contains(needle), "{url:?} {name:?}: {err}");
+        }
+        let err = clone_repo(&parent, "--upload-pack=touch pwned", "proj").unwrap_err();
+        assert!(err.to_string().starts_with("git clone failed:"), "{err}");
+        assert!(!parent.join("pwned").exists());
+
+        fs::remove_dir_all(parent).unwrap();
     }
 
     #[test]
