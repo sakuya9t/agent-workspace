@@ -118,10 +118,13 @@ check("punctuation, Markdown and quoting around a path are dropped", () => {
 check("a :line[:col] location is tried as the file it points into", () => {
   const cols = 40;
   const cands = findPathCandidates([row("at src/main.rs:42:7 and Cargo.toml:3", cols)], [false], cols);
+  // The words-with-spaces spellings come after these (see below); a location
+  // only ever ends one, so `…:42:7 and Cargo.toml` is not among them.
   assert.deepEqual(pathsOf(cands), [
     ["src/main.rs:42:7", "src/main.rs"],
     // A bare name never has a colon in it, so only the stripped spelling.
     ["Cargo.toml"],
+    ["at src/main.rs:42:7", "at src/main.rs"],
   ]);
 });
 
@@ -155,6 +158,102 @@ check("URLs are left alone", () => {
   const cols = 60;
   const cands = findPathCandidates([row("see https://example.com/docs/a.png now", cols)], [false], cols);
   assert.deepEqual(pathsOf(cands), []);
+});
+
+// ── paths with spaces: what Claude Code printed in session 1eaa9c04 ─────────
+
+const spaced =
+  "/home/sakuya/.local/share/asm/worktrees/1eaa9c04-0dcb-4302-b627-462c32394d4c/reports/TTS landscape and Chinese dialects.md";
+
+/**
+ * Word-wrap `text` to `width` the way Ink's wrap-ansi does (`hard: true,
+ * trim: false`): break at spaces, leaving the space at the end of the row, and
+ * cut a word longer than a whole row at the row's end.
+ */
+function wrapLikeInk(text, width) {
+  const rows = [""];
+  const cur = () => rows[rows.length - 1];
+  text.split(" ").forEach((word, i) => {
+    if (i > 0) {
+      if (cur().length >= width) rows.push("");
+      rows[rows.length - 1] += " ";
+    }
+    if (word.length > width) {
+      const room = width - cur().length;
+      if (Math.floor((word.length - 1) / width) < 1 + Math.floor((word.length - room - 1) / width)) rows.push("");
+      for (const ch of word) {
+        if (cur().length >= width) rows.push("");
+        rows[rows.length - 1] += ch;
+      }
+      return;
+    }
+    if (cur().length + word.length > width && cur().length > 0) rows.push("");
+    rows[rows.length - 1] += word;
+  });
+  return rows;
+}
+
+/** Claude Code's reply text: two columns of indent, wrapped to the edge. */
+const claudeReply = (text, cols) => wrapLikeInk(text, cols - 2).map((r) => row("  " + r, cols));
+
+/** The single link `rows` get when only `real` exists, as [path, start, end]. */
+function onlyLink(rows, cols, real) {
+  const cands = findPathCandidates(rows, rows.map(() => false), cols);
+  const links = pickLinks(cands, cols, files(real));
+  assert.equal(links.length, 1, JSON.stringify(pathsOf(cands)));
+  return [links[0].path, links[0].candidate.start, links[0].candidate.end];
+}
+
+check("a path with spaces on one row is linked whole", () => {
+  const cols = 145;
+  const rows = [row("  Should I commit the report to docs/ so it isn't lost?", cols), row("", cols), row("  Report: " + spaced, cols)];
+  assert.deepEqual(onlyLink(rows, cols, spaced), [spaced, { x: 10, row: 2 }, { x: 10 + spaced.length - 1, row: 2 }]);
+});
+
+check("…and when the TUI wrapped it at one of its spaces", () => {
+  const cols = 127; // the session's width now
+  const rows = claudeReply("Report: " + spaced, cols);
+  assert.equal(rows.length, 2, "wrapped at a space");
+  const [path, start, end] = onlyLink(rows, cols, spaced);
+  assert.equal(path, spaced);
+  assert.deepEqual(start, { x: 10, row: 0 });
+  assert.deepEqual(end, { x: 2 + "dialects.md".length - 1, row: 1 });
+});
+
+check("…and on a phone, cut mid-word at the edge and wrapped at spaces", () => {
+  const cols = 42;
+  const rows = claudeReply("Report: " + spaced + " is ready.", cols);
+  assert.ok(rows.length >= 4, rows.map((r) => r.join("")).join("\n"));
+  const [path, start] = onlyLink(rows, cols, spaced);
+  assert.equal(path, spaced);
+  assert.deepEqual(start, { x: 10, row: 0 });
+});
+
+check("a quoted path with spaces is found, with or without a slash", () => {
+  const cols = 120;
+  const cmd = findPathCandidates(
+    [row(`  ⎿  $ sed -n 1,8p "reports/TTS landscape and Chinese dialects.md"; echo ...`, cols)],
+    [false],
+    cols,
+  );
+  assert.ok(pathsOf(cmd).some((p) => p[0] === "reports/TTS landscape and Chinese dialects.md"));
+  // GNU ls quotes a name with a space in it.
+  const ls = findPathCandidates([row("'TTS landscape.md'  plain.md  'a b c.png'", cols)], [false], cols);
+  const names = pathsOf(ls).map((p) => p[0]);
+  assert.ok(names.includes("TTS landscape.md") && names.includes("a b c.png"), JSON.stringify(names));
+});
+
+check("prose around a path with spaces stays out of it", () => {
+  const cols = 100;
+  const rows = [row("I wrote it. reports/a b.md and /tmp/c d.md are both there; see TTS landscape.md too", cols)];
+  const cands = findPathCandidates(rows, [false], cols);
+  const spacedOnes = pathsOf(cands).map((p) => p[0]).filter((p) => p.includes(" "));
+  // A bare name with spaces could start at any word, so it isn't offered.
+  assert.ok(!spacedOnes.some((p) => p.includes("landscape")), JSON.stringify(spacedOnes));
+  // Not across a full stop, nor into a path that starts afresh.
+  assert.ok(!spacedOnes.some((p) => p.includes("it.") || p.includes("and /tmp")), JSON.stringify(spacedOnes));
+  const links = pickLinks(cands, cols, files("reports/a b.md", "/tmp/c d.md"));
+  assert.deepEqual(links.map((l) => l.path).sort(), ["/tmp/c d.md", "reports/a b.md"]);
 });
 
 if (failures) {

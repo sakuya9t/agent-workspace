@@ -23,6 +23,14 @@
  * happened to fill its row joins with an unrelated word just the same, which
  * is why the unjoined tokens are offered too and the caller keeps whichever
  * spelling names a file (see `pickLinks`).
+ *
+ * A path with spaces in it (`reports/TTS landscape and Chinese dialects.md`)
+ * is several tokens, and where it starts and ends can't be read off the text.
+ * So runs of words one space apart are offered too, each run that ends in a
+ * file name and holds a `/` (or sits between quotes), after all the single
+ * tokens. A TUI wraps such a path at a space like any other text, so a run may
+ * also go on to the next row when that row's first word could not have fitted
+ * at the end of this one.
  */
 
 /** One terminal row, one entry per cell: the cell's characters, `" "` for an
@@ -48,6 +56,16 @@ const MAX_PATH_LEN = 4096;
 
 /** How many rows one path may be wrapped across and still be found. */
 const MAX_JOIN_ROWS = 8;
+
+/** Most space-separated words one path may have and still be found. */
+const MAX_PATH_WORDS = 8;
+
+/** Columns a TUI may leave free at the right edge when it wraps a word to the
+ *  next row (Claude Code fills to the last column; others keep a margin). */
+const WRAP_SLACK = 4;
+
+/** Quotes that may delimit a path with spaces: `"…"`, `'…'` (`ls`), `` `…` ``. */
+const QUOTES = new Set(["\"", "'", "`"]);
 
 /** Characters that end a path: brackets, quotes and Markdown/TUI punctuation
  *  around one, and box drawing (`│`, `─`, `╭`) from a TUI frame. `,` and `;`
@@ -102,32 +120,43 @@ function logicalLines(rows: RowCells[], wrapped: boolean[]): LogicalLine[] {
 }
 
 interface LineTokens {
+  cells: Cell[];
+  lastRow: number;
   tokens: Token[];
+  /** Index in `cells` of each token's first cell. */
+  starts: number[];
   /** The line's last token ends in its last row's last column. */
   endsAtEdge: boolean;
   /** Only whitespace precedes the line's first token. */
   firstIsLeading: boolean;
 }
 
+const isBlank = (ch: string) => /^\s$/u.test(ch);
+
 function tokenize(line: LogicalLine, cols: number): LineTokens {
   const tokens: Token[] = [];
+  const starts: number[] = [];
   let cur: Token = [];
   let firstIsLeading = true;
   let sawSeparator = false;
-  for (const c of line.cells) {
+  line.cells.forEach((c, i) => {
     if (isTokenCell(c.ch)) {
       if (cur.length === 0 && tokens.length === 0 && sawSeparator) firstIsLeading = false;
+      if (cur.length === 0) starts.push(i);
       cur.push(c);
     } else {
       if (cur.length) tokens.push(cur);
-      else if (tokens.length === 0 && !/^\s$/u.test(c.ch)) sawSeparator = true;
+      else if (tokens.length === 0 && !isBlank(c.ch)) sawSeparator = true;
       cur = [];
     }
-  }
+  });
   if (cur.length) tokens.push(cur);
   const last = tokens[tokens.length - 1]?.at(-1);
   return {
+    cells: line.cells,
+    lastRow: line.lastRow,
     tokens,
+    starts,
     endsAtEdge: !!last && last.row === line.lastRow && last.x === cols - 1,
     firstIsLeading: tokens.length > 0 && firstIsLeading,
   };
@@ -227,6 +256,107 @@ export function findPathCandidates(
       if (next.tokens.length !== 1 || !next.endsAtEdge) break;
     }
   });
+  // Last, so that when a line holds more spellings than one stat request
+  // carries, these are the ones left out.
+  out.push(...spacedCandidates(lines, cols));
+  return out;
+}
+
+/** Where a run of words may stop: a file name, so an extension (and maybe a
+ *  `:line[:col]` location after it). */
+const FILE_END = /\.[A-Za-z][A-Za-z0-9_-]{0,9}(?::\d+){0,2}$/;
+
+/** A space the TUI wrapped away between two rows. */
+const WRAPPED_SPACE: Cell = { ch: " ", x: -1, row: -1 };
+
+const textOf = (cells: Cell[]) => cells.map((c) => c.ch).join("");
+
+/** Index in `line.cells` just past token `k`. */
+const endOf = (line: LineTokens, k: number) => line.starts[k] + line.tokens[k].length;
+
+/** Can a path go on across the space between `left` and `right`? Not after
+ *  sentence punctuation (`done. Next`) or a `:line` location (`a.rs:42 and`),
+ *  into emphasis (`see **a.md**`), or into a word that starts a path of its
+ *  own (`in /tmp/a b.md`). */
+function mayContinue(left: Token, right: Token): boolean {
+  const r0 = right[0].ch;
+  return (
+    !TRAILING.has(left[left.length - 1].ch) &&
+    !/:\d+$/.test(textOf(left)) &&
+    !LEADING.has(r0) &&
+    r0 !== "/" &&
+    !(r0 === "~" && right[1]?.ch === "/")
+  );
+}
+
+/** Did a TUI wrap `next`'s first word down from the end of `line`? Only if
+ *  nothing but blanks follows `line`'s last token and that word (up to the
+ *  next blank, as the TUI measured it) would not have fitted after it. */
+function wrapsWordTo(line: LineTokens, next: LineTokens, cols: number): boolean {
+  if (!next.firstIsLeading) return false;
+  const k = line.tokens.length - 1;
+  const last = line.tokens[k]?.at(-1);
+  if (!last || last.row !== line.lastRow) return false;
+  if (!line.cells.slice(endOf(line, k)).every((c) => isBlank(c.ch))) return false;
+  let word = 0;
+  for (let i = next.starts[0]; i < next.cells.length && !isBlank(next.cells[i].ch); i++) word++;
+  return cols - 1 - last.x < 1 + word + WRAP_SLACK;
+}
+
+/**
+ * Paths with spaces in them: runs of up to `MAX_PATH_WORDS` tokens one space
+ * apart, on one line or wrapped onto the next, that end in a file name and
+ * either hold a `/` or `\` or are exactly what a pair of quotes encloses. A
+ * bare run (`TTS landscape.md` in prose) could start at any word before it,
+ * so only quotes make one worth asking about.
+ */
+function spacedCandidates(lines: LineTokens[], cols: number): PathCandidate[] {
+  const out: PathCandidate[] = [];
+
+  /** The run from token `sk` of line `si` to token `k` of line `i` sits
+   *  between two of the same quote. */
+  const quoted = (si: number, sk: number, i: number, k: number) => {
+    const before = lines[si].cells[lines[si].starts[sk] - 1]?.ch;
+    return before !== undefined && QUOTES.has(before) && before === lines[i].cells[endOf(lines[i], k)]?.ch;
+  };
+
+  /** Extend the run in `cells`, which started at token `sk` of line `si` and
+   *  now ends at token `k` of line `i`. */
+  const walk = (si: number, sk: number, i: number, k: number, cells: Cell[], words: number, spaced: boolean) => {
+    if (spaced) {
+      const text = textOf(trim(cells));
+      if (FILE_END.test(text) && (/[/\\]/.test(text) || quoted(si, sk, i, k))) {
+        const c = candidate(cells);
+        if (c) out.push(c);
+      }
+    }
+    if (words >= MAX_PATH_WORDS) return;
+    const line = lines[i];
+    const tok = line.tokens[k];
+    if (k + 1 < line.tokens.length) {
+      const gap = endOf(line, k);
+      const right = line.tokens[k + 1];
+      if (line.starts[k + 1] === gap + 1 && line.cells[gap].ch === " " && mayContinue(tok, right)) {
+        walk(si, sk, i, k + 1, [...cells, line.cells[gap], ...right], words + 1, true);
+      }
+      return;
+    }
+    const next = lines[i + 1];
+    if (!next?.firstIsLeading || i + 1 - si > MAX_JOIN_ROWS) return;
+    const head = next.tokens[0];
+    // Cut mid-word at the edge (the first pass's join), or wrapped at a space.
+    // A word that ends in the last column could be either.
+    if (line.endsAtEdge) walk(si, sk, i + 1, 0, [...cells, ...head], words, spaced);
+    if (wrapsWordTo(line, next, cols) && mayContinue(tok, head)) {
+      walk(si, sk, i + 1, 0, [...cells, WRAPPED_SPACE, ...head], words + 1, true);
+    }
+  };
+
+  lines.forEach((line, i) =>
+    line.tokens.forEach((tok, k) => {
+      if (trim(tok).length > 0) walk(i, k, i, k, tok, 1, false);
+    }),
+  );
   return out;
 }
 

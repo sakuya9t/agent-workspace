@@ -212,11 +212,13 @@ const MAX_REBASE_STEPS: usize = 50;
 
 /// Paths git left unmerged (conflict markers on disk), relative to `cwd`.
 fn unmerged_paths(cwd: &Path) -> Vec<String> {
-    git(cwd, &["diff", "--name-only", "--diff-filter=U"])
+    // `-z` keeps names verbatim: git otherwise quotes one with a non-ASCII
+    // character, and `git add` of the quoted spelling matches nothing.
+    git(cwd, &["diff", "--name-only", "-z", "--diff-filter=U"])
         .map(|out| {
-            out.lines()
-                .map(|l| l.trim().to_string())
-                .filter(|l| !l.is_empty())
+            out.split('\0')
+                .filter(|p| !p.is_empty())
+                .map(str::to_string)
                 .collect()
         })
         .unwrap_or_default()
@@ -604,7 +606,7 @@ impl SourceControl for GitSourceControl {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
-        let porcelain = git(cwd, &["status", "--porcelain", "--untracked-files=all"])?;
+        let porcelain = git(cwd, &["status", "--porcelain", "-z", "--untracked-files=all"])?;
         let changed_files = parse_porcelain(&porcelain);
 
         // Both only mean something relative to a branch: a detached HEAD tracks
@@ -826,6 +828,7 @@ impl SourceControl for GitSourceControl {
                 "show",
                 "--no-color",
                 "--numstat",
+                "-z",
                 &format!("--format=format:{fmt}"),
                 hash,
             ],
@@ -1132,21 +1135,29 @@ fn parse_show(out: &str) -> Option<CommitDetail> {
 
     let mut files = Vec::new();
     let (mut additions, mut deletions) = (0u64, 0u64);
-    // Skip the blank line(s) git may insert before the numstat block; only
-    // lines shaped `<add>\t<del>\t<path>` are file entries.
-    for line in rest.lines() {
-        let mut cols = line.splitn(3, '\t');
+    // The `-z` numstat block, after the newline git puts before it: each entry
+    // is `<add>\t<del>\t<path>\0`, or for a rename `<add>\t<del>\t\0<old>\0<new>\0`.
+    // Names come verbatim. Without `-z` git quotes a name holding a non-ASCII
+    // character and writes a rename as `dir/{old => new}`, which a name with
+    // ` => ` or braces in it can't be told apart from.
+    let mut fields = rest.trim_start_matches('\n').split('\0');
+    while let Some(entry) = fields.next() {
+        let mut cols = entry.splitn(3, '\t');
         let (Some(a), Some(d), Some(p)) = (cols.next(), cols.next(), cols.next()) else {
             continue;
         };
-        if p.is_empty() {
-            continue;
-        }
+        let (path, orig_path) = if p.is_empty() {
+            let (Some(old), Some(new)) = (fields.next(), fields.next()) else {
+                break;
+            };
+            (new.to_string(), Some(old.to_string()))
+        } else {
+            (p.to_string(), None)
+        };
         let add = a.parse::<u64>().ok();
         let del = d.parse::<u64>().ok();
         additions += add.unwrap_or(0);
         deletions += del.unwrap_or(0);
-        let (path, orig_path) = split_rename(p);
         files.push(CommitFileStat {
             path,
             orig_path,
@@ -1170,56 +1181,39 @@ fn parse_show(out: &str) -> Option<CommitDetail> {
     })
 }
 
-/// Reconstruct the (new, old) paths from a numstat rename entry. Handles both
-/// `old => new` and the braced `pre/{old => new}/post` forms; returns
-/// `(path, None)` for a plain (non-rename) entry.
-fn split_rename(p: &str) -> (String, Option<String>) {
-    let Some(arrow) = p.find(" => ") else {
-        return (p.to_string(), None);
-    };
-    if let (Some(lb), Some(rb)) = (p.find('{'), p.find('}')) {
-        if lb < arrow && arrow < rb {
-            let prefix = &p[..lb];
-            let suffix = &p[rb + 1..];
-            let old = &p[lb + 1..arrow];
-            let new = &p[arrow + 4..rb];
-            return (
-                format!("{prefix}{new}{suffix}"),
-                Some(format!("{prefix}{old}{suffix}")),
-            );
-        }
-    }
-    let (old, new) = p.split_at(arrow);
-    (new[4..].to_string(), Some(old.to_string()))
-}
-
-/// Parse `git status --porcelain` (v1) into changed-file entries.
+/// Parse `git status --porcelain -z` (v1) into changed-file entries.
+///
+/// `-z` because without it git quotes any name holding a space or a non-ASCII
+/// character (`?? "reports/TTS landscape.md"`), and the quoted spelling names
+/// no file: the preview, the diff and discard all failed on it. With `-z` each
+/// entry is `XY <path>\0`, the name verbatim, and a rename or copy is
+/// `XY <new>\0<old>\0`.
 fn parse_porcelain(text: &str) -> Vec<ChangedFile> {
     let mut out = Vec::new();
-    for line in text.lines() {
-        if line.len() < 3 {
+    let mut fields = text.split('\0');
+    while let Some(entry) = fields.next() {
+        let b = entry.as_bytes();
+        if b.len() < 4 || !b[0].is_ascii() || !b[1].is_ascii() || b[2] != b' ' {
             continue;
         }
-        let x = &line[0..1];
-        let y = &line[1..2];
-        let rest = &line[3..];
-        let untracked = x == "?" && y == "?";
-        let staged = !untracked && x != " " && x != "?";
+        let (x, y) = (b[0] as char, b[1] as char);
+        let path = entry[3..].to_string();
+        let untracked = x == '?' && y == '?';
+        let staged = !untracked && x != ' ' && x != '?';
 
-        let (path, orig_path) = if let Some(idx) = rest.find(" -> ") {
-            let (old, new) = rest.split_at(idx);
-            (new[4..].to_string(), Some(old.to_string()))
+        let orig_path = if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
+            fields.next().filter(|p| !p.is_empty()).map(str::to_string)
         } else {
-            (rest.to_string(), None)
+            None
         };
 
         // Prefer the worktree status letter, then the index status letter.
         let status = if untracked {
             "?".to_string()
-        } else if y != " " {
-            y.to_uppercase()
+        } else if y != ' ' {
+            y.to_ascii_uppercase().to_string()
         } else {
-            x.to_uppercase()
+            x.to_ascii_uppercase().to_string()
         };
 
         out.push(ChangedFile {
@@ -1994,7 +1988,8 @@ mod tests {
 
     #[test]
     fn parses_all_change_kinds() {
-        let text = " M src/a.rs\nM  src/b.rs\nA  src/c.rs\n D src/d.rs\nR  old.rs -> new.rs\n?? src/e.rs\n";
+        // `-z` output: NUL after every name, a rename as `XY <new>\0<old>\0`.
+        let text = " M src/a.rs\0M  src/b.rs\0A  src/c.rs\0 D src/d.rs\0R  new.rs\0old.rs\0?? src/e.rs\0";
         let files = parse_porcelain(text);
         assert_eq!(files.len(), 6);
 
@@ -2129,29 +2124,74 @@ mod tests {
     }
 
     #[test]
-    fn split_rename_handles_all_forms() {
-        assert_eq!(split_rename("src/a.rs"), ("src/a.rs".into(), None));
+    fn parses_names_git_would_quote() {
+        // Spaces, ` -> `, a quote and non-ASCII all arrive verbatim under `-z`.
+        let text = "?? reports/TTS landscape.md\0 M na\u{ef}ve \"q\".md\0R  b -> c.md\0a b.md\0";
+        let files = parse_porcelain(text);
+        let paths: Vec<_> = files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["reports/TTS landscape.md", "na\u{ef}ve \"q\".md", "b -> c.md"]);
+        assert_eq!(files[2].orig_path.as_deref(), Some("a b.md"));
+    }
+
+    #[test]
+    fn names_with_spaces_and_non_ascii_round_trip_through_status_and_show() {
+        let repo = test_repo("spaced-names");
+        fs::create_dir_all(repo.join("reports")).unwrap();
+        write_file(&repo, "keep.txt", "base\n");
+        write_file(&repo, "old name.md", "moved\n");
+        commit_all(&repo, "base");
+
+        let spaced = "reports/TTS landscape and Chinese dialects.md";
+        let chinese = "方言 笔记.md";
+        write_file(&repo, spaced, "# report\n");
+        write_file(&repo, chinese, "粤语\n");
+        git_test(&repo, &["mv", "old name.md", "new name.md"]);
+
+        let status = GitSourceControl.status(&repo).unwrap();
+        let path_of = |p: &str| status.changed_files.iter().find(|f| f.path == p);
+        assert!(path_of(spaced).is_some_and(|f| f.untracked), "{:?}", status.changed_files);
+        assert!(path_of(chinese).is_some_and(|f| f.untracked), "{:?}", status.changed_files);
+        let renamed = path_of("new name.md").expect("rename listed under its new name");
+        assert_eq!(renamed.orig_path.as_deref(), Some("old name.md"));
+
+        // What the panel then asks for with that path: the preview and the diff.
         assert_eq!(
-            split_rename("old.rs => new.rs"),
-            ("new.rs".into(), Some("old.rs".into()))
+            GitSourceControl.file_bytes(&repo, spaced, None).unwrap().as_deref(),
+            Some(&b"# report\n"[..])
         );
+        let diff = GitSourceControl.diff(&repo, spaced, true, None).unwrap();
+        assert!(diff.contains("+# report"), "{diff}");
+
+        commit_all(&repo, "add reports");
+        let head = GitSourceControl.resolve_commit(&repo, "HEAD").unwrap().unwrap();
+        let detail = GitSourceControl.show(&repo, &head).unwrap();
+        let mut paths: Vec<_> = detail
+            .files
+            .iter()
+            .map(|f| (f.path.as_str(), f.orig_path.as_deref()))
+            .collect();
+        paths.sort();
         assert_eq!(
-            split_rename("src/{old.rs => new.rs}"),
-            ("src/new.rs".into(), Some("src/old.rs".into()))
+            paths,
+            [
+                ("new name.md", Some("old name.md")),
+                (spaced, None),
+                (chinese, None),
+            ]
         );
-        assert_eq!(
-            split_rename("a/{b => c}/d.rs"),
-            ("a/c/d.rs".into(), Some("a/b/d.rs".into()))
-        );
+        assert_eq!(detail.additions, 2);
+        let _ = fs::remove_dir_all(&repo);
     }
 
     #[test]
     fn parse_show_reads_metadata_and_numstat() {
         // \x1f = unit sep, \x1e = record sep — the format `show` emits.
+        // `-z` numstat: a NUL after each entry; a rename has an empty path
+        // field followed by the old and new names.
         let out = "H1\u{1f}h1\u{1f}Subject line\u{1f}Ann\u{1f}ann@x.io\u{1f}1700000000\u{1f}P1 P2\u{1f}Body line one\nBody line two\u{1e}\n\
-            10\t2\tsrc/a.rs\n\
-            -\t-\tassets/logo.png\n\
-            1\t1\tsrc/{old.rs => new.rs}\n";
+            10\t2\tsrc/a.rs\0\
+            -\t-\tassets/logo.png\0\
+            1\t1\t\0src/old.rs\0src/new.rs\0";
         let d = parse_show(out).expect("parses");
         assert_eq!(d.hash, "H1");
         assert_eq!(d.short, "h1");

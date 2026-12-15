@@ -14,6 +14,11 @@
 //      (?1000h ?1003h ?1006h). Clicking it must download the joined path, and
 //      the press must never be reported to the app.
 //
+// Between the two (round 1b), paths with spaces in them (session 1eaa9c04:
+// `reports/TTS landscape and Chinese dialects.md`): one on a single row,
+// hovered on a word in the middle, and one a TUI word-wrapped at one of its
+// spaces onto a second row, the way Claude Code wraps text.
+//
 //   cargo build -p asm-daemon && (cd client && npm run build)
 //   node scripts/host-file-link-test.mjs     # sandboxed: daemon + chrome
 //
@@ -205,6 +210,59 @@ async function main() {
   {
     const { state } = await hover("/nonexistent/nope.png", 4);
     check("a path that names nothing is not a link", state && !state.pointer && !state.title, JSON.stringify(state));
+  }
+
+  // ── round 1b: paths with spaces ────────────────────────────────────────────
+  const spacedName = "TTS landscape and Chinese dialects.md";
+  fs.mkdirSync(join(sb.tmp, "reports"), { recursive: true });
+  const spacedPath = join(sb.tmp, "reports", spacedName);
+  const spacedBytes = randomBytes(3000);
+  fs.writeFileSync(spacedPath, spacedBytes);
+  // Long enough that `  Report: <path>` overflows the row by a few words, so
+  // the wrap falls on one of the path's own spaces.
+  const wrapLeaf = "accent notes for Lamy and Momo.md";
+  const wrapDir = join(sb.tmp, "w" + "x".repeat(Math.max(1, grid.cols - 4 - join(sb.tmp, "w/").length - wrapLeaf.length)));
+  fs.mkdirSync(wrapDir, { recursive: true });
+  const wrapSpaced = join(wrapDir, wrapLeaf);
+  const wrapSpacedBytes = randomBytes(2000);
+  fs.writeFileSync(wrapSpaced, wrapSpacedBytes);
+  // Claude Code's layout: two columns of indent, words moved whole to the next
+  // row once they no longer fit, each row ended by CR LF (so not isWrapped).
+  const tuiRows = [""];
+  for (const word of `Report: ${wrapSpaced}`.split(" ")) {
+    const cur = tuiRows[tuiRows.length - 1];
+    if (cur && cur.length + 1 + word.length > grid.cols - 2) tuiRows.push(word);
+    else tuiRows[tuiRows.length - 1] = cur ? `${cur} ${word}` : word;
+  }
+  check("spaced fixture wraps at one of its own spaces", tuiRows.length === 2 && tuiRows[0].includes(wrapDir), JSON.stringify(tuiRows));
+  fs.writeFileSync(
+    join(sb.cwd, "c.sh"),
+    [
+      `printf 'Report: %s\\n' '${spacedPath}'`,
+      ...tuiRows.map((r) => `printf '  %s\\r\\n' '${r}'`),
+      `printf 'SPACED-DONE\\n'`,
+    ].join("\n") + "\n",
+  );
+  await type("sh c.sh");
+  check("round-1b output rendered", await waitFor(`document.querySelector('.terminal-host .xterm-rows')?.textContent.includes('SPACED-DONE')`));
+  {
+    // On "landscape": a word in the middle, which alone is no path at all.
+    const { p, state } = await hover("landscape", 3);
+    check("path with spaces: hovering a middle word links the whole path", state?.pointer && (state.title ?? "").includes(spacedName), JSON.stringify(state));
+    const since = events.length;
+    await click(p);
+    const dl = await nextDownload(since);
+    check("path with spaces: click downloads the file", dl && dl.bytes.equals(spacedBytes), dl ? `${dl.name} ${dl.bytes.length}B` : "no download");
+    check("path with spaces: saved under its own name", dl?.name === spacedName, dl?.name);
+  }
+  {
+    const tail = tuiRows[1];
+    const { p, state } = await hover(tail, Math.floor(tail.length / 2));
+    check("path wrapped at a space: its second row links the whole path", state?.pointer && (state.title ?? "").includes(wrapLeaf), JSON.stringify(state));
+    const since = events.length;
+    await click(p);
+    const dl = await nextDownload(since);
+    check("path wrapped at a space: click downloads the joined file", dl && dl.bytes.equals(wrapSpacedBytes), dl ? `${dl.name} ${dl.bytes.length}B` : "no download");
   }
 
   // ── round 2: Claude-style hard wrap under mouse reporting ──────────────────
