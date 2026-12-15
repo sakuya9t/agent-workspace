@@ -14,7 +14,7 @@ import { PasteSheet } from "./PasteSheet";
 import { TermControlPanel } from "./TermControlPanel";
 import { formatBytes, formatFileSize } from "../format";
 import { triggerDownload } from "../download";
-import { attachHostFileLinks } from "../terminalLinks";
+import { attachTerminalLinks } from "../terminalLinks";
 import { replayBytes, scrollbackLines, useTerminalPrefs } from "../terminalPrefs";
 import i18n from "../i18n";
 
@@ -253,10 +253,11 @@ export function TerminalView({
     term.open(container);
     safeFit(fit);
 
-    // Paths the session prints become download links to the file on the host
-    // (terminalLinks.ts). Registered before the listeners below so its
-    // capture-phase press handler sees a click on a link first.
-    const hostLinks = attachHostFileLinks(term, container, {
+    // Paths the session prints become download links to the file on the host,
+    // and its OSC 8 web links open in a new tab (terminalLinks.ts). Registered
+    // before the listeners below so its capture-phase press handler sees a
+    // click on a link first.
+    const termLinks = attachTerminalLinks(term, container, {
       stat: (paths) => api.statHostFiles(target, sessionId, paths),
       labels: () => api.hostFileLinks(target, sessionId),
       open: (file) => void downloadRef.current(file),
@@ -265,6 +266,9 @@ export function TerminalView({
           name: baseName(file.resolved),
           size: formatFileSize(file.size),
         }),
+      // noopener: the page must not get a handle on this tab.
+      openUrl: (url) => void window.open(url, "_blank", "noopener,noreferrer"),
+      urlTitle: (url) => i18n.t("terminal.openLinkTitle", { url }),
     });
 
     // The history limit is in characters (terminalPrefs.ts); xterm counts lines.
@@ -1235,7 +1239,7 @@ export function TerminalView({
       container.removeEventListener("beforeinput", onBeforeInputCapture, true);
       container.removeEventListener("input", onInputCapture, true);
       viewportEl?.removeEventListener("scroll", scheduleScrollCheck);
-      hostLinks.dispose();
+      termLinks.dispose();
       scrollSub.dispose();
       bufferSub.dispose();
       resizeSub.dispose();

@@ -8,10 +8,16 @@
 //      underlined text that matches a label (terminalLinks.ts).
 //   2. A long path Codex broke after a hyphen, one column short of the edge,
 //      continued on the next row (terminalPaths.ts `cutInto`).
+//   3. A Markdown link to a web page, which Codex draws as an OSC 8 hyperlink
+//      (session 47c5c547). Codex redraws a link when the pointer moves onto
+//      it, presses it and lets go, and each redraw made xterm drop the link it
+//      was tracking, so the click was lost. The client now owns the
+//      click (terminalLinks.ts): it must open the page in a new tab, and the
+//      press must not reach Codex.
 //
 // Codex is a stand-in: a script named `codex` first on the daemon's PATH that
 // writes its rollout under a private HOME, as Codex does, and draws like it,
-// holding mouse reporting in the alternate screen.
+// holding mouse reporting (any motion, as Codex does) in the alternate screen.
 //
 //   cargo build -p asm-daemon && (cd client && npm run build)
 //   node scripts/codex-file-link-test.mjs     # sandboxed: daemon + chrome
@@ -25,6 +31,10 @@ const sb = await createSandbox("asm-codex-links");
 
 const LABEL = "Momo’s front reference";
 const BACK_BYTES = "the back view\n";
+// The web link's label (wide characters, as in 47c5c547) and its page: one the
+// sandbox daemon serves, so the new tab has somewhere real to go.
+const WEB_LABEL = "查看三列对照图";
+const WEB_URL = `${sb.http}/health?from=codex-link`;
 
 const FAKE_CODEX = `#!/usr/bin/env node
 // Stand-in Codex for codex-file-link-test.mjs.
@@ -47,6 +57,21 @@ fs.writeFileSync(
   ].join("\\n") + "\\n",
 );
 const ul = (t) => "\\x1b[4m\\x1b[38;5;111m" + t + "\\x1b[24m\\x1b[39m";
+// Row 7 holds the web link, drawn as Codex draws one: an OSC 8 hyperlink with
+// each wide character placed by its own cursor move. \`hot\` is the colour
+// Codex switches to while the pointer is on it.
+function webLink(hot) {
+  let s = "\\x1b[7;1H\\u2022 \\x1b[4m" + (hot ? "" : "\\x1b[38;5;111;49m") +
+    "\\x1b]8;;" + ${JSON.stringify(WEB_URL)} + "\\x07";
+  let col = 3;
+  for (const ch of ${JSON.stringify(WEB_LABEL)}) {
+    s += "\\x1b[7;" + col + "H" + ch;
+    col += 2;
+  }
+  return s + "\\x1b]8;;\\x07\\x1b[24m\\x1b[39;49m";
+}
+let hot = false;
+let presses = 0;
 function draw() {
   const cols = process.stdout.columns || 80;
   // "  " + head ends one column short of the edge, as Codex leaves it.
@@ -55,16 +80,27 @@ function draw() {
   fs.mkdirSync(path.dirname(head), { recursive: true });
   fs.writeFileSync(head + "back.png", ${JSON.stringify(BACK_BYTES)});
   process.stdout.write(
-    "\\x1b[?1049h\\x1b[?1000h\\x1b[?1006h\\x1b[2J\\x1b[H" +
+    "\\x1b[?1049h\\x1b[?1000h\\x1b[?1003h\\x1b[?1006h\\x1b[2J\\x1b[H" +
       "\\u2022 Use Image to 3D with " + ul(${JSON.stringify(LABEL)}) + ".\\r\\n\\r\\n" +
       "\\u2022 Back reference\\r\\n" +
       "  " + head + "\\r\\n" +
       "  back.png\\r\\n\\r\\n" +
-      "CODEX-READY " + cols + "\\r\\n",
+      webLink(hot) +
+      "\\x1b[9;1HCODEX-READY " + cols + "\\r\\n",
   );
 }
 draw();
 process.stdout.on("resize", draw);
+// Raw, as Codex holds the tty: mouse reports carry no newline.
+process.stdin.setRawMode(true);
+process.stdin.on("data", (d) => {
+  const reports = d.toString("latin1").match(/\\x1b\\[<\\d+;\\d+;\\d+[Mm]/g) ?? [];
+  if (reports.length === 0) return;
+  // Every report redraws the link, as Codex's hover and press styles do.
+  hot = !hot;
+  for (const r of reports) if (/^\\x1b\\[<0;/.test(r) && r.endsWith("M")) presses++;
+  process.stdout.write(webLink(hot) + (presses ? "\\x1b[11;1HPRESSES " + presses : "") + "\\x1b[10;1H");
+});
 process.stdin.resume();
 `;
 
@@ -98,9 +134,16 @@ async function main() {
 
   const chrome = await sb.startChrome();
   const events = [];
+  const dialogs = [];
   chrome.ws.addEventListener("message", (ev) => {
     const m = JSON.parse(ev.data);
     if (m.method) events.push(m);
+    // A dialog would block every later evaluate: dismiss it, and fail on it
+    // below. (xterm's own OSC 8 click asks with confirm() before it opens.)
+    if (m.method === "Page.javascriptDialogOpening") {
+      dialogs.push(m.params.message);
+      chrome.send("Page.handleJavaScriptDialog", { accept: false }, m.sessionId).catch(() => {});
+    }
   });
   const downloadDir = join(sb.tmp, "downloads");
   fs.mkdirSync(downloadDir);
@@ -237,9 +280,38 @@ async function main() {
     check("…and so does its first row", /momo-back\.png/.test(state?.title ?? ""), JSON.stringify(state));
   }
 
+  // ── 3: a web link, drawn as an OSC 8 hyperlink and redrawn under the pointer
+  {
+    await chrome.send("Target.setDiscoverTargets", { discover: true });
+    const { p, state } = await hover("列对", 1);
+    check(
+      "hovering the web link shows where it goes",
+      state?.pointer && state.title === `Open ${WEB_URL} in a new tab`,
+      JSON.stringify(state),
+    );
+    const since = events.length;
+    if (p) await click(p);
+    const opened = new Set();
+    for (let i = 0; i < 40; i++) {
+      for (const e of events.slice(since)) {
+        const t = e.params?.targetInfo;
+        if (t?.type === "page" && t.url === WEB_URL) opened.add(t.targetId);
+      }
+      if (opened.size > 0 && i >= 5) break;
+      await sleep(100);
+    }
+    check("clicking it opens the page in one new tab", opened.size === 1, `${opened.size} tab(s)`);
+    check("…without a dialog first", dialogs.length === 0, JSON.stringify(dialogs));
+    for (const targetId of opened) await chrome.send("Target.closeTarget", { targetId }).catch(() => {});
+    check(
+      "no press on a link reached the TUI",
+      !(await evalJs(`document.querySelector('.terminal-host .xterm-rows').textContent.includes('PRESSES')`)),
+    );
+  }
+
   await chrome.send("Target.closeTarget", { targetId: page.targetId }).catch(() => {});
   chrome.ws.close();
-  return report("a Codex session's link labels and wrapped paths download their files");
+  return report("a Codex session's file links download and its web links open");
 }
 
 main()

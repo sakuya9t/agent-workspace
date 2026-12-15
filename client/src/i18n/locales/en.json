@@ -571,6 +571,7 @@
     "historyCleared": "History cleared. Save conversation still has all of it.",
     "clearHistoryFailed": "Couldn't clear history: {{message}}",
     "downloadFileTitle": "Download {{name}} ({{size}}) from the session's host",
+    "openLinkTitle": "Open {{url}} in a new tab",
     "downloadingFile": "Downloading {{name}}…",
     "downloadFailed": "Download failed: {{message}}"
   },

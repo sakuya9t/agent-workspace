@@ -182,6 +182,13 @@ fix through the daemon's own listener again.
 - **What:** OSC 52 / OSC 8 / title-sequence policy is planned at the xterm.js
   layer; the daemon currently stores and replays raw bytes without a
   capture-side escape filter, and the parser hasn't been fuzzed.
+- **OSC 8 link policy (2026-12-15):** only `http:`/`https:` targets are links
+  (xterm's default filter; `allowNonHttpProtocols` stays off). The client owns
+  their click (`client/src/terminalLinks.ts`): hovering shows the real
+  destination as the tooltip, since the drawn label can say anything, and a
+  click opens it in a new tab with `noopener,noreferrer`. The press is never
+  reported to the TUI. xterm's `confirm()` before opening is gone: the tooltip
+  shows the destination first, and the link opens in its own tab.
 - **Guidance:** enforce dangerous-sequence policy at capture/replay too, and
   add the hostile-escape fuzz tests called for in the plan.
 

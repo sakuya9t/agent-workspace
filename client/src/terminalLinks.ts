@@ -10,21 +10,26 @@ import {
 } from "./terminalPaths";
 
 /**
- * Host-file links: a path the session printed (a screenshot, a report, a build
+ * Terminal links. A path the session printed (a screenshot, a report, a build
  * artifact on the daemon host) is underlined on hover and downloads on click.
+ * A web link the session drew as an OSC 8 hyperlink (Codex draws every
+ * Markdown link to a URL that way) opens in a new tab.
  *
  * Finding the paths is `terminalPaths.ts`. This is the xterm half: read the
  * rows around the hovered line, ask the daemon which candidates are real files,
- * and own the click.
+ * and own the click. The web links are xterm's own (its OSC 8 provider); only
+ * their click is taken over, through `linkHandler`.
  *
  * The click is handled here rather than through xterm's `ILink.activate`, for
  * two reasons. xterm activates only when the *same link object* is current at
  * mousedown and at mouseup, but a TUI that repaints the rows under the pointer
- * (Claude Code does, while it works) makes xterm drop the link and ask for it
- * again, so the click is lost. And the press would also be reported to a TUI
- * that holds mouse reporting, which acts on it. So a press on a link is caught
- * in the capture phase and kept from xterm entirely; the release activates if
- * the pointer is still on a link to the same path.
+ * makes xterm drop the link and ask for it again, so the click is lost. Claude
+ * Code repaints them while it works; Codex redraws a link in another colour
+ * when the pointer moves onto it, presses it and lets go, which lost nearly
+ * every click on one. And the press would also be reported to a TUI that holds
+ * mouse reporting, which acts on it. So a press on a link is caught in the
+ * capture phase and kept from xterm entirely; the release activates if the
+ * pointer is still on a link to the same target.
  *
  * Codex draws a Markdown link to a local file as its underlined label, with no
  * path on screen at all. For those the daemon reads the label → path pairs from
@@ -32,7 +37,7 @@ import {
  * label is linked to that path like a printed one.
  */
 
-export interface HostFileLinkOptions {
+export interface TerminalLinkOptions {
   /** `api.statHostFiles`, bound to the session. */
   stat: (paths: string[]) => Promise<(HostFile | null)[]>;
   /** The user clicked the link to `file`. */
@@ -42,6 +47,18 @@ export interface HostFileLinkOptions {
   /** `api.hostFileLinks`, bound to the session: the Markdown file links in the
    *  agent's latest replies, for labels drawn without their path. */
   labels: () => Promise<{ label: string; target: string }[]>;
+  /** The user clicked a web link to `url` (http or https). */
+  openUrl: (url: string) => void;
+  /** Tooltip shown while hovering a web link to `url`. */
+  urlTitle: (url: string) => string;
+}
+
+/** The link the pointer is on, as xterm last reported it. `key` names its
+ *  target, so the same link redrawn under the pointer still matches. */
+interface HoveredLink {
+  key: string;
+  range: IBufferRange;
+  open: () => void;
 }
 
 /** Rows read above and below the hovered one: how far a wrapped path may reach. */
@@ -54,10 +71,10 @@ const MISS_TTL_MS = 4_000;
  *  again: the agent may have just written the reply that holds it. */
 const LABELS_RETRY_MS = 5_000;
 
-export function attachHostFileLinks(
+export function attachTerminalLinks(
   term: Terminal,
   container: HTMLElement,
-  opts: HostFileLinkOptions,
+  opts: TerminalLinkOptions,
 ): IDisposable {
   const known = new Map<string, { file: HostFile | null; at: number }>();
   const inFlight = new Map<string, Promise<void>>();
@@ -127,9 +144,8 @@ export function attachHostFileLinks(
     return labelsInFlight.then(() => labels);
   };
 
-  /** The link the pointer is on, as xterm last reported it. */
-  let hovered: { file: HostFile; range: IBufferRange } | null = null;
-  /** The path whose link a press landed on, until the release. */
+  let hovered: HoveredLink | null = null;
+  /** The key of the link a press landed on, until the release. */
   let pressed: string | null = null;
 
   const setTitle = (text: string | null) => {
@@ -233,7 +249,7 @@ export function attachHostFileLinks(
               // activation would fire a second download, or none at all.
               activate: () => {},
               hover: () => {
-                hovered = { file, range };
+                hovered = { key: `file:${file.path}`, range, open: () => opts.open(file) };
                 setTitle(opts.title(file));
               },
               leave: () => {
@@ -248,6 +264,23 @@ export function attachHostFileLinks(
       }
     },
   });
+
+  // OSC 8 links: xterm finds them and reports hover and leave; the click is
+  // ours, as above. Left at xterm's default, a click that did get through
+  // would also stop on a confirm() before opening.
+  term.options.linkHandler = {
+    activate: () => {},
+    hover: (_e, url, range) => {
+      hovered = { key: `url:${url}`, range, open: () => opts.openUrl(url) };
+      setTitle(opts.urlTitle(url));
+    },
+    leave: (_e, _url, range) => {
+      if (hovered?.range === range) {
+        hovered = null;
+        setTitle(null);
+      }
+    },
+  };
 
   /** Is the pointer of `e` on a cell inside `range`? */
   const inside = (e: MouseEvent, range: IBufferRange): boolean => {
@@ -268,7 +301,7 @@ export function attachHostFileLinks(
     // Shift (and Option on a Mac) is the force-selection gesture: a drag that
     // starts on a path must still be able to select it.
     if (e.button !== 0 || e.shiftKey || e.altKey || !hovered || !inside(e, hovered.range)) return;
-    pressed = hovered.file.path;
+    pressed = hovered.key;
     // Keep the press from the TUI's mouse reporting and from xterm's selection.
     e.preventDefault();
     e.stopPropagation();
@@ -276,10 +309,10 @@ export function attachHostFileLinks(
   };
   const onMouseUp = (e: MouseEvent) => {
     if (pressed === null) return;
-    const path = pressed;
+    const key = pressed;
     pressed = null;
-    if (e.button !== 0 || !hovered || hovered.file.path !== path || !inside(e, hovered.range)) return;
-    opts.open(hovered.file);
+    if (e.button !== 0 || !hovered || hovered.key !== key || !inside(e, hovered.range)) return;
+    hovered.open();
   };
 
   container.addEventListener("mousedown", onMouseDown, true);
@@ -287,6 +320,7 @@ export function attachHostFileLinks(
   return {
     dispose() {
       provider.dispose();
+      term.options.linkHandler = null;
       container.removeEventListener("mousedown", onMouseDown, true);
       window.removeEventListener("mouseup", onMouseUp, true);
       setTitle(null);
