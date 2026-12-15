@@ -18,7 +18,13 @@
  *     - /tmp/claude-1000/…/0469b813-cd7c-4919-a711-9dfa0│  (row ends at the edge)
  *       c2d42bb/scratchpad/shots/menu.png               │
  *
- * So a token that touches the right edge is also offered joined with the first
+ * Codex instead breaks a long path after a `/` or `-` wherever the next piece
+ * won't fit, short of the edge:
+ *
+ *     /home/…/assets/momo-vroid-starter-pack/references/momo-      │
+ *     front.png                                                    │
+ *
+ * So a token that was cut like that is also offered joined with the first
  * token of the next row (and the next, for a path three rows long). A word that
  * happened to fill its row joins with an unrelated word just the same, which
  * is why the unjoined tokens are offered too and the caller keeps whichever
@@ -241,19 +247,18 @@ export function findPathCandidates(
       const c = candidate(t);
       if (c) out.push(c);
     }
-    if (!line.endsAtEdge) return;
-    // A token cut at the edge: try it joined with each following row's
-    // leading token, for as long as each of those runs to the edge in turn.
+    // A token a TUI cut: try it joined with each following row's leading
+    // token, for as long as each of those was cut in turn.
     let joined = line.tokens[line.tokens.length - 1];
     for (let j = i + 1; j < lines.length && j <= i + MAX_JOIN_ROWS; j++) {
+      if (!cutInto(lines[j - 1], lines[j], cols)) break;
       const next = lines[j];
-      if (!next.firstIsLeading) break;
       // The untrimmed cells: punctuation mid-path (a `.` before an extension
       // cut at the edge) is part of the path once the rows are joined.
       joined = [...joined, ...next.tokens[0]];
       const c = candidate(joined);
       if (c) out.push(c);
-      if (next.tokens.length !== 1 || !next.endsAtEdge) break;
+      if (next.tokens.length !== 1) break;
     }
   });
   // Last, so that when a line holds more spellings than one stat request
@@ -303,6 +308,22 @@ function wrapsWordTo(line: LineTokens, next: LineTokens, cols: number): boolean 
   return cols - 1 - last.x < 1 + word + WRAP_SLACK;
 }
 
+/** Characters a line breaker may break a word after: Codex wraps a long path
+ *  after a `/` or `-` (Unicode line breaking), wherever the next piece won't fit. */
+const BREAK_AFTER = new Set(["/", "-", "\\"]);
+
+/** Was `line`'s last token cut by a TUI and continued as `next`'s first one?
+ *  Either it runs into the last column (cut mid-word, as Claude Code does), or
+ *  it ends where a line breaker may break inside a word and `next`'s first
+ *  word would not have fitted after it (Codex, which also leaves the last
+ *  column or two empty). */
+function cutInto(line: LineTokens, next: LineTokens, cols: number): boolean {
+  if (!next.firstIsLeading) return false;
+  if (line.endsAtEdge) return true;
+  const last = line.tokens[line.tokens.length - 1]?.at(-1);
+  return !!last && BREAK_AFTER.has(last.ch) && wrapsWordTo(line, next, cols);
+}
+
 /**
  * Paths with spaces in them: runs of up to `MAX_PATH_WORDS` tokens one space
  * apart, on one line or wrapped onto the next, that end in a file name and
@@ -344,9 +365,9 @@ function spacedCandidates(lines: LineTokens[], cols: number): PathCandidate[] {
     const next = lines[i + 1];
     if (!next?.firstIsLeading || i + 1 - si > MAX_JOIN_ROWS) return;
     const head = next.tokens[0];
-    // Cut mid-word at the edge (the first pass's join), or wrapped at a space.
-    // A word that ends in the last column could be either.
-    if (line.endsAtEdge) walk(si, sk, i + 1, 0, [...cells, ...head], words, spaced);
+    // Cut mid-word (the first pass's join), or wrapped at a space. A word
+    // that ends in the last column could be either.
+    if (cutInto(line, next, cols)) walk(si, sk, i + 1, 0, [...cells, ...head], words, spaced);
     if (wrapsWordTo(line, next, cols) && mayContinue(tok, head)) {
       walk(si, sk, i + 1, 0, [...cells, WRAPPED_SPACE, ...head], words + 1, true);
     }
@@ -396,4 +417,85 @@ export function pickLinks<T>(
     if (!overlaps) kept.push(h);
   }
   return kept;
+}
+
+/** A stretch of text on screen: first and last cell, inclusive. */
+export interface TextRun {
+  start: CellPos;
+  end: CellPos;
+  text: string;
+}
+
+/** How many rows one underlined label may be wrapped across. */
+const MAX_LABEL_ROWS = 3;
+
+/** A label as both sides compare it: whitespace collapsed. */
+export const normalizeLabel = (s: string) => s.trim().replace(/\s+/gu, " ");
+
+/**
+ * Underlined text in `rows` (`underlined[r][x]` per cell), where a TUI shows
+ * a link by its label alone: Codex draws `[front view](refs/front.png)` as an
+ * underlined "front view" and never prints the path (see the daemon's
+ * `plugins/file_links.rs`). The caller looks each run up among the session's
+ * link labels.
+ *
+ * A single blank between underlined cells is the label's own space. A label
+ * the TUI wrapped is offered joined across rows, when its first part ends its
+ * row's text and the rest starts the next row's, as well as in pieces: two
+ * labels that each fill a row look the same.
+ */
+export function findUnderlinedRuns(rows: RowCells[], underlined: boolean[][]): TextRun[] {
+  type Seg = TextRun & { opensRow: boolean; endsRow: boolean };
+  const segs: Seg[] = [];
+  rows.forEach((row, r) => {
+    let cur: Seg | null = null;
+    let gap = 0;
+    let sawText = false;
+    const flush = () => {
+      if (cur) segs.push(cur);
+      cur = null;
+      gap = 0;
+    };
+    row.forEach((ch, x) => {
+      if (ch === "") {
+        // The right half of a wide character goes with its left half.
+        if (cur && gap === 0) cur.end = { x, row: r };
+        return;
+      }
+      if (isBlank(ch)) {
+        if (cur) gap++;
+        return;
+      }
+      if (underlined[r]?.[x]) {
+        if (cur && gap <= 1) {
+          cur.text += " ".repeat(gap) + ch;
+          cur.end = { x, row: r };
+        } else {
+          flush();
+          cur = { start: { x, row: r }, end: { x, row: r }, text: ch, opensRow: !sawText, endsRow: false };
+        }
+        gap = 0;
+      } else {
+        flush();
+      }
+      sawText = true;
+    });
+    // Still open: only blanks follow it.
+    if (cur) (cur as Seg).endsRow = true;
+    flush();
+  });
+
+  const out: TextRun[] = segs.map(({ start, end, text }) => ({ start, end, text }));
+  segs.forEach((seg, i) => {
+    let joined: TextRun = { start: seg.start, end: seg.end, text: seg.text };
+    let last = seg;
+    for (let n = 1; n < MAX_LABEL_ROWS && last.endsRow; n++) {
+      const next = segs.slice(i + 1).find((s) => s.start.row === last.end.row + 1 && s.opensRow);
+      if (!next) break;
+      joined = { start: joined.start, end: next.end, text: `${joined.text} ${next.text}` };
+      out.push(joined);
+      last = next;
+    }
+  });
+  return out;
 }

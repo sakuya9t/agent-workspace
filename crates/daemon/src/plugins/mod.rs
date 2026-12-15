@@ -8,6 +8,7 @@ pub(crate) mod attention;
 pub(crate) mod deck;
 pub mod builtin;
 pub mod conversation;
+pub mod file_links;
 pub mod fork;
 pub mod title;
 pub mod usage;
@@ -323,6 +324,14 @@ pub trait AgentPlugin: Send + Sync {
     /// MB), which is what makes it safe to hand to *any* agent, and cheap enough
     /// to summarize further if [`crate::summarize`] is available.
     fn digest(&self, _cx: &TranscriptContext) -> Option<String> {
+        None
+    }
+
+    /// Markdown links to local files in the agent's latest replies, newest
+    /// first, for a TUI that draws such a link as its label alone (see
+    /// [`file_links`]). `None` for an agent whose TUI prints the path, or that
+    /// keeps no transcript.
+    fn file_links(&self, _cx: &TranscriptContext) -> Option<Vec<file_links::FileLink>> {
         None
     }
 

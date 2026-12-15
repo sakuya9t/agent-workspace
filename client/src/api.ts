@@ -779,6 +779,15 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ paths }),
     }).then((r) => r.files),
+  /**
+   * The Markdown links to local files in the agent's latest replies, newest
+   * first: for a TUI (Codex) that draws such a link as its label alone.
+   * `target` is a path as `statHostFiles` takes it.
+   */
+  hostFileLinks: (t: Target, id: string) =>
+    req<{ links: { label: string; target: string }[] }>(t, `/api/sessions/${id}/files/links`).then(
+      (r) => r.links,
+    ),
   /** A file on the daemon host, by a path its terminal printed, to save. */
   downloadHostFile: (t: Target, id: string, path: string) =>
     getDownload(t, `/api/sessions/${id}/files/download?path=${encodeURIComponent(path)}`),

@@ -161,6 +161,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/sessions/:id/stream", get(ws::stream))
         .route("/api/sessions/:id/files/stat", post(host_files::stat))
         .route("/api/sessions/:id/files/download", get(host_files::download))
+        .route("/api/sessions/:id/files/links", get(host_files::links))
         .route("/api/sessions/:id/scm/status", get(scm::status))
         .route("/api/sessions/:id/scm/discard", post(scm::discard))
         .route("/api/sessions/:id/scm/diff", get(scm::diff))

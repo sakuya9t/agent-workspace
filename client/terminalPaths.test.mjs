@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { findPathCandidates, looksLikePath, pickLinks } from "./src/terminalPaths.ts";
+import { findPathCandidates, findUnderlinedRuns, looksLikePath, pickLinks } from "./src/terminalPaths.ts";
 
 let failures = 0;
 function check(name, fn) {
@@ -160,6 +160,40 @@ check("URLs are left alone", () => {
   assert.deepEqual(pathsOf(cands), []);
 });
 
+// ── what Codex printed in session 66209ac8 (127 columns) ────────────────────
+
+const codexDir = "/home/sakuya/.local/share/asm/worktrees/66209ac8-f86d-4c37-9feb-0bb225708bf1/assets/momo-vroid-starter-pack/";
+const codexFront = codexDir + "references/momo-front.png";
+
+check("Codex's path broken after a hyphen, short of the edge, is joined", () => {
+  const cols = 127;
+  // Codex left the last column empty and moved `front.png` down whole.
+  const rows = [
+    row("• Front reference", cols),
+    row(" ", cols),
+    row("  " + codexDir + "references/momo-", cols),
+    row("  front.png", cols),
+    row("", cols),
+    row("  Back reference", cols),
+  ];
+  assert.equal(rows[2].lastIndexOf("-"), cols - 2, "ends one column short of the edge");
+  assert.deepEqual(onlyLink(rows, cols, codexFront), [codexFront, { x: 2, row: 2 }, { x: 2 + "front.png".length - 1, row: 3 }]);
+});
+
+check("…and one broken after a slash", () => {
+  const cols = 127;
+  const rows = [row("  xdg-open " + codexDir, cols), row("  references/momo-front.png", cols)];
+  assert.equal(onlyLink(rows, cols, codexFront)[0], codexFront);
+});
+
+check("a slash or hyphen that ends a row with room to spare joins nothing", () => {
+  const cols = 60;
+  // `next` would have fitted after `src/`, so the TUI didn't break there.
+  const rows = [row("  files in src/", cols), row("  next.png is unrelated", cols)];
+  const cands = findPathCandidates(rows, [false, false], cols);
+  assert.ok(!pathsOf(cands).some((p) => p[0] === "src/next.png"), JSON.stringify(pathsOf(cands)));
+});
+
 // ── paths with spaces: what Claude Code printed in session 1eaa9c04 ─────────
 
 const spaced =
@@ -254,6 +288,51 @@ check("prose around a path with spaces stays out of it", () => {
   assert.ok(!spacedOnes.some((p) => p.includes("it.") || p.includes("and /tmp")), JSON.stringify(spacedOnes));
   const links = pickLinks(cands, cols, files("reports/a b.md", "/tmp/c d.md"));
   assert.deepEqual(links.map((l) => l.path).sort(), ["/tmp/c d.md", "reports/a b.md"]);
+});
+
+// ── link labels drawn without their path (Codex, session 66209ac8) ────────
+
+/** A row and its underline mask: `[[text, underlined?], …]` pieces. */
+function styledRow(pieces, cols) {
+  const text = pieces.map(([t]) => t).join("");
+  const under = pieces.flatMap(([t, u]) => Array.from(t, () => !!u));
+  while (under.length < cols) under.push(false);
+  return [row(text, cols), under];
+}
+const runsOf = (styled) => findUnderlinedRuns(styled.map((s) => s[0]), styled.map((s) => s[1]));
+
+check("an underlined label is one run, spaces and all", () => {
+  const cols = 127;
+  const runs = runsOf([
+    styledRow([["• Use Image to 3D with "], ["Momo’s front reference", true], [". If you use multiview, add "], ["the back reference", true], [" in the rear slot."]], cols),
+  ]);
+  assert.deepEqual(runs.map((r) => r.text), ["Momo’s front reference", "the back reference"]);
+  assert.deepEqual([runs[0].start, runs[0].end], [{ x: 23, row: 0 }, { x: 23 + "Momo’s front reference".length - 1, row: 0 }]);
+});
+
+check("a label wrapped onto the next row is offered joined", () => {
+  const cols = 60;
+  const runs = runsOf([
+    styledRow([["  textures for one "], ["H3.5 generation with detailed", true]], cols),
+    styledRow([["  "], ["geometry", true], [" (see the docs)."]], cols),
+  ]);
+  const texts = runs.map((r) => r.text);
+  assert.ok(texts.includes("H3.5 generation with detailed geometry"), JSON.stringify(texts));
+  const joined = runs.find((r) => r.text.endsWith("geometry") && r.text.startsWith("H3.5"));
+  assert.deepEqual([joined.start, joined.end], [{ x: 19, row: 0 }, { x: 9, row: 1 }]);
+});
+
+check("…but two labels a row each stay findable on their own", () => {
+  const cols = 30;
+  const runs = runsOf([styledRow([["  "], ["front view", true]], cols), styledRow([["  "], ["back view", true]], cols)]);
+  const texts = runs.map((r) => r.text);
+  for (const t of ["front view", "back view", "front view back view"]) assert.ok(texts.includes(t), JSON.stringify(texts));
+});
+
+check("plain text and runs split by more than a space are not joined", () => {
+  const cols = 40;
+  const runs = runsOf([styledRow([["see "], ["a.png", true], ["  "], ["b.png", true], [" and c.png"]], cols)]);
+  assert.deepEqual(runs.map((r) => r.text), ["a.png", "b.png"]);
 });
 
 if (failures) {

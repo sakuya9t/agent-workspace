@@ -258,6 +258,7 @@ export function TerminalView({
     // capture-phase press handler sees a click on a link first.
     const hostLinks = attachHostFileLinks(term, container, {
       stat: (paths) => api.statHostFiles(target, sessionId, paths),
+      labels: () => api.hostFileLinks(target, sessionId),
       open: (file) => void downloadRef.current(file),
       title: (file) =>
         i18n.t("terminal.downloadFileTitle", {

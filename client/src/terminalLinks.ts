@@ -1,6 +1,13 @@
 import type { IBufferCell, IBufferRange, IDisposable, Terminal } from "@xterm/xterm";
 import { MAX_STAT_PATHS, type HostFile } from "./api";
-import { findPathCandidates, pickLinks, type RowCells } from "./terminalPaths";
+import {
+  findPathCandidates,
+  findUnderlinedRuns,
+  normalizeLabel,
+  pickLinks,
+  type PathCandidate,
+  type RowCells,
+} from "./terminalPaths";
 
 /**
  * Host-file links: a path the session printed (a screenshot, a report, a build
@@ -18,6 +25,11 @@ import { findPathCandidates, pickLinks, type RowCells } from "./terminalPaths";
  * that holds mouse reporting, which acts on it. So a press on a link is caught
  * in the capture phase and kept from xterm entirely; the release activates if
  * the pointer is still on a link to the same path.
+ *
+ * Codex draws a Markdown link to a local file as its underlined label, with no
+ * path on screen at all. For those the daemon reads the label → path pairs from
+ * the agent's transcript (`files/links`), and underlined text that matches a
+ * label is linked to that path like a printed one.
  */
 
 export interface HostFileLinkOptions {
@@ -27,6 +39,9 @@ export interface HostFileLinkOptions {
   open: (file: HostFile) => void;
   /** Tooltip shown while hovering the link to `file`. */
   title: (file: HostFile) => string;
+  /** `api.hostFileLinks`, bound to the session: the Markdown file links in the
+   *  agent's latest replies, for labels drawn without their path. */
+  labels: () => Promise<{ label: string; target: string }[]>;
 }
 
 /** Rows read above and below the hovered one: how far a wrapped path may reach. */
@@ -35,6 +50,9 @@ const WINDOW_ROWS = 8;
  *  quickly: the agent may be about to write the file it just named. */
 const HIT_TTL_MS = 30_000;
 const MISS_TTL_MS = 4_000;
+/** How soon underlined text that matches no known label asks for the labels
+ *  again: the agent may have just written the reply that holds it. */
+const LABELS_RETRY_MS = 5_000;
 
 export function attachHostFileLinks(
   term: Terminal,
@@ -83,6 +101,32 @@ export function attachHostFileLinks(
     return Promise.all(waits).then(() => undefined);
   };
 
+  /** Label → target, from the agent's transcript (see `opts.labels`). */
+  let labels = new Map<string, string>();
+  let labelsAt = 0;
+  let labelsInFlight: Promise<void> | null = null;
+  /** The labels, fetched again first if `wanted` holds one we don't know and
+   *  the last fetch is old enough. */
+  const labelsFor = (wanted: string[]): Promise<Map<string, string>> => {
+    const stale = Date.now() - labelsAt > LABELS_RETRY_MS;
+    if (!stale || wanted.every((w) => labels.has(w))) return Promise.resolve(labels);
+    labelsInFlight ??= opts
+      .labels()
+      .then(
+        (list) => {
+          labels = new Map(list.map((l) => [normalizeLabel(l.label), l.target]));
+        },
+        () => {
+          // An old daemon without the route, or no transcript: keep what we had.
+        },
+      )
+      .finally(() => {
+        labelsAt = Date.now();
+        labelsInFlight = null;
+      });
+    return labelsInFlight.then(() => labels);
+  };
+
   /** The link the pointer is on, as xterm last reported it. */
   let hovered: { file: HostFile; range: IBufferRange } | null = null;
   /** The path whose link a press landed on, until the release. */
@@ -96,20 +140,24 @@ export function attachHostFileLinks(
   };
 
   const reusable: { cell?: IBufferCell } = {};
-  const rowCells = (y: number): RowCells | null => {
+  /** Row `y`'s characters, and which cells are underlined. */
+  const rowCells = (y: number): { chars: RowCells; under: boolean[] } | null => {
     const line = term.buffer.active.getLine(y);
     if (!line) return null;
-    const out: RowCells = [];
+    const chars: RowCells = [];
+    const under: boolean[] = [];
     for (let x = 0; x < term.cols; x++) {
       const cell = line.getCell(x, reusable.cell);
       if (!cell) {
-        out.push(" ");
+        chars.push(" ");
+        under.push(false);
         continue;
       }
       reusable.cell = cell;
-      out.push(cell.getWidth() === 0 ? "" : cell.getChars() || " ");
+      chars.push(cell.getWidth() === 0 ? "" : cell.getChars() || " ");
+      under.push(cell.isUnderline() !== 0);
     }
-    return out;
+    return { chars, under };
   };
 
   const provider = term.registerLinkProvider({
@@ -120,25 +168,52 @@ export function attachHostFileLinks(
       const top = Math.max(0, y - WINDOW_ROWS);
       const bottom = Math.min(buf.length - 1, y + WINDOW_ROWS);
       const rows: RowCells[] = [];
+      const underlined: boolean[][] = [];
       const wrapped: boolean[] = [];
       for (let r = top; r <= bottom; r++) {
         const cells = rowCells(r);
         if (!cells) break;
-        rows.push(cells);
+        rows.push(cells.chars);
+        underlined.push(cells.under);
         // The window's first row starts a line even if it continues one above.
         wrapped.push(r > top && !!buf.getLine(r)?.isWrapped);
       }
       const here = y - top;
-      const candidates = findPathCandidates(rows, wrapped, cols).filter(
-        (c) => c.start.row <= here && here <= c.end.row,
-      );
-      if (candidates.length === 0) {
+      const covers = (c: { start: { row: number }; end: { row: number } }) =>
+        c.start.row <= here && here <= c.end.row;
+      const printed = findPathCandidates(rows, wrapped, cols).filter(covers);
+      const runs = findUnderlinedRuns(rows, underlined).filter(covers);
+      if (printed.length === 0 && runs.length === 0) {
         callback(undefined);
         return;
       }
-      const paths = [...new Set(candidates.flatMap((c) => c.paths))].slice(0, MAX_STAT_PATHS);
+      if (runs.length === 0) {
+        withCandidates(printed);
+        return;
+      }
+      const wanted = runs.map((r) => normalizeLabel(r.text));
+      void labelsFor(wanted).then((known) => {
+        // First, so a label wins over a bare file name in it (`app.py`) that
+        // happens to name a file in the working directory too.
+        const labelled: PathCandidate[] = [];
+        runs.forEach((r, i) => {
+          const target = known.get(wanted[i]);
+          if (target) labelled.push({ start: r.start, end: r.end, paths: [target] });
+        });
+        withCandidates([...labelled, ...printed]);
+      });
 
-      const answer = () => {
+      function withCandidates(candidates: PathCandidate[]) {
+        if (candidates.length === 0) {
+          callback(undefined);
+          return;
+        }
+        const paths = [...new Set(candidates.flatMap((c) => c.paths))].slice(0, MAX_STAT_PATHS);
+        if (paths.every((p) => lookup(p) !== undefined)) answer(candidates);
+        else void ask(paths).then(() => answer(candidates));
+      }
+
+      function answer(candidates: PathCandidate[]) {
         const hits = pickLinks(candidates, cols, (p) => lookup(p) ?? null);
         if (hits.length === 0) {
           callback(undefined);
@@ -170,9 +245,7 @@ export function attachHostFileLinks(
             };
           }),
         );
-      };
-      if (paths.every((p) => lookup(p) !== undefined)) answer();
-      else void ask(paths).then(answer);
+      }
     },
   });
 

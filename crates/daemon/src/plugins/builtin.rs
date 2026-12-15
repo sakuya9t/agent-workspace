@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Result};
 
 use super::conversation;
+use super::file_links;
 use super::fork;
 use super::title;
 use super::usage::{self, AgentUsage, TranscriptContext};
@@ -141,6 +142,9 @@ impl AgentPlugin for CodexPlugin {
     }
     fn digest(&self, cx: &TranscriptContext) -> Option<String> {
         fork::codex_digest(cx)
+    }
+    fn file_links(&self, cx: &TranscriptContext) -> Option<Vec<file_links::FileLink>> {
+        file_links::codex_file_links(cx)
     }
     fn seed_prompt_args(&self, prompt: &str) -> Option<Vec<String>> {
         // `codex <prompt>` — a bare positional is the opening message.

@@ -10,6 +10,9 @@
 //!   merely looks like a path (`/api/sessions/:id`, `e.g.`) never becomes a link.
 //! - [`download`] (`GET …/files/download?path=`) — the file itself, always as an
 //!   attachment.
+//! - [`links`] (`GET …/files/links`) — the label → path pairs of the Markdown
+//!   file links in the agent's latest replies, for a TUI (Codex) that draws
+//!   such a link as its label alone. See `plugins/file_links.rs`.
 //!
 //! A path is read the way the agent meant it: relative to the session's working
 //! directory, `~` as the daemon user's home, and absolute as is. Anything the
@@ -157,6 +160,38 @@ pub async fn stat(
     .await
     .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, format!("task join: {e}")))?;
     Ok(Json(serde_json::json!({ "files": files })))
+}
+
+/// The Markdown links to local files in the agent's latest replies, newest
+/// first: `{"links": [{"label", "target"}]}`, empty for an agent whose TUI
+/// prints paths itself or when no transcript is found. The client still asks
+/// `stat` about a target before it links anything.
+pub async fn links(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let session = state
+        .manager
+        .get_session(&id)?
+        .ok_or_else(|| AppError(StatusCode::NOT_FOUND, "no such session".into()))?;
+    let manager = state.manager.clone();
+    // Reads and parses the tail of a transcript: off the async workers.
+    let links = tokio::task::spawn_blocking(move || {
+        manager
+            .registry()
+            .get(&session.agent_plugin_id)
+            .and_then(|p| {
+                p.file_links(&crate::plugins::usage::TranscriptContext {
+                    cwd: PathBuf::from(&session.working_directory),
+                    started_at_ms: session.created_at,
+                    native_session_id: session.agent_session_id.clone(),
+                })
+            })
+            .unwrap_or_default()
+    })
+    .await
+    .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, format!("task join: {e}")))?;
+    Ok(Json(serde_json::json!({ "links": links })))
 }
 
 #[derive(Debug, Deserialize)]
