@@ -342,13 +342,7 @@ impl SessionManager {
             .collect();
         let text = forum::prompt(&workspace.name, &topics, cmd);
         // Only agents' tags: the turn this starts answers them.
-        let for_agent = tags_only;
-        handle.send_input(text.as_bytes())?;
-        self.note_prompt(session, text.as_bytes(), for_agent);
-        std::thread::sleep(copilot::SUBMIT_DELAY);
-        handle.send_input(b"\r")?;
-        self.note_prompt(session, b"\r", for_agent);
-        Ok(())
+        self.type_prompt(session, handle.as_ref(), &text, tags_only)
     }
 }
 

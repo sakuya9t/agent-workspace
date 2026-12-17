@@ -1203,6 +1203,30 @@ impl SessionManager {
         }
     }
 
+    /// Type `text` into session `id` as ASM's own prompt and submit it
+    /// (`for_agent` as in [`Self::note_prompt`]). Blocking.
+    ///
+    /// When the app has asked for bracketed paste, the text goes in as one
+    /// paste, the way a terminal pastes. Typed as keys, it arrives faster than
+    /// anyone types, and the agent has to guess whether it is a paste. Codex
+    /// can still hold part of it as one when the Enter comes. The Enter then
+    /// becomes a newline and the prompt stays in the input box. The Enter
+    /// follows on its own after [`crate::copilot::SUBMIT_DELAY`].
+    pub(super) fn type_prompt(
+        &self,
+        id: &str,
+        handle: &dyn BackendSession,
+        text: &str,
+        for_agent: bool,
+    ) -> Result<()> {
+        handle.send_input(&prompt_input(text, handle.bracketed_paste()))?;
+        self.note_prompt(id, text.as_bytes(), for_agent);
+        std::thread::sleep(crate::copilot::SUBMIT_DELAY);
+        handle.send_input(b"\r")?;
+        self.note_prompt(id, b"\r", for_agent);
+        Ok(())
+    }
+
     /// How many wheel-up reports `id`'s app is holding: how far it has been
     /// scrolled back from its live tail, by any client (see [`wheel`]). An
     /// attaching client reads it, because the app keeps that position after the
@@ -1256,6 +1280,20 @@ fn risky(plugin: &dyn AgentPlugin, ctx: &AgentContext) -> bool {
 /// Whether input submits a line: it holds a CR or LF.
 fn submits(data: &[u8]) -> bool {
     data.iter().any(|&b| b == b'\r' || b == b'\n')
+}
+
+/// The bytes that put `text` in an app's input box: a bracketed paste when
+/// `bracketed`, else the text as typed. Escapes are dropped from a paste, so
+/// the text can't end it early and have the rest read as keys.
+fn prompt_input(text: &str, bracketed: bool) -> Vec<u8> {
+    if !bracketed {
+        return text.as_bytes().to_vec();
+    }
+    let mut out = Vec::with_capacity(text.len() + 12);
+    out.extend_from_slice(b"\x1b[200~");
+    out.extend(text.bytes().filter(|&b| b != 0x1b));
+    out.extend_from_slice(b"\x1b[201~");
+    out
 }
 
 /// Spell the worktree root the way git will report the worktrees under it.
@@ -1470,6 +1508,8 @@ mod tests {
         /// Canned rendered screen returned by `screen_text` (for screen-based
         /// attention tests); empty for the byte-stream mocks.
         screen: String,
+        /// What `bracketed_paste` reports: whether the app asked for pastes.
+        bracketed_paste: bool,
         /// Where `send_input` records what was typed, under the session's id.
         input_log: Option<(String, InputLog)>,
     }
@@ -1493,6 +1533,9 @@ mod tests {
         }
         fn screen_text(&self) -> String {
             self.screen.clone()
+        }
+        fn bracketed_paste(&self) -> bool {
+            self.bracketed_paste
         }
         fn send_input(&self, data: &[u8]) -> Result<()> {
             if let Some((id, log)) = &self.input_log {
@@ -1526,6 +1569,7 @@ mod tests {
             status_rx,
             seq: AtomicU64::new(0),
             screen: String::new(),
+            bracketed_paste: false,
             input_log: None,
         })
     }
@@ -1570,6 +1614,8 @@ mod tests {
         creates: Arc<Mutex<Vec<BackendSpawnSpec>>>,
         /// Records what is typed into sessions `create` made.
         inputs: InputLog,
+        /// Whether the apps in sessions `create` makes ask for bracketed paste.
+        bracketed_paste: bool,
     }
 
     impl SessionBackend for MockBackend {
@@ -1590,6 +1636,7 @@ mod tests {
                 status_rx,
                 seq: AtomicU64::new(0),
                 screen: String::new(),
+                bracketed_paste: self.bracketed_paste,
                 input_log: Some((id, self.inputs.clone())),
             }))
         }
@@ -2777,6 +2824,7 @@ mod tests {
             status_rx,
             seq: AtomicU64::new(0),
             screen: screen.to_string(),
+            bracketed_paste: false,
             input_log: None,
         })
     }
@@ -3699,7 +3747,11 @@ mod tests {
     /// A manager whose registry has a shell, Claude and Codex, with the forum's
     /// workspace registered.
     fn pair_manager() -> (Arc<SessionManager>, Arc<MockBackend>, PathBuf, String) {
-        let backend = Arc::new(MockBackend::default());
+        pair_manager_with(MockBackend::default())
+    }
+
+    fn pair_manager_with(backend: MockBackend) -> (Arc<SessionManager>, Arc<MockBackend>, PathBuf, String) {
+        let backend = Arc::new(backend);
         let dir = std::env::temp_dir().join(format!("asm-test-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let shell = PluginRegistry::with_builtins().get("shell").unwrap();
@@ -3872,6 +3924,36 @@ mod tests {
         assert_eq!(prompts(&backend, &a.id).len(), 1);
         assert_eq!(prompts(&backend, &b.id).len(), 2);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_prompt_goes_in_as_a_paste_when_the_app_asks_for_pastes() {
+        let (manager, backend, dir, root) = pair_manager_with(MockBackend {
+            bracketed_paste: true,
+            ..Default::default()
+        });
+        let a = forum_agent(&manager, &root, "codex");
+        let t0 = now_millis() + 60_000;
+        manager.forum_tick(t0);
+        let topic = post(&manager, None, "Training strategy", "What could we be overlooking?");
+        manager.forum_tick(t0 + 5_000);
+        let typed = typed_into(&backend, &a.id);
+        assert_eq!(typed.len(), 2, "{typed:?}");
+        assert!(
+            typed[0].starts_with(&format!(
+                "\x1b[200~[ASM] Forum of workspace \"shared\": the user posted in #{topic}"
+            )),
+            "{typed:?}"
+        );
+        assert!(typed[0].ends_with("\x1b[201~"), "{typed:?}");
+        assert_eq!(typed[1], "\r", "Enter on its own, after the paste");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_pasted_prompt_cannot_end_its_paste_early() {
+        assert_eq!(prompt_input("hi", false), b"hi");
+        assert_eq!(prompt_input("a\x1b[201~\rb", true), b"\x1b[200~a[201~\rb\x1b[201~");
     }
 
     #[tokio::test]

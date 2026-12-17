@@ -205,6 +205,10 @@ impl BackendSession for NativeSession {
         self.parser.lock().screen().contents()
     }
 
+    fn bracketed_paste(&self) -> bool {
+        self.parser.lock().screen().bracketed_paste()
+    }
+
     fn send_input(&self, data: &[u8]) -> Result<()> {
         let mut w = self.writer.lock();
         w.write_all(data).context("writing pty input")?;

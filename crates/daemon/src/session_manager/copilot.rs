@@ -557,11 +557,7 @@ impl SessionManager {
         };
         let main_label = Author::session(&main.id, &main.agent_plugin_id).label;
         let text = copilot::nudge(kind, &main_label, minutes, pair.thread_id, cmd, for_agent);
-        copilot.send_input(text.as_bytes())?;
-        self.note_prompt(&pair.copilot_id, text.as_bytes(), for_agent);
-        std::thread::sleep(copilot::SUBMIT_DELAY);
-        copilot.send_input(b"\r")?;
-        self.note_prompt(&pair.copilot_id, b"\r", for_agent);
+        self.type_prompt(&pair.copilot_id, copilot.as_ref(), &text, for_agent)?;
 
         // What it is about to look at: the next checkpoint compares with this.
         let print = copilot::fingerprint(&dir);

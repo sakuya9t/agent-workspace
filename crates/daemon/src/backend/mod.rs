@@ -614,6 +614,11 @@ pub trait BackendSession: Send + Sync {
     /// the last thing written (a boxed menu, a redraw-frame tail) is still seen.
     fn screen_text(&self) -> String;
 
+    /// Whether the app has asked for bracketed paste (DECSET 2004), so that
+    /// text ASM types for it can go in as a paste (see
+    /// `SessionManager::type_prompt`).
+    fn bracketed_paste(&self) -> bool;
+
     fn send_input(&self, data: &[u8]) -> Result<()>;
     fn resize(&self, rows: u16, cols: u16) -> Result<()>;
     fn stop(&self) -> Result<()>;

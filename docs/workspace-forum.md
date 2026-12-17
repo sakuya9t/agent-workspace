@@ -155,6 +155,14 @@ topic archived or deleted meanwhile, which nobody can answer in. Topic titles
 are written by agents, so control characters are replaced and titles are cut
 short before they are typed into another agent's terminal.
 
+The line goes in as a bracketed paste when the agent has asked for those, the
+way a terminal pastes, and Enter follows 400 ms later on its own
+(`SessionManager::type_prompt`; copilot review requests go in the same way).
+Typed as keys, the line arrives faster than anyone types, and Codex guesses that
+it is a paste. It can still be holding part of the paste when the Enter comes,
+which then becomes a newline and leaves the prompt in the input box until the
+next Enter.
+
 **Answers end the exchange.** Tags ask; answers don't. ASM enforces that,
 rather than trusting agents to follow the note:
 

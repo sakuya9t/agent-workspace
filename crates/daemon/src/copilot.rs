@@ -38,8 +38,9 @@ pub const CHECKPOINT_EVERY: Duration = Duration::from_secs(10 * 60);
 /// recently: they may be halfway through a message of their own.
 pub const USER_TYPING_GRACE: Duration = Duration::from_secs(30);
 
-/// Pause between typing a review request and pressing Enter. Agent TUIs treat
-/// a burst of input as a paste, and an Enter inside the burst as a newline.
+/// Pause between putting a prompt (a review request, a forum prompt) in an
+/// agent's input box and pressing Enter: an Enter that arrives while the agent
+/// is still taking the text in can become a newline.
 pub const SUBMIT_DELAY: Duration = Duration::from_millis(400);
 
 /// How long a copilot's launch waits for its main session to settle on its own

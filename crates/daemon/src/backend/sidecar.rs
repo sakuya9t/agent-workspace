@@ -355,6 +355,10 @@ impl BackendSession for SidecarSession {
         self.parser.lock().screen().contents()
     }
 
+    fn bracketed_paste(&self) -> bool {
+        self.parser.lock().screen().bracketed_paste()
+    }
+
     fn send_input(&self, data: &[u8]) -> Result<()> {
         self.client.send_input(&self.session_id, data);
         Ok(())
