@@ -32,6 +32,21 @@ impl SessionManager {
             // the *right* conversation later — see `capture_native_id`.
             let mut native_captured = false;
 
+            // A session can already be terminal before the monitor task is
+            // scheduled (e.g. a fast-exiting child, or a tombstone adopted
+            // after dying mid-reconcile). `watch::Receiver::changed` only
+            // fires on *subsequent* updates, so check the initial state first.
+            let initial = status_rx.borrow_and_update().clone();
+            if initial.is_terminal() {
+                self.clone()
+                    .capture_native_id(&id, plugin.clone(), started_at)
+                    .await;
+                self.on_exit(&id, &handle, started_at, initial, plugin.as_ref())
+                    .await;
+                self.interactions.lock().remove(&id);
+                return;
+            }
+
             loop {
                 // Only a *working* session needs the close idle watch; a blocked
                 // session is sticky (stays until viewed/answered) and silence
@@ -56,10 +71,7 @@ impl SessionManager {
 
                 tokio::select! {
                     changed = status_rx.changed() => {
-                        if changed.is_err() {
-                            break;
-                        }
-                        let st = status_rx.borrow().clone();
+                        let st = status_rx.borrow_and_update().clone();
                         if st.is_terminal() {
                             // Last chance: a session that died inside the first
                             // capture tick still has a transcript on disk, and is
@@ -68,6 +80,9 @@ impl SessionManager {
                                 self.clone().capture_native_id(&id, plugin.clone(), started_at).await;
                             }
                             self.on_exit(&id, &handle, started_at, st, plugin.as_ref()).await;
+                            break;
+                        }
+                        if changed.is_err() {
                             break;
                         }
                     }

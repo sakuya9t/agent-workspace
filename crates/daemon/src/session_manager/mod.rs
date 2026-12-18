@@ -702,32 +702,47 @@ impl SessionManager {
                 }
             }
         }
-        let handle = self.live_handle(id);
-        match handle {
-            Some(h) => {
-                // Record intent first so the monitor keeps `stopped` on exit.
+        enum StopAction {
+            Handle(Arc<dyn BackendSession>),
+            Detached,
+            None,
+        }
+        let action = {
+            let live = self.live.lock();
+            if let Some(h) = live.get(id).cloned() {
+                // Record intent first (while holding `live`) so the monitor
+                // keeps `stopped` on exit and a concurrent reconcile cannot
+                // overwrite it back to `running`.
                 self.db
                     .update_status(id, SessionStatus::Stopped, None, now_millis())?;
-                h.stop()?;
-            }
-            None => {
+                StopAction::Handle(h)
+            } else {
                 let s = self
                     .db
                     .get_session(id)?
                     .ok_or_else(|| anyhow!("no such session"))?;
                 if !s.status.is_definitively_ended() {
                     // No handle, yet not known to be over (`indeterminate`, or a
-                    // live row we hold no handle for). Stop means stop: end
-                    // anything the holder still runs under this id, then record
-                    // it as a deliberate stop. That includes dropping the
+                    // live row we hold no handle for — e.g. still adopting at
+                    // startup). Record `stopped` under `live` first so an
+                    // in-flight `adopt` committing under `live` sees the
+                    // terminal row and discards its handle instead of flipping
+                    // the row back to `running`. That also drops the
                     // indeterminate advisory badge, as the monitor does for a
                     // user-ended session.
-                    self.backend.kill_detached(id);
                     let now = now_millis();
                     self.db.update_status(id, SessionStatus::Stopped, None, now)?;
                     self.db.set_attention(id, AttentionState::None, None, now)?;
+                    StopAction::Detached
+                } else {
+                    StopAction::None
                 }
             }
+        };
+        match action {
+            StopAction::Handle(h) => h.stop()?,
+            StopAction::Detached => self.backend.kill_detached(id),
+            StopAction::None => {}
         }
         self.db
             .get_session(id)?
@@ -991,27 +1006,89 @@ impl SessionManager {
                         skipped += 1;
                         continue;
                     };
+                    if sess.status.is_terminal() {
+                        // Ended (e.g. user clicked Stop after READY_WAIT
+                        // expired) while earlier sessions in this pass were
+                        // still adopting. Never resurrect a stopped/ended row.
+                        tracing::info!(
+                            session = %id,
+                            status = %sess.status.as_str(),
+                            "session already terminal mid-reconcile; skipping adopt"
+                        );
+                        continue;
+                    }
                     let plugin = self.registry.get(&sess.agent_plugin_id);
                     match self.backend.adopt(&id, sess.rows, sess.cols) {
                         Ok(Some(handle)) => {
-                            self.live.lock().insert(id.clone(), handle.clone());
-                            // Alive now, so it started in this boot. Also stamps
-                            // rows from before `boot_id` existed.
-                            self.stamp_boot(&id);
-                            self.db
-                                .update_status(&id, SessionStatus::Running, None, now_millis())?;
-                            self.clone().spawn_monitor(
-                                id.clone(),
-                                handle,
-                                sess.created_at,
-                                plugin.clone(),
-                            );
-                            adopted += 1;
-                            tracing::info!(session = %id, "adopted live holder session");
+                            enum Commit {
+                                Adopted,
+                                AlreadyLive,
+                                EndedOrVanished,
+                            }
+                            let commit = {
+                                let mut live = self.live.lock();
+                                if live.contains_key(&id) {
+                                    Commit::AlreadyLive
+                                } else {
+                                    match self.db.get_session(&id)? {
+                                        Some(current) if !current.status.is_terminal() => {
+                                            live.insert(id.clone(), handle.clone());
+                                            // Alive now, so it started in this boot. Also stamps
+                                            // rows from before `boot_id` existed.
+                                            self.stamp_boot(&id);
+                                            self.db.update_status(
+                                                &id,
+                                                SessionStatus::Running,
+                                                None,
+                                                now_millis(),
+                                            )?;
+                                            Commit::Adopted
+                                        }
+                                        _ => Commit::EndedOrVanished,
+                                    }
+                                }
+                            };
+                            match commit {
+                                Commit::Adopted => {
+                                    self.clone().spawn_monitor(
+                                        id.clone(),
+                                        handle,
+                                        sess.created_at,
+                                        plugin.clone(),
+                                    );
+                                    adopted += 1;
+                                    tracing::info!(session = %id, "adopted live holder session");
+                                }
+                                Commit::AlreadyLive => {}
+                                Commit::EndedOrVanished => {
+                                    // Stopped or deleted while `adopt` was
+                                    // replaying cold history: close the
+                                    // backend stream so its drain task exits,
+                                    // and leave the DB row as it is.
+                                    self.backend.end_session_stream(&id, StreamEnd::Vanished);
+                                    tracing::info!(
+                                        session = %id,
+                                        "session ended while adopt was in flight; discarding adopted handle"
+                                    );
+                                }
+                            }
                         }
                         Ok(None) | Err(_) => {
-                            self.reconcile_indeterminate(&id)?;
-                            reconciled += 1;
+                            let marked = {
+                                let live = self.live.lock();
+                                !live.contains_key(&id)
+                                    && self
+                                        .db
+                                        .get_session(&id)?
+                                        .is_some_and(|s| !s.status.is_terminal())
+                                    && {
+                                        self.reconcile_indeterminate(&id)?;
+                                        true
+                                    }
+                            };
+                            if marked {
+                                reconciled += 1;
+                            }
                         }
                     }
                 }
@@ -1027,25 +1104,57 @@ impl SessionManager {
                                 signal: entry.exit_signal,
                             },
                         );
+                        reconciled += 1;
                     } else {
-                        let (status, code) = if entry.exit_signal != 0 {
-                            (SessionStatus::Failed, None)
-                        } else {
-                            (SessionStatus::Exited, Some(entry.exit_code))
+                        let marked = {
+                            let live = self.live.lock();
+                            if live.contains_key(&id) {
+                                false
+                            } else if self
+                                .db
+                                .get_session(&id)?
+                                .is_some_and(|s| !s.status.is_terminal())
+                            {
+                                let (status, code) = if entry.exit_signal != 0 {
+                                    (SessionStatus::Failed, None)
+                                } else {
+                                    (SessionStatus::Exited, Some(entry.exit_code))
+                                };
+                                self.db.update_status(&id, status, code, now_millis())?;
+                                true
+                            } else {
+                                false
+                            }
                         };
-                        self.db.update_status(&id, status, code, now_millis())?;
+                        if marked {
+                            reconciled += 1;
+                        }
                     }
-                    reconciled += 1;
                 }
                 None => {
                     // Absent from the holder: it died → outcome unknown. Close a
                     // still-live stream so its monitor stops, then mark the row.
-                    if in_live {
+                    let (removed_live, marked) = {
+                        let mut live = self.live.lock();
+                        let removed = live.remove(&id).is_some();
+                        let marked = if self
+                            .db
+                            .get_session(&id)?
+                            .is_some_and(|s| !s.status.is_terminal())
+                        {
+                            self.reconcile_indeterminate(&id)?;
+                            true
+                        } else {
+                            false
+                        };
+                        (removed, marked)
+                    };
+                    if removed_live {
                         self.backend.end_session_stream(&id, StreamEnd::Vanished);
-                        self.live.lock().remove(&id);
                     }
-                    self.reconcile_indeterminate(&id)?;
-                    reconciled += 1;
+                    if marked {
+                        reconciled += 1;
+                    }
                 }
             }
         }
@@ -1595,6 +1704,9 @@ mod tests {
         /// Signalled on entry to `adopt()`, so a test can assert on the state the
         /// daemon serves *while* a pass is still running.
         adopt_entered: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+        /// Optional gate that blocks `adopt()` until a test sends `()` (so a
+        /// test can interleave `stop_session` deterministically mid-adopt).
+        adopt_gate: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
         /// Stand in for the real cost of adoption (a holder round-trip per
         /// session — seconds, for a large set).
         adopt_delay: Duration,
@@ -1657,6 +1769,9 @@ mod tests {
         ) -> Result<Option<Arc<dyn BackendSession>>> {
             if let Some(tx) = &self.adopt_entered {
                 let _ = tx.send(());
+            }
+            if let Some(gate) = &self.adopt_gate {
+                let _ = gate.lock().recv();
             }
             std::thread::sleep(self.adopt_delay);
             Ok(self.adopt_ok.then(mock_session))
@@ -2191,6 +2306,168 @@ mod tests {
             manager.get_session("s-ghost").unwrap().is_none(),
             "reconcile must not manufacture a row either"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn reconcile_skips_session_stopped_before_adopt() {
+        // Reproduces the startup-reconcile race: `live_ids` and `holder` were
+        // snapshotted while the session was running, then a `/stop` timed out
+        // READY_WAIT, killed the detached child, and wrote `stopped` before
+        // reconcile reached this id. Reconcile must not re-adopt it or flip its
+        // DB row back to `running`.
+        let backend = Arc::new(MockBackend {
+            keep_on_shutdown: true,
+            adopt_ok: true,
+            ..Default::default()
+        });
+        let (manager, dir) = test_manager_with(backend);
+        insert_running(&manager.db, "s-stopped");
+        manager
+            .db
+            .update_status("s-stopped", SessionStatus::Stopped, None, now_millis())
+            .unwrap();
+
+        manager
+            .reconcile_live_ids(
+                vec!["s-stopped".to_string()],
+                vec![holder_entry("s-stopped", true, 0, 0)],
+            )
+            .unwrap();
+
+        assert!(
+            manager.live_handle("s-stopped").is_none(),
+            "a stopped row must not be re-adopted"
+        );
+        assert_eq!(
+            manager.get_session("s-stopped").unwrap().unwrap().status,
+            SessionStatus::Stopped
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn reconcile_does_not_overwrite_stopped_row_when_holder_dead_or_absent() {
+        let backend = Arc::new(MockBackend {
+            keep_on_shutdown: true,
+            ..Default::default()
+        });
+        let (manager, dir) = test_manager_with(backend);
+        for id in ["s-dead", "s-absent"] {
+            insert_running(&manager.db, id);
+            manager
+                .db
+                .update_status(id, SessionStatus::Stopped, None, now_millis())
+                .unwrap();
+        }
+
+        manager
+            .reconcile_live_ids(
+                vec!["s-dead".to_string(), "s-absent".to_string()],
+                vec![holder_entry("s-dead", false, 0, 9)],
+            )
+            .unwrap();
+
+        assert_eq!(
+            manager.get_session("s-dead").unwrap().unwrap().status,
+            SessionStatus::Stopped
+        );
+        assert_eq!(
+            manager.get_session("s-absent").unwrap().unwrap().status,
+            SessionStatus::Stopped
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_while_adopt_in_flight_does_not_resurrect_session() {
+        // `stop_session` arrives while `backend.adopt` is mid-flight replaying
+        // cold history. Once `adopt` returns, reconcile must notice the row is
+        // now `stopped`, discard the adopted handle, and tear down its stream.
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let end_calls = Arc::new(Mutex::new(Vec::new()));
+        let detached_kills = Arc::new(Mutex::new(Vec::new()));
+        let backend = Arc::new(MockBackend {
+            keep_on_shutdown: true,
+            holder: vec![holder_entry("s-race", true, 0, 0)],
+            adopt_ok: true,
+            adopt_entered: Some(entered_tx),
+            adopt_gate: Some(Mutex::new(release_rx)),
+            end_calls: end_calls.clone(),
+            detached_kills: detached_kills.clone(),
+            ..Default::default()
+        });
+        let (manager, dir) = test_manager_with(backend);
+        insert_running(&manager.db, "s-race");
+
+        let mgr = manager.clone();
+        let reconcile = tokio::task::spawn_blocking(move || mgr.startup_reconcile().unwrap());
+
+        entered_rx.recv().await.unwrap();
+        let stopped = manager.stop_session("s-race", false).unwrap();
+        assert_eq!(stopped.status, SessionStatus::Stopped);
+        assert_eq!(detached_kills.lock().as_slice(), &["s-race".to_string()]);
+
+        release_tx.send(()).unwrap();
+        reconcile.await.unwrap();
+
+        assert!(
+            manager.live_handle("s-race").is_none(),
+            "adopted handle must be discarded when stopped mid-adopt"
+        );
+        assert_eq!(
+            manager.get_session("s-race").unwrap().unwrap().status,
+            SessionStatus::Stopped,
+            "DB row must stay stopped, never flipped back to running"
+        );
+        assert_eq!(
+            end_calls.lock().as_slice(),
+            &[("s-race".to_string(), "vanished".to_string())]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn monitor_finalizes_session_already_terminal_at_spawn() {
+        // If a backend handle reaches a terminal status before `spawn_monitor`
+        // subscribes (e.g. a caught-up tombstone adopted mid-reconcile), the
+        // monitor must still finalize the DB row and remove it from `live`.
+        let (manager, dir) = test_manager();
+        insert_running(&manager.db, "s-early");
+        let (tx, _) = broadcast::channel(16);
+        let (status_tx, status_rx) = watch::channel(BackendStatus::Running);
+        let _ = status_tx.send(BackendStatus::Exited(0));
+        let handle: Arc<dyn BackendSession> = Arc::new(MockSession {
+            tx,
+            status_tx,
+            status_rx,
+            seq: AtomicU64::new(0),
+            screen: String::new(),
+            bracketed_paste: false,
+            input_log: None,
+        });
+        manager.live.lock().insert("s-early".into(), handle.clone());
+
+        manager
+            .clone()
+            .spawn_monitor("s-early".into(), handle, now_millis(), None);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let s = manager.get_session("s-early").unwrap().unwrap();
+            if s.status == SessionStatus::Exited {
+                assert_eq!(s.exit_code, Some(0));
+                assert!(manager.live_handle("s-early").is_none());
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "monitor never finalized already-terminal handle (status={:?})",
+                s.status
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

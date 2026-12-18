@@ -88,7 +88,7 @@ impl SessionBackend for SidecarBackend {
             // seq from 0.
             let (parser, history) = fresh_emulator(rows, cols);
             Ok(SidecarSession::spawn(
-                session_id, client, events, rx, parser, history, 0, 0,
+                session_id, client, events, rx, parser, history, 0, 0, None,
             ))
         })?;
         Ok(session)
@@ -135,13 +135,13 @@ impl SessionBackend for SidecarBackend {
             // emulator and history ring, not just the (already gated) persist —
             // duplicating the scrollback cold-stitch adopt just made exact.
             let rx = client.route(&sid, consumed);
-            let persist_from = match client
+            let (persist_from, stream_start) = match client
                 .attach(&sid, wire::AttachMode::FromCursor, consumed)
                 .await
             {
                 // Exact: cold history ends at `consumed`; the ring holds the
                 // un-drained tail `(consumed..head]` (all genuinely new → persist).
-                Ok(_head) => consumed,
+                Ok(_head) => (consumed, consumed),
                 Err(AttachError::Gap { earliest }) => {
                     // The ring wrapped past `consumed` while the daemon was down:
                     // bytes `(consumed..earliest)` are gone from both tiers. Show a
@@ -152,25 +152,77 @@ impl SessionBackend for SidecarBackend {
                     super::render_gap_marker(&parser, &history, lost);
                     match client.attach(&sid, wire::AttachMode::FromEarliest, 0).await {
                         Ok(_) => {}
-                        Err(AttachError::Conn(e)) => return Err(e),
-                        Err(_) => {}
+                        Err(AttachError::Code(c)) => {
+                            tracing::warn!(session = %sid, code = c, "cannot adopt session after ring gap");
+                            client.unroute(&sid);
+                            return Ok(None);
+                        }
+                        Err(AttachError::Gap { .. }) => {
+                            client.unroute(&sid);
+                            return Ok(None);
+                        }
+                        Err(AttachError::Conn(e)) => {
+                            client.unroute(&sid);
+                            return Err(e);
+                        }
                     }
                     // We did not land where we asked: the stream now resumes at
                     // the ring tail, so that — not `consumed` — is what a
                     // reconnect must ask for. (`persist_from` stays `consumed`:
                     // everything past it is genuinely new to cold history.)
                     client.set_stream_cursor(&sid, earliest);
-                    consumed
+                    (consumed, earliest)
                 }
                 Err(AttachError::Code(c)) => {
                     tracing::warn!(session = %sid, code = c, "cannot adopt session");
                     client.unroute(&sid);
                     return Ok(None);
                 }
-                Err(AttachError::Conn(e)) => return Err(e),
+                Err(AttachError::Conn(e)) => {
+                    client.unroute(&sid);
+                    return Err(e);
+                }
+            };
+            // Verify liveness *after* `attach` completes on the holder. Per
+            // `asmux-protocol.md`, attaching to a tombstone succeeds (to replay
+            // the ring tail) without emitting `SessionExited`. If the session
+            // died between the initial `holder_list` and our `attach`, waiting
+            // for `SessionExited` would strand it in `Running` forever:
+            // - still `alive` => our attach saw it live, so any later exit will
+            //   deliver `SessionExited`;
+            // - dead tombstone => drain any un-read tail up to `head_cursor`,
+            //   then emit its recorded exit so the monitor finalizes it;
+            // - absent => evicted/gone before we attached; decline adoption.
+            let pending_exit = match client.list().await {
+                Ok(infos) => match infos.into_iter().find(|i| i.id == sid) {
+                    Some(info) if info.alive => None,
+                    Some(info) => Some(PendingExit {
+                        head_cursor: info.head_cursor,
+                        code: info.exit_code,
+                        signal: info.exit_signal,
+                        stream_start,
+                    }),
+                    None => {
+                        tracing::warn!(session = %sid, "session absent from holder after adopt attach");
+                        client.unroute(&sid);
+                        return Ok(None);
+                    }
+                },
+                Err(e) => {
+                    client.unroute(&sid);
+                    return Err(e);
+                }
             };
             let s = SidecarSession::spawn(
-                sid, client, events, rx, parser, history, persist_from, seq_start,
+                sid,
+                client,
+                events,
+                rx,
+                parser,
+                history,
+                persist_from,
+                seq_start,
+                pending_exit,
             );
             Ok(Some(s))
         })?;
@@ -225,7 +277,7 @@ impl SessionBackend for SidecarBackend {
                 });
             }
             Ok(SidecarSession::spawn(
-                sid, client, events, rx, parser, history, 0, seq,
+                sid, client, events, rx, parser, history, 0, seq, None,
             ))
         })?;
         Ok(session)
@@ -273,6 +325,7 @@ impl SidecarSession {
         history: Arc<Mutex<HistoryRing>>,
         persist_from: u64,
         seq_start: u64,
+        pending_exit: Option<PendingExit>,
     ) -> Arc<dyn BackendSession> {
         let (tx, _keep) = broadcast::channel::<Arc<[u8]>>(BROADCAST_CAP);
         let (status_tx, status_rx) = watch::channel(BackendStatus::Running);
@@ -299,6 +352,7 @@ impl SidecarSession {
             status_tx,
             rx,
             persist_from,
+            pending_exit,
         }));
 
         session
@@ -385,6 +439,26 @@ impl BackendSession for SidecarSession {
     }
 }
 
+/// Exit record observed right after adopting a session that had already become
+/// a tombstone in the holder. `drain_loop` persists any remaining replay output
+/// up to `head_cursor`, then delivers this exit status since `asmux` does not
+/// emit `SessionExited` for a tombstone attach.
+#[derive(Clone, Copy)]
+struct PendingExit {
+    head_cursor: u64,
+    code: i32,
+    signal: i32,
+    stream_start: u64,
+}
+
+fn exit_backend_status(code: i32, signal: i32) -> BackendStatus {
+    if signal != 0 {
+        BackendStatus::Failed(format!("signalled ({signal})"))
+    } else {
+        BackendStatus::Exited(code)
+    }
+}
+
 /// Inputs to the per-session drain task, grouped to keep the spawn call legible.
 struct DrainCtx {
     session_id: String,
@@ -397,6 +471,7 @@ struct DrainCtx {
     status_tx: watch::Sender<BackendStatus>,
     rx: mpsc::UnboundedReceiver<StreamEvent>,
     persist_from: u64,
+    pending_exit: Option<PendingExit>,
 }
 
 /// Pull raw output off the asmux client; feed the emulator, broadcast, persist.
@@ -414,8 +489,17 @@ async fn drain_loop(ctx: DrainCtx) {
         status_tx,
         mut rx,
         persist_from,
+        pending_exit,
     } = ctx;
     let mut parser_ok = true;
+
+    if let Some(ex) = pending_exit {
+        if ex.stream_start >= ex.head_cursor {
+            let _ = status_tx.send(exit_backend_status(ex.code, ex.signal));
+            client.unroute(&session_id);
+            return;
+        }
+    }
 
     while let Some(ev) = rx.recv().await {
         match ev {
@@ -456,14 +540,17 @@ async fn drain_loop(ctx: DrainCtx) {
                         head_cursor: cursor,
                     });
                 }
+
+                if let Some(ex) = pending_exit {
+                    if cursor >= ex.head_cursor {
+                        let _ = status_tx.send(exit_backend_status(ex.code, ex.signal));
+                        client.unroute(&session_id);
+                        break;
+                    }
+                }
             }
             StreamEvent::Exited { code, signal } => {
-                let status = if signal != 0 {
-                    BackendStatus::Failed(format!("signalled ({signal})"))
-                } else {
-                    BackendStatus::Exited(code)
-                };
-                let _ = status_tx.send(status);
+                let _ = status_tx.send(exit_backend_status(code, signal));
                 break;
             }
             StreamEvent::Detached { reason } => {
@@ -494,6 +581,12 @@ async fn drain_loop(ctx: DrainCtx) {
                     continue;
                 }
                 // Superseded / server shutdown / purged: nothing to resync.
+                // If we already knew the session exited (tombstone replay
+                // interrupted by purge), still deliver that terminal status.
+                if let Some(ex) = pending_exit {
+                    let _ = status_tx.send(exit_backend_status(ex.code, ex.signal));
+                    client.unroute(&session_id);
+                }
                 tracing::warn!(session = %session_id, reason, "asmux detached this session's stream");
                 break;
             }
@@ -540,6 +633,7 @@ mod tests {
     struct MockHolder {
         attach_steps: Mutex<VecDeque<AttachStep>>,
         attach_calls: Mutex<Vec<(String, wire::AttachMode, u64)>>,
+        listed: Mutex<Vec<super::super::asmux_client::HolderSessionInfo>>,
         creates: Mutex<Vec<BackendSpawnSpec>>,
         routes: Mutex<HashMap<String, MockRoute>>,
         inputs: Mutex<Vec<(String, Vec<u8>)>>,
@@ -552,6 +646,17 @@ mod tests {
         fn with_attach_steps(steps: impl IntoIterator<Item = AttachStep>) -> Arc<Self> {
             Arc::new(Self {
                 attach_steps: Mutex::new(steps.into_iter().collect()),
+                ..Self::default()
+            })
+        }
+
+        fn with_listed(
+            steps: impl IntoIterator<Item = AttachStep>,
+            listed: Vec<super::super::asmux_client::HolderSessionInfo>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                attach_steps: Mutex::new(steps.into_iter().collect()),
+                listed: Mutex::new(listed),
                 ..Self::default()
             })
         }
@@ -581,7 +686,7 @@ mod tests {
         }
 
         async fn list(&self) -> Result<Vec<super::super::asmux_client::HolderSessionInfo>> {
-            Ok(vec![])
+            Ok(self.listed.lock().clone())
         }
 
         async fn attach(
@@ -883,8 +988,17 @@ mod tests {
         )
         .await;
 
-        let holder =
-            MockHolder::with_attach_steps([AttachStep::Gap(20), AttachStep::Ok(24)]);
+        let holder = MockHolder::with_listed(
+            [AttachStep::Gap(20), AttachStep::Ok(24)],
+            vec![super::super::asmux_client::HolderSessionInfo {
+                id: "adopted".into(),
+                alive: true,
+                exit_code: 0,
+                exit_signal: 0,
+                head_cursor: 24,
+                pid: 0,
+            }],
+        );
         let backend = SidecarBackend::new(holder.clone(), db.events(), db);
         let session = backend
             .adopt("adopted", 24, 80)
@@ -943,6 +1057,142 @@ mod tests {
 
         assert!(backend.adopt("gone", 24, 80).unwrap().is_none());
         assert_eq!(holder.unroutes.lock().as_slice(), &["gone".to_string()]);
+
+        drop(backend);
+        drop(holder);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn adopt_of_tombstone_drains_tail_then_finalizes() {
+        let (db, dir) = test_db();
+        seed_session(&db, "tombstone");
+        db.events().send(EventMsg {
+            session_id: "tombstone".into(),
+            seq: 1,
+            ts_ms: now_millis(),
+            stream: 0,
+            bytes: b"before\r\n".to_vec(),
+            head_cursor: 8,
+        });
+        wait_until(
+            || db.get_backend_cursor("tombstone").unwrap() == 8,
+            "cold cursor persistence",
+        )
+        .await;
+
+        let holder = MockHolder::with_listed(
+            [AttachStep::Ok(16)],
+            vec![super::super::asmux_client::HolderSessionInfo {
+                id: "tombstone".into(),
+                alive: false,
+                exit_code: 0,
+                exit_signal: 0,
+                head_cursor: 16,
+                pid: 0,
+            }],
+        );
+        let backend = SidecarBackend::new(holder.clone(), db.events(), db.clone());
+        let session = backend
+            .adopt("tombstone", 24, 80)
+            .unwrap()
+            .expect("tombstone adopt should still drain remaining tail");
+
+        // Has not received the remaining 8..16 replay bytes yet: still Running.
+        let mut status = session.watch_status();
+        assert_eq!(*status.borrow(), BackendStatus::Running);
+
+        // Emit the final tombstone replay chunk (asmux never sends SessionExited
+        // for a tombstone attach).
+        holder.emit(
+            "tombstone",
+            StreamEvent::Output {
+                data: b"goodbye\n".to_vec(),
+                cursor: 16,
+            },
+        );
+        wait_until(
+            || status.borrow_and_update().clone() == BackendStatus::Exited(0),
+            "tombstone exit status after tail replay",
+        )
+        .await;
+        wait_until(
+            || db.read_events_after("tombstone", 0).unwrap() == b"before\r\ngoodbye\n",
+            "tombstone tail persistence",
+        )
+        .await;
+        assert_eq!(holder.unroutes.lock().as_slice(), &["tombstone".to_string()]);
+
+        drop(session);
+        drop(backend);
+        drop(holder);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn adopt_of_caught_up_tombstone_finalizes_immediately() {
+        let (db, dir) = test_db();
+        seed_session(&db, "caught-up");
+        db.events().send(EventMsg {
+            session_id: "caught-up".into(),
+            seq: 1,
+            ts_ms: now_millis(),
+            stream: 0,
+            bytes: b"done\r\n".to_vec(),
+            head_cursor: 6,
+        });
+        wait_until(
+            || db.get_backend_cursor("caught-up").unwrap() == 6,
+            "cold cursor persistence",
+        )
+        .await;
+
+        let holder = MockHolder::with_listed(
+            [AttachStep::Ok(6)],
+            vec![super::super::asmux_client::HolderSessionInfo {
+                id: "caught-up".into(),
+                alive: false,
+                exit_code: 0,
+                exit_signal: 15,
+                head_cursor: 6,
+                pid: 0,
+            }],
+        );
+        let backend = SidecarBackend::new(holder.clone(), db.events(), db);
+        let session = backend
+            .adopt("caught-up", 24, 80)
+            .unwrap()
+            .expect("caught-up tombstone handle");
+
+        let mut status = session.watch_status();
+        wait_until(
+            || {
+                matches!(
+                    &*status.borrow_and_update(),
+                    BackendStatus::Failed(reason) if reason == "signalled (15)"
+                )
+            },
+            "immediate tombstone exit without any output frames",
+        )
+        .await;
+        assert_eq!(holder.unroutes.lock().as_slice(), &["caught-up".to_string()]);
+
+        drop(session);
+        drop(backend);
+        drop(holder);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn adopt_declines_when_session_absent_from_post_attach_list() {
+        let (db, dir) = test_db();
+        seed_session(&db, "evicted");
+        let holder = MockHolder::with_listed([AttachStep::Ok(0)], vec![]);
+        let backend = SidecarBackend::new(holder.clone(), db.events(), db);
+
+        assert!(backend.adopt("evicted", 24, 80).unwrap().is_none());
+        assert_eq!(holder.unroutes.lock().as_slice(), &["evicted".to_string()]);
 
         drop(backend);
         drop(holder);
