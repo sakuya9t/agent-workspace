@@ -528,30 +528,38 @@ async function req<T>(t: Target, path: string, init?: RequestInit): Promise<T> {
   return res.json() as Promise<T>;
 }
 
-/**
- * POST raw binary (e.g. an attached file or a pasted image Blob) and parse a
- * JSON reply. Mirrors `req`'s auth handling but sends the Blob as-is — fetch
- * derives the multipart boundary-free `Content-Type` from the Blob, so we don't
- * force JSON.
- */
-async function postBlob<T>(t: Target, path: string, blob: Blob): Promise<T> {
-  const headers: Record<string, string> = {
-    "content-type": blob.type || "application/octet-stream",
-  };
-  if (t.token) headers["Authorization"] = `Bearer ${t.token}`;
-  if (t.relayKey) headers["X-ASM-Relay-Key"] = t.relayKey;
+type UploadProgress = (fraction: number) => void;
 
-  let res: Response;
-  try {
-    res = await fetch(baseOf(t.baseUrl) + path, { method: "POST", headers, body: blob });
-  } catch {
-    throw unreachableError(t.baseUrl);
-  }
-  if (!res.ok) {
-    const { msg } = await errorMessage(res);
-    throw Object.assign(new Error(msg), { status: res.status });
-  }
-  return res.json() as Promise<T>;
+// XHR exposes upload progress for raw Blob bodies. The last byte sent
+// still leaves the server's validation and write to wait for.
+function postBlob(
+  t: Target,
+  path: string,
+  blob: Blob,
+  onProgress?: UploadProgress,
+): Promise<StoredAttachment> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", baseOf(t.baseUrl) + path);
+    xhr.setRequestHeader("Content-Type", blob.type || "application/octet-stream");
+    if (t.token) xhr.setRequestHeader("Authorization", `Bearer ${t.token}`);
+    if (t.relayKey) xhr.setRequestHeader("X-ASM-Relay-Key", t.relayKey);
+    xhr.responseType = "json";
+    xhr.upload.onprogress = ({ loaded }) => {
+      if (blob.size) onProgress?.(loaded / blob.size);
+    };
+    xhr.onerror = xhr.onabort = () => reject(unreachableError(t.baseUrl));
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300 && xhr.response?.relative_path) {
+        resolve(xhr.response);
+      } else {
+        const msg = xhr.response?.error || `${xhr.status} ${xhr.statusText}`;
+        reject(Object.assign(new Error(msg), { status: xhr.status }));
+      }
+    };
+    onProgress?.(0);
+    xhr.send(blob);
+  });
 }
 
 /**
@@ -652,7 +660,7 @@ export interface StoredAttachment {
  * the client can reject an oversize file instantly with a clear message instead
  * of uploading it just to collect a 413. The daemon still enforces it.
  */
-export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+export const MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024;
 
 /**
  * Enroll a device against a specific daemon; returns its device token. When the
@@ -1032,11 +1040,12 @@ export const api = {
    * daemon sanitises it and picks the directory itself). A clipboard image is a
    * bare Blob with no name, so it's optional.
    */
-  uploadAttachment: (t: Target, id: string, blob: Blob, name?: string) =>
-    postBlob<StoredAttachment>(
+  uploadAttachment: (t: Target, id: string, blob: Blob, name?: string, onProgress?: UploadProgress) =>
+    postBlob(
       t,
       `/api/sessions/${id}/paste` + (name ? `?name=${encodeURIComponent(name)}` : ""),
       blob,
+      onProgress,
     ),
   /**
    * Upload a file into the session's workspace, under `uploads/`. Unlike
@@ -1049,12 +1058,20 @@ export const api = {
    * with `force`. A directory in the way comes back `400`, since no confirm
    * would make that retry succeed.
    */
-  uploadToWorkspace: (t: Target, id: string, blob: Blob, name: string, force = false) =>
-    postBlob<StoredAttachment>(
+  uploadToWorkspace: (
+    t: Target,
+    id: string,
+    blob: Blob,
+    name: string,
+    force = false,
+    onProgress?: UploadProgress,
+  ) =>
+    postBlob(
       t,
       `/api/sessions/${id}/upload?name=${encodeURIComponent(name)}` +
         (force ? "&force=true" : ""),
       blob,
+      onProgress,
     ),
 };
 

@@ -182,8 +182,13 @@ async function main() {
   }
 
   // --- the same size bound as paste ---
-  const oversize = await put(id, Buffer.alloc(11 * 1024 * 1024, 0x41), "huge.bin");
-  check("oversize (>10 MiB) -> 413", oversize.status === 413, String(oversize.status));
+  const limit = 100 * 1024 * 1024;
+  const big = Buffer.alloc(limit + 1, 0x41);
+  const oversize = await put(id, big, "huge.bin");
+  check("100 MiB + 1 byte -> 413", oversize.status === 413, String(oversize.status));
+
+  const atLimit = await put(id, big.subarray(0, limit), "big.bin");
+  check("100 MiB -> 200", atLimit.status === 200, String(atLimit.status));
 
   const empty = await put(id, Buffer.alloc(0), "nothing.txt");
   check("empty body -> 400", empty.status === 400, String(empty.status));

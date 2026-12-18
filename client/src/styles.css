@@ -382,6 +382,17 @@ body.col-resizing iframe {
   background: var(--panel-2);
   color: var(--text);
 }
+.upload-progress {
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.upload-progress progress {
+  display: block;
+  width: 100%;
+  height: 8px;
+  margin: 4px 0;
+  accent-color: var(--accent);
+}
 .paste-status--busy {
   border-color: var(--accent);
 }

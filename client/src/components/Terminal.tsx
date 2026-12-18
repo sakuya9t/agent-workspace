@@ -1,3 +1,4 @@
+import { UploadProgress } from "./UploadProgress";
 import { useEffect, useRef, useState, type ChangeEvent, type MutableRefObject } from "react";
 import { Terminal as XTerm } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
@@ -140,6 +141,8 @@ export function TerminalView({
   // Transient status for an in-flight / failed image paste or a copy receipt,
   // shown as a small overlay (never written into the terminal, which a TUI
   // would repaint over).
+  const [uploads, setUploads] = useState<Record<string, { label: string; fraction: number }>>({});
+  const nextUpload = useRef(0);
   const [pasteStatus, setPasteStatus] = useState<{
     kind: "busy" | "ok" | "error";
     msg: string;
@@ -172,14 +175,14 @@ export function TerminalView({
       return;
     }
     const isImage = file.type.startsWith("image/");
-    setPasteStatus({
-      kind: "busy",
-      msg: name
-        ? i18n.t("terminal.uploadingNamed", { name })
-        : i18n.t("terminal.uploadingImage"),
-    });
+    const id = ++nextUpload.current;
+    const label = name
+      ? i18n.t("terminal.uploadingNamed", { name })
+      : i18n.t("terminal.uploadingImage");
+    const onProgress = (fraction: number) =>
+      setUploads((active) => ({ ...active, [id]: { label, fraction } }));
     try {
-      const r = await api.uploadAttachment(target, sessionId, file, name);
+      const r = await api.uploadAttachment(target, sessionId, file, name, onProgress);
       const ws = wsRef.current;
       if (ws && ws.readyState === WebSocket.OPEN) {
         // Keep the verified image wording for images (docs/image-paste.md
@@ -188,9 +191,14 @@ export function TerminalView({
         const key = isImage ? "terminal.pastedImageRef" : "terminal.attachedFileRef";
         ws.send(JSON.stringify({ t: "i", d: i18n.t(key, { path: r.relative_path }) }));
       }
-      setPasteStatus(null);
     } catch (e) {
       showError(i18n.t("terminal.pasteFailed", { message: (e as Error).message }));
+    } finally {
+      setUploads((active) => {
+        const remaining = { ...active };
+        delete remaining[id];
+        return remaining;
+      });
     }
   };
   // The effect's DOM listeners reach the latest closure through this ref, so
@@ -1357,9 +1365,12 @@ export function TerminalView({
         />
       )}
       {pasteSheet && <PasteSheet onSubmit={submitPaste} onClose={closePasteSheet} />}
-      {pasteStatus && (
-        <div className={`paste-status paste-status--${pasteStatus.kind}`} role="status">
-          {pasteStatus.msg}
+      {(pasteStatus || Object.keys(uploads).length > 0) && (
+        <div className={`paste-status paste-status--${pasteStatus?.kind ?? "busy"}`}>
+          {pasteStatus && <div role="status">{pasteStatus.msg}</div>}
+          {Object.entries(uploads).map(([id, progress]) => (
+            <UploadProgress key={id} {...progress} />
+          ))}
         </div>
       )}
     </div>

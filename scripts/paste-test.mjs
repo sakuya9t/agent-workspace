@@ -13,7 +13,7 @@
 // The type allowlist is gone (a PDF or a zip is as useful to an agent as a
 // screenshot), so what's under test now is: any bytes are stored; the stored
 // name keeps the client's stem + extension; a hostile name can't escape the
-// paste dir; and size alone (10 MiB) is what bounds the endpoint.
+// paste dir; and size alone (100 MiB) is what bounds the endpoint.
 //
 // This test WRITES into the session's cwd (.asm/pastes/, .asm/.gitignore), so by
 // default it runs against a throwaway daemon in a throwaway cwd. It used to
@@ -168,13 +168,13 @@ async function main() {
   }
 
   // --- size is now the only bound ---
-  const big = Buffer.alloc(11 * 1024 * 1024, 0x41);
+  const limit = 100 * 1024 * 1024;
+  const big = Buffer.alloc(limit + 1, 0x41);
   const oversize = await post(id, big, "application/octet-stream", "huge.bin");
-  check("oversize (>10 MiB) -> 413", oversize.status === 413, String(oversize.status));
+  check("100 MiB + 1 byte -> 413", oversize.status === 413, String(oversize.status));
 
-  const justUnder = Buffer.alloc(9 * 1024 * 1024, 0x41);
-  const ok = await post(id, justUnder, "application/octet-stream", "big.bin");
-  check("9 MiB -> 200", ok.status === 200, String(ok.status));
+  const atLimit = await post(id, big.subarray(0, limit), "application/octet-stream", "big.bin");
+  check("100 MiB -> 200", atLimit.status === 200, String(atLimit.status));
 
   const empty = await post(id, Buffer.alloc(0), "image/png");
   check("empty body -> 400", empty.status === 400, String(empty.status));

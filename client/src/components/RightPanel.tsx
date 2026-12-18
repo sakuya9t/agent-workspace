@@ -1,3 +1,4 @@
+import { UploadProgress } from "./UploadProgress";
 import { DragEvent, useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
@@ -149,7 +150,7 @@ type VscodeState =
 
 type UploadState =
   | { phase: "idle" }
-  | { phase: "busy"; message: string }
+  | { phase: "busy"; message: string; fraction: number }
   | { phase: "done"; paths: string[] }
   | { phase: "error"; message: string };
 
@@ -261,7 +262,9 @@ export function RightPanel({ target, session, preparePrompt }: Props) {
   // plain boolean flickers as the cursor moves over the panel's contents. Count
   // the enters instead and only clear when the last one is matched.
   const dragDepth = useRef(0);
+  const uploadBatch = useRef(0);
   useEffect(() => {
+    uploadBatch.current++;
     setUpload({ phase: "idle" });
     setDropping(false);
     dragDepth.current = 0;
@@ -273,13 +276,18 @@ export function RightPanel({ target, session, preparePrompt }: Props) {
    * never race each other for the user's attention.
    */
   const uploadFiles = async (files: File[]) => {
-    if (!files.length || !target || !session) return;
+    if (!files.length || !target || !session || upload.phase === "busy") return;
+    // A batch can finish in the background after the user selects another session.
+    const batch = ++uploadBatch.current;
+    const report = (state: UploadState) => {
+      if (uploadBatch.current === batch) setUpload(state);
+    };
     const stored: string[] = [];
     for (const [i, file] of files.entries()) {
       // Pre-check the cap the daemon enforces anyway, so an oversize file fails
       // instantly and legibly instead of after a long upload ending in a 413.
       if (file.size > MAX_ATTACHMENT_BYTES) {
-        setUpload({
+        report({
           phase: "error",
           message: t("rightPanel.upload.tooLarge", {
             name: file.name,
@@ -289,28 +297,26 @@ export function RightPanel({ target, session, preparePrompt }: Props) {
         });
         return;
       }
-      setUpload({
-        phase: "busy",
-        message: t("rightPanel.upload.busy", {
-          name: file.name,
-          index: i + 1,
-          total: files.length,
-        }),
+      const message = t("rightPanel.upload.busy", {
+        name: file.name,
+        index: i + 1,
+        total: files.length,
       });
+      const onProgress = (fraction: number) => report({ phase: "busy", message, fraction });
       try {
         let result;
         try {
-          result = await api.uploadToWorkspace(target, session.id, file, file.name);
+          result = await api.uploadToWorkspace(target, session.id, file, file.name, false, onProgress);
         } catch (e) {
           // 409 is the daemon declining to clobber an existing file. Anything
           // else — including a directory in the way (400) — is a real failure.
           if ((e as { status?: number }).status !== 409) throw e;
           if (!confirm(t("rightPanel.upload.confirmReplace", { name: file.name }))) continue;
-          result = await api.uploadToWorkspace(target, session.id, file, file.name, true);
+          result = await api.uploadToWorkspace(target, session.id, file, file.name, true, onProgress);
         }
         stored.push(result.relative_path);
       } catch (e) {
-        setUpload({
+        report({
           phase: "error",
           message: t("rightPanel.upload.failed", {
             name: file.name,
@@ -321,7 +327,7 @@ export function RightPanel({ target, session, preparePrompt }: Props) {
       }
     }
     // Every replace was declined: say nothing rather than claim a success.
-    setUpload(stored.length ? { phase: "done", paths: stored } : { phase: "idle" });
+    report(stored.length ? { phase: "done", paths: stored } : { phase: "idle" });
     // An upload lands inside the checkout, so it shows up as an untracked file.
     qc.invalidateQueries({ queryKey: ["scm", base, session.id] });
   };
@@ -645,7 +651,9 @@ export function RightPanel({ target, session, preparePrompt }: Props) {
             }}
           />
           {upload.phase === "busy" && (
-            <div className="dim small upload-result">{upload.message}</div>
+            <div className="dim small upload-result">
+              <UploadProgress label={upload.message} fraction={upload.fraction} />
+            </div>
           )}
           {upload.phase === "done" && (
             <div className="dim small upload-result">

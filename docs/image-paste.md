@@ -21,6 +21,11 @@ transport was never image-specific — only the validation was. The magic-byte
 allowlist is gone; **size is now the only bound**. See *From images to any file*
 below for what that changed and why it's safe here.
 
+Both upload paths now accept up to **100 MiB per file**. The client uses
+`XMLHttpRequest.upload` to show the percentage sent for each file. At 100% the
+bar stays visible until the daemon replies. A confirmed replacement starts a
+new transfer and resets the bar.
+
 ## Goal
 
 Let a user paste, drag-drop, or pick **any file** straight into a live session
@@ -41,7 +46,7 @@ all that had to go:
 | | before | now |
 | --- | --- | --- |
 | type check | magic-byte allowlist (PNG/JPEG/GIF/WebP), else `415` | none — any bytes are stored |
-| size cap | 5 MiB (Claude Code's per-image limit) | **10 MiB** |
+| size cap | 5 MiB (Claude Code's per-image limit) | **100 MiB** |
 | picker | `<input accept="image/*">` | no `accept` — every file is offerable |
 | drop / paste | first `image/*` item; a dropped PDF was a **silent no-op** | first file item, whatever it is |
 | stored name | `<uuid>.<sniffed-ext>` | `<stem>-<uuid8>.<ext>` — keeps the user's name |
@@ -66,7 +71,7 @@ Two things are worth calling out:
   `paste.rs`, and asserted end-to-end in `paste-test.mjs`.
 
 The 5 MiB cap used to be justified as "Claude Code's per-image limit". That
-reasoning only ever applied to images; 10 MiB is a round number that comfortably
+reasoning only ever applied to images; 100 MiB is a round number that comfortably
 holds a paper, a source tarball, or a log bundle. An image over Claude's own
 limit is now something the agent rejects on read, rather than something ASM
 refuses to store — the right place for that policy.
@@ -132,7 +137,7 @@ fallback.
   vim's own `Ctrl-Q` is the way back. macOS is untouched: ⌘-V still does it, and
   `^V` still reaches the app there.
 - **Size pre-check** — the client rejects anything over `MAX_ATTACHMENT_BYTES`
-  (10 MiB, mirrored from the daemon) *before* uploading, so a too-big file fails
+  (100 MiB, mirrored from the daemon) *before* uploading, so a too-big file fails
   instantly and legibly instead of after a long upload ending in a `413`. The
   daemon still enforces the real limit; this is UX, not security.
 - **Upload then inject (in that order)** — `api.uploadAttachment` POSTs the raw
@@ -155,7 +160,7 @@ fallback.
 
 - Auth is the router's standard bearer/loopback gate (the route lives under
   `/api`, so it inherits `require_auth` with no extra wiring).
-- Validates: session exists; body non-empty; `≤ 10 MiB` (`MAX_PASTE_BYTES` — the
+- Validates: session exists; body non-empty; `≤ 100 MiB` (`MAX_PASTE_BYTES` — the
   route raises the transport `DefaultBodyLimit` a little above this so an
   oversize upload gets a clean `413`, not a truncated read). **No type check**:
   any bytes are storable.
@@ -180,7 +185,7 @@ fallback.
 - The directory is server-derived; the client-supplied filename is sanitised to
   a single path component and made unique with a uuid, so it can neither escape
   `.asm/pastes/` nor clobber an earlier attachment.
-- Size (10 MiB) is the only bound on content, deliberately — see *From images to
+- Size (100 MiB) is the only bound on content, deliberately — see *From images to
   any file*. The bytes are written to a file and never executed, parsed, or
   served back.
 - The file traverses the relay in plaintext, same as all traffic today. Per the
@@ -238,7 +243,7 @@ a session a dataset, a spec, or a log bundle and then *talk about it by name* ha
 nowhere to put it.
 
 `POST /api/sessions/:id/upload?name=<filename>[&force=true]` is that second verb.
-Same transport, same 10 MiB cap, same `safe_stem_ext` sanitiser — three
+Same transport, same 100 MiB cap, same `safe_stem_ext` sanitiser — three
 deliberate differences:
 
 | | `/paste` (attachment) | `/upload` (workspace) |
@@ -310,7 +315,7 @@ inventing another handle.
 
 - **Cleanup policy** — prune `.asm/pastes/` on session archive and/or a rolling
   count/size cap (today attachments accumulate until the workspace is cleaned).
-  Now slightly more pressing: a 10 MiB zip is a bigger squatter than a
+  Now slightly more pressing: a 100 MiB zip is a bigger squatter than a
   screenshot. Tracked as **IMG-2**.
 - **Multiple files at once** — the picker has no `multiple`, and paste/drop take
   only the first file item. Dropping a folder or a multi-select still attaches

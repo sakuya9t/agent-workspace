@@ -31,7 +31,7 @@ use super::{AppError, AppState};
 /// allowlist — is what bounds this endpoint. The route also caps the transport
 /// body a little higher (see the router) to give a clean 413 instead of a
 /// truncated read.
-pub const MAX_PASTE_BYTES: usize = 10 * 1024 * 1024;
+pub const MAX_PASTE_BYTES: usize = 100 * 1024 * 1024;
 
 /// Longest stem we keep from the client's filename. Long enough to stay
 /// recognisable in the prompt, short enough to leave room for the uuid and the
