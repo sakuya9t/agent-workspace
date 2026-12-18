@@ -62,7 +62,7 @@ pub struct AgentUsage {
     pub reasoning_tokens: Option<u64>,
     /// Cumulative total tokens for the session.
     pub total_tokens: Option<u64>,
-    /// Subscription rate-limit windows (Codex records these; Claude does not).
+    /// Account-wide subscription rate-limit windows (Codex rollouts, Claude OAuth, agy CLI).
     pub rate_limits: Vec<RateLimitWindow>,
     /// ISO timestamp of the reading we parsed.
     pub updated_at: Option<String>,
@@ -979,6 +979,7 @@ fn agy_index(dir: &Path) -> Option<Vec<AgyIndexRow>> {
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .ok()?;
+    let _ = conn.busy_timeout(Duration::from_millis(500));
     agy_index_rows(&conn)
 }
 
@@ -1122,13 +1123,213 @@ fn same_dir(a: &str, b: &Path) -> bool {
     norm(a) == norm(&b.to_string_lossy())
 }
 
-/// Token usage for an agy session, from its own transcript.
+/// Usage for an agy session: per-session tokens from its on-disk transcript,
+/// plus account-wide quota windows from `agy usage --json` (the same data
+/// `/usage` shows). Rate limits are still returned when the transcript is
+/// missing, so a fresh session isn't a blank modal.
 pub fn agy_usage(cx: &TranscriptContext) -> Option<AgentUsage> {
+    let limits = agy_rate_limits();
+    combine_agy_usage(agy_transcript_usage(cx), limits)
+}
+
+fn agy_transcript_usage(cx: &TranscriptContext) -> Option<AgentUsage> {
     let conv = locate_agy_conversation(cx)?;
     let text = fs::read_to_string(&conv.transcript).ok()?;
     let mut u = parse_agy_text(&text)?;
     u.source = Some(format!("Antigravity transcript {}", conv.transcript.display()));
     Some(u)
+}
+
+fn combine_agy_usage(
+    transcript: Option<AgentUsage>,
+    limits: Vec<RateLimitWindow>,
+) -> Option<AgentUsage> {
+    match transcript {
+        Some(mut u) => {
+            if !limits.is_empty() {
+                u.note = Some(format!(
+                    "{} Rate limits are account-wide.",
+                    u.note.unwrap_or_default()
+                ));
+            }
+            u.rate_limits = limits;
+            Some(u)
+        }
+        None if !limits.is_empty() => Some(AgentUsage {
+            available: true,
+            rate_limits: limits,
+            note: Some(
+                "No transcript found for this session yet; showing account-wide Antigravity rate \
+                 limits only."
+                    .into(),
+            ),
+            ..Default::default()
+        }),
+        None => None,
+    }
+}
+
+/// Account-wide quota is shared across all agy sessions, so one cached CLI
+/// reading serves every session and 5s UI poll tick without re-spawning `agy`.
+const AGY_RL_CACHE_TTL: Duration = Duration::from_secs(30);
+const AGY_USAGE_TIMEOUT: Duration = Duration::from_secs(10);
+
+static AGY_RL_CACHE: Mutex<Option<(Instant, Vec<RateLimitWindow>)>> = Mutex::new(None);
+static AGY_RL_FETCH: Mutex<()> = Mutex::new(());
+
+/// Account-wide quota windows for the Antigravity subscription, fetched via
+/// `agy usage --json` (added in agy 1.5.22). Best-effort: empty when the binary
+/// is absent, predates `agy usage`, is signed out, uses an API key without
+/// account quota, or times out — misses are cached too.
+fn agy_rate_limits() -> Vec<RateLimitWindow> {
+    let cached = || {
+        AGY_RL_CACHE.lock().ok().and_then(|guard| {
+            guard
+                .as_ref()
+                .filter(|(at, _)| at.elapsed() < AGY_RL_CACHE_TTL)
+                .map(|(_, rows)| rows.clone())
+        })
+    };
+    if let Some(hit) = cached() {
+        return hit;
+    }
+    // Coalesce concurrent misses (e.g. multiple sessions or StrictMode
+    // double-fetches) so we spawn at most one `agy usage` at a time.
+    let _fetch_guard = AGY_RL_FETCH.lock();
+    if let Some(hit) = cached() {
+        return hit;
+    }
+    let fetched = fetch_agy_rate_limits().unwrap_or_default();
+    if let Ok(mut guard) = AGY_RL_CACHE.lock() {
+        *guard = Some((Instant::now(), fetched.clone()));
+    }
+    fetched
+}
+
+fn fetch_agy_rate_limits() -> Option<Vec<RateLimitWindow>> {
+    let bin = super::find_in_path("agy")?;
+    fetch_agy_rate_limits_from(&bin)
+}
+
+fn fetch_agy_rate_limits_from(bin: &str) -> Option<Vec<RateLimitWindow>> {
+    let mut cmd = super::agent_command(bin, &["usage".into(), "--json".into()]);
+    // If the daemon inherited an outer agy session's environment, keep that
+    // language server / CSRF token out of our standalone quota check.
+    for (key, _) in std::env::vars_os() {
+        if key
+            .to_str()
+            .is_some_and(|k| k.starts_with("ANTIGRAVITY_"))
+        {
+            cmd.env_remove(&key);
+        }
+    }
+    let stdout = super::builtin::run_capture_ok(cmd, AGY_USAGE_TIMEOUT)?;
+    let body: Value = serde_json::from_str(stdout.trim()).ok()?;
+    Some(parse_agy_rate_limits(&body))
+}
+
+/// Map `agy usage --json` (`command.data.groups[].buckets[]`) to normalized
+/// rate-limit rows. agy reports `remaining_fraction` (1.0 = untouched, 0.0 =
+/// exhausted), while ASM's modal displays `used_percent` (`(1 - remaining) *
+/// 100`). Buckets without `remaining_fraction` (informational groups, missing
+/// data, count-only balances) are skipped.
+fn parse_agy_rate_limits(v: &Value) -> Vec<RateLimitWindow> {
+    if v["status"].as_str().is_some_and(|s| s != "SUCCESS") {
+        return Vec::new();
+    }
+    let command = &v["command"];
+    if command["name"].as_str().is_some_and(|n| n != "usage") {
+        return Vec::new();
+    }
+    let Some(groups) = command["data"]["groups"].as_array() else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for group in groups {
+        let group_name = group["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(buckets) = group["buckets"].as_array() else {
+            continue;
+        };
+        let mut group_rows = Vec::new();
+        for bucket in buckets {
+            let Some(remaining) = bucket["remaining_fraction"]
+                .as_f64()
+                .filter(|f| f.is_finite())
+            else {
+                continue;
+            };
+            let used_percent = (1.0 - remaining.clamp(0.0, 1.0)) * 100.0;
+            let (window_text, window_minutes) = agy_bucket_window(bucket);
+            let label = match (group_name, window_text) {
+                (Some(g), Some(w)) => format!("{g} · {w}"),
+                (Some(g), None) => g.to_string(),
+                (None, Some(w)) => w,
+                (None, None) => continue,
+            };
+            let resets_at = bucket["reset_time"]
+                .as_i64()
+                .or_else(|| bucket["reset_time"].as_str().and_then(iso8601_to_unix_secs));
+            group_rows.push(RateLimitWindow {
+                label,
+                used_percent,
+                window_minutes,
+                resets_at,
+            });
+        }
+        // Put shorter windows first within each pool (5-hour above weekly),
+        // matching Claude and Codex while preserving agy's group order.
+        group_rows.sort_by_key(|r| r.window_minutes.unwrap_or(u64::MAX));
+        out.extend(group_rows);
+    }
+    out
+}
+
+/// Human label and length in minutes for an `agy usage --json` quota bucket.
+fn agy_bucket_window(bucket: &Value) -> (Option<String>, Option<u64>) {
+    let raw = bucket["window"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(w) = raw {
+        let lower = w.to_ascii_lowercase();
+        let minutes = match lower.as_str() {
+            "session" | "5-hour" => Some(300),
+            "hourly" => Some(60),
+            "daily" | "day" => Some(1_440),
+            "weekly" | "week" => Some(10_080),
+            _ => parse_short_window_minutes(&lower),
+        };
+        return match minutes {
+            Some(m) => (Some(window_label(m)), Some(m)),
+            None => (Some(w.to_string()), None),
+        };
+    }
+    let fallback = bucket["name"]
+        .as_str()
+        .or_else(|| bucket["id"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    (fallback, None)
+}
+
+/// Parse compact window tags (`5h`, `7d`, `45m`) into minutes.
+fn parse_short_window_minutes(s: &str) -> Option<u64> {
+    let (num, mult) = if let Some(n) = s.strip_suffix('m') {
+        (n, 1u64)
+    } else if let Some(n) = s.strip_suffix('h') {
+        (n, 60u64)
+    } else if let Some(n) = s.strip_suffix('d') {
+        (n, 1_440u64)
+    } else {
+        return None;
+    };
+    let n: u64 = num.parse().ok()?;
+    (n > 0).then(|| n.checked_mul(mult)).flatten()
 }
 
 /// agy records usage on each model turn (`PLANNER_RESPONSE`): fresh
@@ -1834,5 +2035,215 @@ mod tests {
         assert_eq!(pick(&only_old, "/w/repo"), None);
         assert_eq!(agy_transcript_path(&dir, "../escape"), None);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn parses_agy_rate_limits_from_usage_json() {
+        let v: Value = serde_json::from_str(
+            r#"{
+                "conversation_id": "",
+                "status": "SUCCESS",
+                "command": {
+                    "name": "usage",
+                    "data": {
+                        "groups": [
+                            {
+                                "name": "Gemini Models",
+                                "buckets": [
+                                    {
+                                        "id": "gemini-weekly",
+                                        "name": "Weekly Limit Remaining",
+                                        "window": "weekly",
+                                        "remaining_fraction": 0.775,
+                                        "reset_time": "2026-12-24T05:44:06Z"
+                                    },
+                                    {
+                                        "id": "gemini-5h",
+                                        "name": "Five Hour Limit Remaining",
+                                        "window": "5h",
+                                        "remaining_fraction": 0.8,
+                                        "reset_time": "2026-12-18T08:07:50Z"
+                                    }
+                                ]
+                            },
+                            {
+                                "name": "Claude and GPT models",
+                                "buckets": [
+                                    {
+                                        "id": "3p-weekly",
+                                        "name": "Weekly Limit Remaining",
+                                        "window": "weekly",
+                                        "remaining_fraction": 1
+                                    },
+                                    {
+                                        "id": "3p-5h",
+                                        "name": "Five Hour Limit Remaining",
+                                        "window": "5h",
+                                        "remaining_fraction": 1
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let rl = parse_agy_rate_limits(&v);
+        assert_eq!(rl.len(), 4);
+        // Shorter window first within each pool, keeping agy's group order.
+        assert_eq!(rl[0].label, "Gemini Models · 5-hour");
+        assert!((rl[0].used_percent - 20.0).abs() < 1e-9);
+        assert_eq!(rl[0].window_minutes, Some(300));
+        assert_eq!(rl[0].resets_at, iso8601_to_unix_secs("2026-12-18T08:07:50Z"));
+
+        assert_eq!(rl[1].label, "Gemini Models · weekly");
+        assert!((rl[1].used_percent - 22.5).abs() < 1e-9);
+        assert_eq!(rl[1].window_minutes, Some(10_080));
+        assert_eq!(rl[1].resets_at, iso8601_to_unix_secs("2026-12-24T05:44:06Z"));
+
+        assert_eq!(rl[2].label, "Claude and GPT models · 5-hour");
+        assert_eq!(rl[2].used_percent, 0.0);
+        assert_eq!(rl[2].window_minutes, Some(300));
+        assert_eq!(rl[2].resets_at, None);
+
+        assert_eq!(rl[3].label, "Claude and GPT models · weekly");
+        assert_eq!(rl[3].used_percent, 0.0);
+        assert_eq!(rl[3].window_minutes, Some(10_080));
+        assert_eq!(rl[3].resets_at, None);
+    }
+
+    #[test]
+    fn agy_rate_limits_skips_unmetered_buckets_and_errors() {
+        let failed: Value = serde_json::from_str(
+            r#"{"status":"ERROR","command":{"name":"usage","data":{"groups":[{"name":"G","buckets":[{"window":"5h","remaining_fraction":0.5}]}]}}}"#,
+        )
+        .unwrap();
+        assert!(parse_agy_rate_limits(&failed).is_empty());
+
+        let other_cmd: Value = serde_json::from_str(
+            r#"{"status":"SUCCESS","command":{"name":"models","data":{"groups":[{"name":"G","buckets":[{"window":"5h","remaining_fraction":0.5}]}]}}}"#,
+        )
+        .unwrap();
+        assert!(parse_agy_rate_limits(&other_cmd).is_empty());
+
+        let mixed: Value = serde_json::from_str(
+            r#"{
+                "status": "SUCCESS",
+                "command": {
+                    "name": "usage",
+                    "data": {
+                        "groups": [
+                            {"name": "Shared Pool"},
+                            {
+                                "name": "Custom",
+                                "buckets": [
+                                    {"id": "missing-frac", "window": "5h"},
+                                    {"id": "count-only", "window": "daily", "remaining_amount": 42},
+                                    {"id": "clamped-high", "window": "45m", "remaining_fraction": 1.5},
+                                    {"id": "clamped-low", "window": "daily", "remaining_fraction": -0.2},
+                                    {"id": "fallback-name", "name": "Monthly", "remaining_fraction": 0.25}
+                                ]
+                            }
+                        ]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let rl = parse_agy_rate_limits(&mixed);
+        assert_eq!(rl.len(), 3);
+        assert_eq!(rl[0].label, "Custom · 45-min");
+        assert_eq!(rl[0].used_percent, 0.0);
+        assert_eq!(rl[0].window_minutes, Some(45));
+
+        assert_eq!(rl[1].label, "Custom · 1-day");
+        assert_eq!(rl[1].used_percent, 100.0);
+        assert_eq!(rl[1].window_minutes, Some(1_440));
+
+        assert_eq!(rl[2].label, "Custom · Monthly");
+        assert!((rl[2].used_percent - 75.0).abs() < 1e-9);
+        assert_eq!(rl[2].window_minutes, None);
+    }
+
+    #[test]
+    fn combine_agy_usage_merges_transcript_and_account_limits() {
+        let limit = || RateLimitWindow {
+            label: "Gemini Models · 5-hour".into(),
+            used_percent: 25.0,
+            window_minutes: Some(300),
+            resets_at: Some(1_800_000_000),
+        };
+
+        // Transcript + account limits.
+        let both = combine_agy_usage(parse_agy_text(AGY), vec![limit()]).expect("usage");
+        assert!(both.available);
+        assert_eq!(both.input_tokens, Some(8916 + 2359));
+        assert_eq!(both.rate_limits.len(), 1);
+        assert!(both.note.as_deref().unwrap().contains("Rate limits are account-wide."));
+
+        // Transcript only (e.g. older agy or API key without account quota).
+        let transcript_only = combine_agy_usage(parse_agy_text(AGY), vec![]).expect("usage");
+        assert!(transcript_only.rate_limits.is_empty());
+        assert!(!transcript_only.note.as_deref().unwrap().contains("account-wide"));
+
+        // Fresh session with no transcript yet, but account limits are available.
+        let limits_only = combine_agy_usage(None, vec![limit()]).expect("usage");
+        assert!(limits_only.available);
+        assert_eq!(limits_only.input_tokens, None);
+        assert_eq!(limits_only.rate_limits.len(), 1);
+        assert!(limits_only.note.as_deref().unwrap().contains("No transcript found"));
+
+        // Neither transcript nor limits.
+        assert!(combine_agy_usage(None, vec![]).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fetch_agy_rate_limits_runs_usage_json_scrubs_env_and_checks_exit_status() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("asm-agy-usage-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let ok_bin = dir.join("agy-ok");
+        fs::write(
+            &ok_bin,
+            r#"#!/bin/sh
+[ "$1" = "usage" ] && [ "$2" = "--json" ] || exit 2
+[ -z "${ANTIGRAVITY_LS_ADDRESS:-}" ] && [ -z "${ANTIGRAVITY_CSRF_TOKEN:-}" ] || exit 3
+printf 'Fetching usage...\n' >&2
+printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":0.9,"reset_time":"2026-12-18T08:00:00Z"}]}]}}}'
+"#,
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&ok_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&ok_bin, perms).unwrap();
+
+        let fail_bin = dir.join("agy-fail");
+        fs::write(
+            &fail_bin,
+            r#"#!/bin/sh
+printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":0.9}]}]}}}'
+exit 2
+"#,
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&fail_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fail_bin, perms).unwrap();
+
+        let rl = fetch_agy_rate_limits_from(ok_bin.to_str().unwrap()).expect("rate limits");
+        assert_eq!(rl.len(), 1);
+        assert_eq!(rl[0].label, "Gemini Models · 5-hour");
+        assert!((rl[0].used_percent - 10.0).abs() < 1e-9);
+        assert_eq!(rl[0].window_minutes, Some(300));
+        assert_eq!(rl[0].resets_at, iso8601_to_unix_secs("2026-12-18T08:00:00Z"));
+
+        assert!(fetch_agy_rate_limits_from(fail_bin.to_str().unwrap()).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

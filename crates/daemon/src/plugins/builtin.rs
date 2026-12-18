@@ -1448,7 +1448,17 @@ fn parse_agy_models_output(stdout: &str) -> Vec<AgentModel> {
 
 /// Run a command and capture its stdout as a UTF-8 string, killing it if it runs
 /// past `timeout`. `None` on spawn failure or timeout. Used off the async runtime.
-fn run_capture(mut cmd: Command, timeout: Duration) -> Option<String> {
+fn run_capture(cmd: Command, timeout: Duration) -> Option<String> {
+    run_capture_with_status(cmd, timeout).map(|(_, out)| out)
+}
+
+/// Like [`run_capture`], but also requires a zero exit status.
+pub(super) fn run_capture_ok(cmd: Command, timeout: Duration) -> Option<String> {
+    let (ok, out) = run_capture_with_status(cmd, timeout)?;
+    ok.then_some(out)
+}
+
+fn run_capture_with_status(mut cmd: Command, timeout: Duration) -> Option<(bool, String)> {
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1464,20 +1474,21 @@ fn run_capture(mut cmd: Command, timeout: Duration) -> Option<String> {
     });
 
     let deadline = Instant::now() + timeout;
-    let timed_out = loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break false,
+            Ok(Some(st)) => break Some(st),
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    break true;
+                    break None;
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
             Err(_) => {
                 let _ = child.kill();
-                break true;
+                let _ = child.wait();
+                break None;
             }
         }
     };
@@ -1485,11 +1496,7 @@ fn run_capture(mut cmd: Command, timeout: Duration) -> Option<String> {
     // The reader finishes once the pipe closes (on exit or kill).
     let out = rx.recv_timeout(Duration::from_secs(1)).ok();
     let _ = reader.join();
-    if timed_out {
-        None
-    } else {
-        out
-    }
+    Some((status?.success(), out?))
 }
 
 /// `Some(trimmed)` if a string has non-whitespace content, else `None`.
