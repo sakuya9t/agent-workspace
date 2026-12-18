@@ -1848,6 +1848,14 @@ body.col-resizing iframe {
 .upload-result {
   margin-top: 8px;
 }
+.uploaded-file {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+  overflow-wrap: anywhere;
+}
 .drop-hint {
   color: var(--accent);
   font-size: 12px;

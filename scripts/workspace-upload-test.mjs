@@ -1,4 +1,4 @@
-// End-to-end test for workspace upload (POST /api/sessions/:id/upload).
+// End-to-end test for workspace upload (POST and DELETE /api/sessions/:id/upload).
 //
 //   node scripts/workspace-upload-test.mjs                 # sandboxed: spawns its own daemon (default)
 //   node scripts/workspace-upload-test.mjs 127.0.0.1:4600  # ATTENDED: against a running daemon
@@ -192,6 +192,26 @@ async function main() {
 
   const empty = await put(id, Buffer.alloc(0), "nothing.txt");
   check("empty body -> 400", empty.status === 400, String(empty.status));
+
+  // Delete only the requested file, even if the directory has been swapped.
+  if (sb) {
+    const remove = (name) =>
+      fetch(`${http()}/api/sessions/${id}/upload?name=${encodeURIComponent(name)}`, {
+        method: "DELETE",
+      });
+    const dir = `${cwd}/uploads`;
+    check("reject traversal", (await remove("../spec.pdf")).status === 400);
+    check("reject directory", (await remove("adir")).status === 400);
+    check("delete upload", (await remove("spec.pdf")).ok && !fs.existsSync(`${dir}/spec.pdf`));
+    check("already removed is OK", (await remove("spec.pdf")).ok);
+    check("other files remain", fs.existsSync(`${dir}/Makefile`));
+    fs.symlinkSync(outside, `${dir}/swap.txt`);
+    check("delete link only", (await remove("swap.txt")).ok && fs.existsSync(outside));
+    fs.renameSync(dir, `${dir}.saved`);
+    fs.symlinkSync(cwd, dir);
+    check("reject redirected uploads directory",
+      (await remove("outside-the-workspace.txt")).status === 400 && fs.existsSync(outside));
+  }
 
   // cleanup
   try {

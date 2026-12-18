@@ -1073,6 +1073,10 @@ export const api = {
       blob,
       onProgress,
     ),
+  removeWorkspaceUpload: (t: Target, id: string, name: string) =>
+    req<{ ok: boolean }>(t, `/api/sessions/${id}/upload?name=${encodeURIComponent(name)}`, {
+      method: "DELETE",
+    }),
 };
 
 /**

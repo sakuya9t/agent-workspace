@@ -149,6 +149,7 @@ pub fn router(state: AppState) -> Router {
             // cap sits above the enforced one so the handler answers an oversize
             // upload with a clean 413.
             post(paste::upload_workspace)
+                .delete(paste::delete_workspace_upload)
                 .layer(axum::extract::DefaultBodyLimit::max(paste::MAX_PASTE_BYTES + 512 * 1024)),
         )
         .route("/api/sessions/:id/ack", post(ack_attention))
