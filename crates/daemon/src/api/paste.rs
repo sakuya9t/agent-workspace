@@ -251,6 +251,64 @@ fn workspace_filename(name: Option<&str>, body: &[u8]) -> String {
     }
 }
 
+/// Remove only the exact stored leaf. Never sanitise a deletion request into
+/// a different filename or follow a replacement uploads/ symlink.
+pub async fn delete_workspace_upload(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<UploadQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let session = state
+        .manager
+        .get_session(&id)?
+        .ok_or_else(|| AppError(StatusCode::NOT_FOUND, "no such session".into()))?;
+    let name = q.name.as_deref().unwrap_or_default();
+    if name.is_empty()
+        || name.starts_with('.')
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+    {
+        return Err(AppError(
+            StatusCode::BAD_REQUEST,
+            "invalid upload name".into(),
+        ));
+    }
+    let dir = std::path::Path::new(&session.working_directory).join(UPLOAD_DIR);
+    match remove_upload(&dir, name) {
+        // Source Control or the session may have already removed this file.
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(AppError(
+                StatusCode::BAD_REQUEST,
+                format!("remove {name}: {e}"),
+            ))
+        }
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[cfg(unix)]
+fn remove_upload(dir: &std::path::Path, name: &str) -> std::io::Result<()> {
+    use nix::fcntl::{open, OFlag};
+    use nix::sys::stat::Mode;
+    use nix::unistd::{unlinkat, UnlinkatFlags};
+
+    let flags = OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let fd = open(dir, flags, Mode::empty())?;
+    unlinkat(fd, name, UnlinkatFlags::NoRemoveDir)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn remove_upload(dir: &std::path::Path, name: &str) -> std::io::Result<()> {
+    if !std::fs::symlink_metadata(dir)?.is_dir() {
+        return Err(std::io::Error::other("invalid uploads directory"));
+    }
+    std::fs::remove_file(dir.join(name))
+}
+
 /// Store a file in the session's workspace under `uploads/<name>`, so its agent
 /// can reach it by path *or* by listing the directory.
 ///

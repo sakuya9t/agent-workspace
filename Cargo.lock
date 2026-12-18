@@ -65,6 +65,7 @@ dependencies = [
  "axum",
  "directories",
  "futures",
+ "nix 0.31.3",
  "parking_lot",
  "planus",
  "portable-pty",

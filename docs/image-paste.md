@@ -303,6 +303,13 @@ the pointer crosses). The picker carries `multiple` and no `accept`; uploads run
 **sequentially** so the progress line names one file and, more importantly, so
 two replace prompts can never race for the user's attention.
 
+The panel keeps one row per uploaded path until you switch sessions or close
+the panel. Each **×** asks for confirmation before deleting the current file
+at that path, including edits made since upload. The client sends the stored
+filename to `DELETE /api/sessions/:id/upload?name=<filename>` and refreshes
+Source Control on success. The action works outside Git and leaves the Git
+index untouched. A failed deletion keeps the row available for retry.
+
 ## Reusable seam
 
 `TerminalView` now exposes its live socket via `wsRef` and a shared

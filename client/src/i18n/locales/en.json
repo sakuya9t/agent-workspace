@@ -342,6 +342,9 @@
       "busy": "Uploading {{name}} ({{index}}/{{total}})…",
       "done_one": "Uploaded to",
       "done_other": "Uploaded {{count}} files to",
+      "remove": "Delete {{path}}",
+      "confirmRemove": "Delete “{{path}}” from the workspace? This cannot be undone.",
+      "removeFailed": "Couldn't delete {{path}}: {{message}}",
       "confirmReplace": "{{name}} already exists in uploads/. Replace it?",
       "failed": "Couldn't upload {{name}}: {{message}}",
       "tooLarge": "{{name}} is too large: {{size}} (max {{max}})"

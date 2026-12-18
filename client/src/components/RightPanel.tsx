@@ -9,6 +9,7 @@ import {
   Commit,
   MAX_ATTACHMENT_BYTES,
   ScmOpReport,
+  StoredAttachment,
   Session,
 } from "../api";
 import { Target } from "../connectionStore";
@@ -151,7 +152,7 @@ type VscodeState =
 type UploadState =
   | { phase: "idle" }
   | { phase: "busy"; message: string; fraction: number }
-  | { phase: "done"; paths: string[] }
+  | { phase: "removing" }
   | { phase: "error"; message: string };
 
 const STATUS_COLOR: Record<string, string> = {
@@ -256,6 +257,8 @@ export function RightPanel({ target, session, preparePrompt }: Props) {
   // Upload a file into the session's workspace, so the agent can reach it by
   // listing `uploads/` rather than needing a path pasted into the prompt.
   const [upload, setUpload] = useState<UploadState>({ phase: "idle" });
+  const [uploaded, setUploaded] = useState<StoredAttachment[]>([]);
+  const uploadBusy = upload.phase === "busy" || upload.phase === "removing";
   const [dropping, setDropping] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   // dragenter/dragleave fire for every child element the pointer crosses, so a
@@ -265,6 +268,7 @@ export function RightPanel({ target, session, preparePrompt }: Props) {
   const uploadBatch = useRef(0);
   useEffect(() => {
     uploadBatch.current++;
+    setUploaded([]);
     setUpload({ phase: "idle" });
     setDropping(false);
     dragDepth.current = 0;
@@ -276,13 +280,12 @@ export function RightPanel({ target, session, preparePrompt }: Props) {
    * never race each other for the user's attention.
    */
   const uploadFiles = async (files: File[]) => {
-    if (!files.length || !target || !session || upload.phase === "busy") return;
+    if (!files.length || !target || !session || uploadBusy) return;
     // A batch can finish in the background after the user selects another session.
     const batch = ++uploadBatch.current;
     const report = (state: UploadState) => {
       if (uploadBatch.current === batch) setUpload(state);
     };
-    const stored: string[] = [];
     for (const [i, file] of files.entries()) {
       // Pre-check the cap the daemon enforces anyway, so an oversize file fails
       // instantly and legibly instead of after a long upload ending in a 413.
@@ -314,7 +317,12 @@ export function RightPanel({ target, session, preparePrompt }: Props) {
           if (!confirm(t("rightPanel.upload.confirmReplace", { name: file.name }))) continue;
           result = await api.uploadToWorkspace(target, session.id, file, file.name, true, onProgress);
         }
-        stored.push(result.relative_path);
+        if (uploadBatch.current === batch) {
+          setUploaded((files) => [
+            ...files.filter((f) => f.filename !== result.filename),
+            result,
+          ]);
+        }
       } catch (e) {
         report({
           phase: "error",
@@ -326,10 +334,30 @@ export function RightPanel({ target, session, preparePrompt }: Props) {
         return;
       }
     }
-    // Every replace was declined: say nothing rather than claim a success.
-    report(stored.length ? { phase: "done", paths: stored } : { phase: "idle" });
+    report({ phase: "idle" });
     // An upload lands inside the checkout, so it shows up as an untracked file.
     qc.invalidateQueries({ queryKey: ["scm", base, session.id] });
+  };
+
+  const removeUpload = async (file: StoredAttachment) => {
+    if (!session || !target || uploadBusy) return;
+    const path = file.relative_path;
+    if (!confirm(t("rightPanel.upload.confirmRemove", { path }))) return;
+    const batch = ++uploadBatch.current;
+    setUpload({ phase: "removing" });
+    try {
+      await api.removeWorkspaceUpload(target, session.id, file.filename);
+      qc.invalidateQueries({ queryKey: ["scm", base, session.id] });
+      if (uploadBatch.current !== batch) return;
+      setUploaded((files) => files.filter((f) => f !== file));
+      setUpload({ phase: "idle" });
+    } catch (e) {
+      if (uploadBatch.current !== batch) return;
+      setUpload({
+        phase: "error",
+        message: t("rightPanel.upload.removeFailed", { path, message: (e as Error).message }),
+      });
+    }
   };
 
   // Only engage for an actual file drag — dragging selected text or a link
@@ -618,7 +646,7 @@ export function RightPanel({ target, session, preparePrompt }: Props) {
           <div className="upload-row">
             <button
               className="btn tiny upload-button"
-              disabled={upload.phase === "busy"}
+              disabled={uploadBusy}
               onClick={() => fileInputRef.current?.click()}
               title={t("rightPanel.upload.title")}
             >
@@ -655,10 +683,26 @@ export function RightPanel({ target, session, preparePrompt }: Props) {
               <UploadProgress label={upload.message} fraction={upload.fraction} />
             </div>
           )}
-          {upload.phase === "done" && (
+          {uploaded.length > 0 && (
             <div className="dim small upload-result">
-              {t("rightPanel.upload.done", { count: upload.paths.length })}
-              <div className="mono">{upload.paths.join(", ")}</div>
+              {t("rightPanel.upload.done", { count: uploaded.length })}
+              {uploaded.map((file) => {
+                const label = t("rightPanel.upload.remove", { path: file.relative_path });
+                return (
+                  <div className="uploaded-file" key={file.filename}>
+                    <span className="mono">{file.relative_path}</span>
+                    <button
+                      className="icon-btn discard-file-btn"
+                      disabled={uploadBusy || scmBusy}
+                      title={label}
+                      aria-label={label}
+                      onClick={() => void removeUpload(file)}
+                    >
+                      ×
+                    </button>
+                  </div>
+                );
+              })}
             </div>
           )}
           {upload.phase === "error" && <div className="error upload-result">{upload.message}</div>}
