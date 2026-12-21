@@ -76,6 +76,23 @@ export function SessionList() {
   const isOpen = (id: string) => !collapsed.has(id);
   const refresh = () => qc.invalidateQueries({ queryKey: ["daemon"] });
 
+  const resume = useMutation({
+    mutationFn: ({ target, ids }: { target: Target; ids: string[]; daemonId: string }) =>
+      api.resumeIndeterminate(target, ids),
+    onSuccess: ({ resumed, failed }) => {
+      const errors = Object.entries(failed);
+      if (errors.length) {
+        const summary = t("sessionList.resumePartial", {
+          resumed: resumed.length,
+          failed: errors.length,
+        });
+        alert([summary, ...errors.map(([id, reason]) => id.slice(0, 8) + " — " + reason)].join("\n"));
+      }
+    },
+    onError: (e) => alert(String(e)),
+    onSettled: refresh,
+  });
+
   // Stopping is confirmed in a dialog rather than a native `confirm()` because
   // a working/blocked session needs the force-stop checkbox (see
   // StopSessionDialog). The daemon guards the same rule, so a 409 here means the
@@ -641,6 +658,31 @@ export function SessionList() {
           </div>
           {historyOpen && (
             <div className="history-list">
+              {states.map(({ daemon, data }) => {
+                if (!daemon.connected || !data) return null;
+                const ids = data.sessions.filter((s) => s.status === "indeterminate").map((s) => s.id);
+                if (!ids.length) return null;
+                const host = daemonLabel(daemon);
+                const pending = resume.isPending && resume.variables.daemonId === daemon.id;
+                return (
+                  <div key={daemon.id} className="history-recovery">
+                    <span className="tree-label" title={host}>{host}</span>
+                    <button
+                      className="btn"
+                      disabled={resume.isPending}
+                      onClick={() => {
+                        if (confirm(t("sessionList.confirmResume", { host, count: ids.length }))) {
+                          resume.mutate({ target: targetOf(daemon), ids, daemonId: daemon.id });
+                        }
+                      }}
+                    >
+                      {pending
+                        ? t("sessionList.resuming")
+                        : t("sessionList.resumeAll", { count: ids.length })}
+                    </button>
+                  </div>
+                );
+              })}
               {history.map(({ daemon, target, s, workspaceName }) =>
                 row(daemon.id, target, s, { daemonLabel: daemonLabel(daemon), workspaceName }),
               )}

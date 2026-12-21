@@ -766,6 +766,12 @@ export const api = {
       `/api/sessions/${id}/stop${force ? "?force=true" : ""}`,
       { method: "POST" },
     ).then((r) => r.session),
+  resumeIndeterminate: (t: Target, ids: string[]) =>
+    req<{ resumed: string[]; failed: Record<string, string> }>(
+      t,
+      "/api/sessions/resume-indeterminate",
+      { method: "POST", body: JSON.stringify({ ids, confirm_no_orphans: true }) },
+    ),
   archiveSession: (t: Target, id: string, force = false) =>
     req<{ session: Session }>(
       t,

@@ -119,6 +119,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/events", get(events::events))
         .route("/api/sessions", get(list_sessions).post(create_session))
+        .route("/api/sessions/resume-indeterminate", post(resume_indeterminate))
         .route("/api/sessions/:id", get(get_session))
         .route("/api/sessions/:id/summary", get(get_summary))
         .route(
@@ -992,6 +993,31 @@ async fn get_session_usage(
         ..Default::default()
     });
     Ok(Json(json!({ "usage": usage })))
+}
+
+#[derive(Deserialize)]
+struct ResumeBody {
+    ids: Vec<String>,
+    confirm_no_orphans: bool,
+}
+
+async fn resume_indeterminate(
+    State(state): State<AppState>,
+    Json(body): Json<ResumeBody>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    if !body.confirm_no_orphans || body.ids.is_empty() {
+        return Err(AppError(
+            StatusCode::BAD_REQUEST,
+            "select sessions and confirm their old processes are gone".into(),
+        ));
+    }
+    if !state.manager.is_ready() {
+        return Err(AppError(StatusCode::SERVICE_UNAVAILABLE, "startup recovery in progress".into()));
+    }
+    let report = tokio::task::spawn_blocking(move || state.manager.resume_indeterminate(body.ids))
+        .await
+        .map_err(|e| anyhow::anyhow!("recovery task panicked: {e}"))??;
+    Ok(Json(json!(report)))
 }
 
 /// Stop a session. Refused with `409` while the agent is working or blocked on

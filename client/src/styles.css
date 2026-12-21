@@ -1508,6 +1508,13 @@ body.col-resizing iframe {
 .history-list .session-row .status-dot {
   opacity: 0.7;
 }
+.history-recovery {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+}
 
 /* right panel */
 .details {

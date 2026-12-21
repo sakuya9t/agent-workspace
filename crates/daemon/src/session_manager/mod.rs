@@ -680,10 +680,8 @@ impl SessionManager {
     /// down unconditionally, which is correct — the process is going away either
     /// way, and refusing would leak children.
     ///
-    /// Stop is also the one way out of `indeterminate`. Nothing else ever moves
-    /// a session out of that status (reconcile only revisits `starting`/
-    /// `running` rows), and archive refuses it, so without this an
-    /// indeterminate session sat in history forever. Stopping one kills
+    /// Stop also resolves an `indeterminate` session the user wants
+    /// to archive instead of recovering. Stopping one kills
     /// whatever the holder may still run under its id and records `stopped`:
     /// the user, having checked the preserved output, decides it is over.
     pub fn stop_session(&self, id: &str, force: bool) -> Result<Session> {
@@ -3735,6 +3733,48 @@ mod tests {
             .attention_reason
             .as_deref()
             .is_some_and(|r| r.contains("working directory")));
+        assert!(backend.respawns.lock().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn manual_recovery_checks_each_confirmed_id_and_is_safe_to_retry() {
+        let backend = Arc::new(MockBackend {
+            keep_on_shutdown: true,
+            holder: vec![holder_entry("held", true, 0, 0)],
+            ..Default::default()
+        });
+        let (manager, dir) = test_manager_with(backend.clone());
+        for id in ["held", "lost", "unselected", "stopped", "custom"] {
+            let plugin = if id == "custom" { "custom_command" } else { "shell" };
+            insert_with(&manager.db, id, plugin, |s| s.status = SessionStatus::Indeterminate);
+        }
+        manager.stop_session("stopped", false).unwrap();
+        let ids = ["custom", "held", "stopped", "lost", "lost", "unknown"].map(String::from);
+        let report = manager.resume_indeterminate(ids.to_vec()).unwrap();
+        assert_eq!(report.resumed, ["lost"]);
+        assert_eq!(report.failed.len(), 4);
+        assert!(report.failed["held"].contains("holder"));
+        assert!(report.failed["custom"].contains("never re-run"));
+        assert!(manager.live_handle("lost").is_some());
+        assert_eq!(manager.db.indeterminate_session_ids().unwrap().len(), 3);
+        assert!(manager.resume_indeterminate(ids.to_vec()).unwrap().resumed.is_empty());
+        let calls = backend.respawns.lock();
+        assert_eq!(calls.len(), 1);
+        assert!(String::from_utf8_lossy(&calls[0].1).contains("manual recovery"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn manual_recovery_requires_a_successful_holder_check() {
+        let backend = Arc::new(MockBackend {
+            keep_on_shutdown: true,
+            holder_list_fails: true,
+            ..Default::default()
+        });
+        let (manager, dir) = test_manager_with(backend.clone());
+        insert_with(&manager.db, "lost", "shell", |s| s.status = SessionStatus::Indeterminate);
+        assert!(manager.resume_indeterminate(vec!["lost".into()]).is_err());
         assert!(backend.respawns.lock().is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }

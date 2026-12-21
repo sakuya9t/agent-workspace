@@ -792,25 +792,35 @@ impl Db {
         Ok(())
     }
 
-    /// Replace a session's recorded launch line with the one its process was
-    /// relaunched with, so the row describes what is actually running.
-    pub fn update_launch(
+    /// Publish the new process and clear the old advisory together. A stop
+    /// while the backend was replaying history must win over the relaunch.
+    pub fn record_resumed(
         &self,
         id: &str,
         command: &str,
         args: &[String],
         env: &[(String, String)],
+        boot_id: Option<&str>,
+        now: i64,
     ) -> Result<()> {
         let conn = self.conn.lock();
-        conn.execute(
-            "UPDATE sessions SET command = ?2, args = ?3, env = ?4 WHERE id = ?1",
+        let changed = conn.execute(
+            "UPDATE sessions SET command = ?2, args = ?3, env = ?4, boot_id = ?5,
+                 status = 'running', exit_code = NULL, updated_at = ?6,
+                 attention_state = 'none', attention_reason = NULL,
+                 state_kind = 'running/none', state_since = ?6
+             WHERE id = ?1 AND status = 'indeterminate'",
             rusqlite::params![
                 id,
                 command,
                 serde_json::to_string(args)?,
-                serde_json::to_string(env)?
+                serde_json::to_string(env)?,
+                boot_id,
+                now
             ],
         )?;
+        anyhow::ensure!(changed == 1, "session is no longer indeterminate");
+        self.touch();
         Ok(())
     }
 
@@ -1413,6 +1423,20 @@ mod tests {
             state_since: 1,
         })
         .unwrap();
+    }
+
+    #[test]
+    fn a_late_resume_cannot_overwrite_a_stop() {
+        let (db, dir) = temp_db();
+        seed_session(&db, "s");
+        db.update_status("s", SessionStatus::Indeterminate, None, 2).unwrap();
+        db.update_status("s", SessionStatus::Stopped, None, 3).unwrap();
+        assert!(db.record_resumed("s", "new", &[], &[], Some("boot"), 4).is_err());
+        let s = db.get_session("s").unwrap().unwrap();
+        assert_eq!(s.status, SessionStatus::Stopped);
+        assert_eq!(s.command, "sh");
+        assert_eq!(db.get_boot_id("s").unwrap(), None);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The events socket turns these into "re-fetch the list" hints, so they

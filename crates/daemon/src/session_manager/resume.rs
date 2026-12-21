@@ -22,9 +22,8 @@
 //! host went down, carrying on is the user's call. That is also why a custom
 //! command is never relaunched: running one is itself an action.
 //!
-//! A same-boot holder loss (it crashed, or was killed) is deliberately left
-//! alone. Its children can outlive it, and relaunching then would put a second
-//! agent in a worktree the first may still be editing.
+//! A same-boot holder loss needs explicit user confirmation. Its children
+//! can outlive it and may still be editing the worktree.
 
 use super::*;
 
@@ -39,7 +38,55 @@ enum Resumed {
     Fresh,
 }
 
+#[derive(Clone, Copy)]
+enum Recovery {
+    Reboot,
+    Manual,
+}
+
+#[derive(Default, Serialize)]
+pub struct ResumeReport {
+    pub resumed: Vec<String>,
+    pub failed: HashMap<String, String>,
+}
+
 impl SessionManager {
+    /// The user confirmed these specific rows. Do not pick up any sessions
+    /// lost after the confirmation, or replace anything known to the holder.
+    pub fn resume_indeterminate(self: &Arc<Self>, ids: Vec<String>) -> Result<ResumeReport> {
+        let _pass = self.reconcile_pass.lock();
+        if !self.backend.keep_sessions_on_shutdown() {
+            bail!("recovery requires the session holder");
+        }
+        let held: HashSet<_> = self.backend.holder_list()?.into_iter().map(|h| h.id).collect();
+        let mut report = ResumeReport::default();
+        let mut seen = HashSet::new();
+        for id in ids {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            let attempt = || {
+                if held.contains(&id) || self.live.lock().contains_key(&id) {
+                    bail!("the daemon or holder still has this session");
+                }
+                let sess = self.db.get_session(&id)?
+                    .filter(|s| s.status == SessionStatus::Indeterminate)
+                    .ok_or_else(|| anyhow!("session is no longer indeterminate"))?;
+                self.resume_in_place(&sess, Recovery::Manual)
+            };
+            match attempt() {
+                Ok(how) => {
+                    tracing::info!(session = %id, ?how, "manually resumed session");
+                    report.resumed.push(id);
+                }
+                Err(e) => {
+                    report.failed.insert(id, format!("{e:#}"));
+                }
+            }
+        }
+        Ok(report)
+    }
+
     /// Relaunch, in place, every `indeterminate` session whose process provably
     /// died with an earlier boot of this host. Runs at startup, after the
     /// reconcile has marked the sessions the (new) holder doesn't know.
@@ -63,7 +110,7 @@ impl SessionManager {
             if !self.boot.outlived(boot_id.as_deref(), sess.created_at) {
                 continue;
             }
-            match self.resume_in_place(&sess) {
+            match self.resume_in_place(&sess, Recovery::Reboot) {
                 Ok(how) => {
                     resumed += 1;
                     tracing::info!(
@@ -102,7 +149,7 @@ impl SessionManager {
     }
 
     /// Relaunch one session whose process is gone, under its own id.
-    fn resume_in_place(self: &Arc<Self>, sess: &Session) -> Result<Resumed> {
+    fn resume_in_place(self: &Arc<Self>, sess: &Session, recovery: Recovery) -> Result<Resumed> {
         let plugin = self
             .registry
             .get(&sess.agent_plugin_id)
@@ -163,19 +210,20 @@ impl SessionManager {
         };
         let handle = self
             .backend
-            .respawn(spec, &banner(plugin.display_name(), how))?;
+            .respawn(spec, &banner(plugin.display_name(), how, recovery))?;
 
         // Only now that it runs: until here a failure leaves the row exactly as
         // it was, so the next start tries again.
-        self.db
-            .update_launch(&sess.id, &command, &args, &env)?;
-        self.stamp_boot(&sess.id);
-        self.live.lock().insert(sess.id.clone(), handle.clone());
-        let now = now_millis();
-        self.db
-            .update_status(&sess.id, SessionStatus::Running, None, now)?;
-        self.db
-            .set_attention(&sess.id, AttentionState::None, None, now)?;
+        let mut live = self.live.lock();
+        if let Err(e) = self.db.record_resumed(
+            &sess.id, &command, &args, &env, self.boot.id.as_deref(), now_millis(),
+        ) {
+            drop(live);
+            handle.stop()?;
+            return Err(e);
+        }
+        live.insert(sess.id.clone(), handle.clone());
+        drop(live);
         self.clone()
             .spawn_monitor(sess.id.clone(), handle, sess.created_at, Some(plugin));
         Ok(how)
@@ -232,14 +280,18 @@ fn recovered_context(plugin: &dyn AgentPlugin, sess: &Session) -> AgentContext {
 /// scrollback this is careful to keep. The scroll-region reset also homes the
 /// cursor, so it is bracketed by a cursor save/restore; otherwise the banner
 /// would be written over the top of the old output.
-fn banner(agent: &str, how: Resumed) -> Vec<u8> {
+fn banner(agent: &str, how: Resumed, recovery: Recovery) -> Vec<u8> {
+    let reason = match recovery {
+        Recovery::Reboot => "the host restarted",
+        Recovery::Manual => "manual recovery",
+    };
     let what = match how {
         Resumed::Conversation => format!("resumed the {agent} conversation where it left off"),
         Resumed::Fresh => format!("started {agent} again here; the output above is from before"),
     };
     format!(
         "\x1b[?1049l\x1b7\x1b[r\x1b8\x1b[m\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\
-         \x1b[?1006l\x1b[?2004l\x1b[?1l\x1b>\r\n\x1b[2m[asm: the host restarted · {what}]\x1b[m\r\n"
+         \x1b[?1006l\x1b[?2004l\x1b[?1l\x1b>\r\n\x1b[2m[asm: {reason} · {what}]\x1b[m\r\n"
     )
     .into_bytes()
 }
@@ -349,7 +401,7 @@ mod tests {
 
     #[test]
     fn the_banner_keeps_scrollback_and_says_what_happened() {
-        let b = String::from_utf8(banner("Claude Code", Resumed::Conversation)).unwrap();
+        let b = String::from_utf8(banner("Claude Code", Resumed::Conversation, Recovery::Reboot)).unwrap();
         assert!(b.contains("host restarted"));
         assert!(b.contains("resumed the Claude Code conversation"));
         assert!(!b.contains("\x1bc"), "a full reset would erase the history kept above");
@@ -360,7 +412,7 @@ mod tests {
         // mouse reporting are gone.
         let mut p = vt100::Parser::new(10, 120, 100);
         p.process(b"line-before-1\r\nline-before-2\r\n\x1b[?1049h\x1b[?1000h");
-        p.process(banner("Shell", Resumed::Fresh).as_slice());
+        p.process(banner("Shell", Resumed::Fresh, Recovery::Manual).as_slice());
         let screen = p.screen();
         assert!(!screen.alternate_screen());
         assert_eq!(screen.mouse_protocol_mode(), vt100::MouseProtocolMode::None);

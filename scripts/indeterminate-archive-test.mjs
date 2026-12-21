@@ -1,5 +1,5 @@
 // Headless-Chrome regression test: a session left `indeterminate` by a holder
-// crash can be archived from the UI.
+// crash can be archived or recovered from the UI.
 //
 //   cargo build && (cd client && npm run build)   # once
 //   node scripts/indeterminate-archive-test.mjs   # sandboxed: asmux + daemon + chrome
@@ -12,12 +12,13 @@
 // it to `stopped`, and the Archive button on an indeterminate row confirms with
 // the unknown-outcome warning, stops it, then archives it.
 //
-//   1. two worktree sessions; daemon down, holder killed, both restarted
-//      -> both reconcile `indeterminate`
+//   1. four worktree sessions; daemon down, holder killed, both restarted
+//      -> all reconcile `indeterminate`
 //   2. raw archive still refuses (the guard is intact)
 //   3. raw stop resolves one to `stopped`, badge cleared
 //   4. in-UI archive on the other: the indeterminate confirm, no error alert,
 //      session archived, its worktree reclaimed
+//   5. Resume All brings back only the two remaining indeterminate sessions
 //
 // Without the fix, 3 stays `indeterminate` and 4 raises the daemon's refusal as
 // an alert.
@@ -63,6 +64,7 @@ async function main() {
       })
     ).session;
   const viaApi = await mk();
+  const recover = [await mk(), await mk()];
   const viaUi = await mk();
   const uiInst = (await sb.api(`/api/sessions/${viaUi.id}/workspace`)).instance;
   check("UI session has a worktree", uiInst?.isolation === "worktree" && existsSync(uiInst.path));
@@ -75,7 +77,7 @@ async function main() {
   rmSync(sb.socket, { force: true });
   await sb.startAsmux();
   await sb.startAppDaemon("daemon2", SIDECAR);
-  for (const s of [viaApi, viaUi]) {
+  for (const s of [viaApi, viaUi, ...recover]) {
     const st = (await sessionOf(s.id))?.status;
     check(`${s.id.slice(0, 8)} reconciled indeterminate`, st === "indeterminate", st);
   }
@@ -113,16 +115,14 @@ async function main() {
     deviceScaleFactor: 1,
     mobile: false,
   });
-  await page.S("Page.reload", { ignoreCache: true });
 
-  // History is collapsed by default; rows carry no id, so pick the one whose
-  // ended-status reads "indeterminate" (the other is now "finished").
+  // History is collapsed by default. Archive the newest indeterminate row.
   const opened = await page.waitFor(`(() => {
     const sec = document.querySelector('.history-section');
     if (!sec) return false;
     if (!sec.classList.contains('open')) document.querySelector('.history-header').click();
     return !!document.querySelector('.history-list .session-row');
-  })()`);
+  })()`, 75000);
   check("history open", opened);
   const ROW = `[...document.querySelectorAll('.history-list .session-row')]
     .find(r => r.querySelector('.ended-status')?.textContent.trim() === 'indeterminate')`;
@@ -148,6 +148,27 @@ async function main() {
     dialogs[0]?.type === "confirm" && /outcome is unknown/.test(dialogs[0]?.message ?? ""),
     JSON.stringify(dialogs[0]),
   );
+  // ============================================ 5: recover from the UI
+  const unconfirmed = await fetch(`${sb.http}/api/sessions/resume-indeterminate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ids: recover.map((s) => s.id), confirm_no_orphans: false }),
+  });
+  check("API requires confirmation", unconfirmed.status === 400);
+  const button = "document.querySelector('.history-recovery button')";
+  check("Resume All shows the two remaining sessions",
+    await page.waitFor(`${button}?.textContent === 'Resume All (2)'`));
+  await page.evalJs(`${button}.click()`);
+  check("Resume All warns about surviving processes",
+    dialogs[1]?.type === "confirm" && /old processes/.test(dialogs[1].message));
+  check("recovery button disappears", await page.waitFor(`!${button}`, POLL));
+  for (const s of recover) {
+    const current = await sessionOf(s.id);
+    check("original session running in its worktree",
+      current.status === "running" && current.working_directory === s.working_directory);
+  }
+  check("stopped session stays stopped", (await sessionOf(viaApi.id)).status === "stopped");
+  check("archived session stays archived", (await sessionOf(viaUi.id)).status === "archived");
   const alerts = dialogs.filter((d) => d.type === "alert");
   check("no error alert", alerts.length === 0, JSON.stringify(alerts));
 }
@@ -158,7 +179,7 @@ try {
 } catch (e) {
   check("no exception", false, String(e?.stack?.split("\n").slice(0, 2).join(" | ") ?? e));
 } finally {
-  ok = report("an indeterminate session can be archived");
+  ok = report("indeterminate sessions can be archived or resumed");
   sb.cleanup();
 }
 process.exit(ok ? 0 : 1);

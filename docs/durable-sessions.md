@@ -271,15 +271,27 @@ An `indeterminate` session carries an advisory:
 
 The two-tier recovery is what makes "check the preserved output" actionable: the
 SQLite cold tier (and the best-effort ring flush) hold the last-known screen and
-recent bytes to inspect. Having checked, the user resolves it: **stop** on an
-`indeterminate` session kills anything the holder still runs under its id and
-records `stopped`. That is the only transition out — reconcile never revisits
-it, and archive refuses it — so the client's Archive button on such a row
-confirms with the advisory, then stops and archives
-(`scripts/indeterminate-archive-test.mjs`). Normal `kill`/exit paths never get this marker — they
-have a record. This adds one value to the daemon-side `SessionStatus` vocabulary
-(`starting/running/exited/failed/stopped/archived` **+ `indeterminate`**) with a
-matching UI treatment.
+recent bytes to inspect.
+
+### Manual recovery after holder loss
+
+Open **History** and choose **Resume All** beside the affected host. First check
+that the old processes have ended. A surviving agent could edit the same files
+as the new one. Confirming relaunches the listed indeterminate sessions in place
+using the same rules as reboot recovery below, including the original permission
+settings. A **manual recovery** banner marks the new process in each terminal.
+The client lists any failures so you can address them and retry.
+
+`POST /api/sessions/resume-indeterminate` takes the confirmed snapshot
+`{"ids":["…"],"confirm_no_orphans":true}` and returns `resumed` (IDs) and
+`failed` (ID to reason). The daemon serializes recovery with reconciliation,
+requires a successful holder listing, and skips sessions known to the holder,
+already live, or no longer indeterminate. The holder cannot detect orphaned
+processes outside it.
+
+To discard a session, **Archive** asks for confirmation, stops any process
+the holder still has under its ID, then archives the session and cleans up
+its worktree. Both paths are covered by `scripts/indeterminate-archive-test.mjs`.
 
 ## Host reboot: resume in place
 
@@ -306,6 +318,7 @@ the (new) holder doesn't know:
 | Session | Relaunched as |
 | --- | --- |
 | claude / codex / pi with a captured conversation id | its own conversation, natively and **not forked** — `claude --resume <id>`, `codex -C <cwd> resume <id>`, `pi --session <id>` (`AgentPlugin::build_resume`) |
+| Antigravity with a captured conversation id | `agy --conversation <id>` |
 | any other agent, a shell | a fresh launch in the same directory |
 | custom command | **not relaunched** — stays `indeterminate`, saying why |
 
