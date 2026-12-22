@@ -1,34 +1,15 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { api } from "../api";
 import { Target } from "../connectionStore";
+import { imageType } from "../paths";
+import { useObjectUrl } from "../useObjectUrl";
 import { MarkdownPreview } from "./MarkdownPreview";
-
-/** Extensions the daemon can serve as an inline image (magic-byte sniffed). */
-const IMAGE_EXT = /\.(png|jpe?g|gif|webp)$/i;
-function isImagePath(path: string): boolean {
-  return IMAGE_EXT.test(path);
-}
 
 const MARKDOWN_EXT = /\.(?:md|markdown|mdown|mkd)$/i;
 function isMarkdownPath(path: string): boolean {
   return MARKDOWN_EXT.test(path);
-}
-
-/** Turn a fetched Blob into an object URL, revoking it on change/unmount. */
-function useObjectUrl(blob: Blob | undefined): string | null {
-  const [url, setUrl] = useState<string | null>(null);
-  useEffect(() => {
-    if (!blob) {
-      setUrl(null);
-      return;
-    }
-    const u = URL.createObjectURL(blob);
-    setUrl(u);
-    return () => URL.revokeObjectURL(u);
-  }, [blob]);
-  return url;
 }
 
 /** What the viewer is showing: the change, its source text, or rendered Markdown. */
@@ -62,7 +43,8 @@ export function DiffModal({
   onClose,
 }: Props) {
   const { t } = useTranslation();
-  const isImage = isImagePath(path);
+  // The types the daemon serves as an inline image (magic-byte sniffed there).
+  const isImage = imageType(path) !== null;
   const isMarkdown = isMarkdownPath(path);
   // An image *is* its own whole-file view — the before/after preview already
   // shows the file rather than a description of it — so images stay single-mode.

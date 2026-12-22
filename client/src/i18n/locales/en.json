@@ -481,6 +481,11 @@
     "truncated": "This file is too large to show in full — this is the beginning of it.",
     "showingBeforeDeletion": "This file was deleted; showing the version before the deletion."
   },
+  "imagePreview": {
+    "loading": "Loading image…",
+    "notAnImage": "This file can't be shown as an image. You can still download it.",
+    "download": "Download"
+  },
   "commitModal": {
     "loading": "Loading commit…",
     "parents": "Parents",
@@ -583,6 +588,7 @@
     "historyCleared": "History cleared. Save conversation still has all of it.",
     "clearHistoryFailed": "Couldn't clear history: {{message}}",
     "downloadFileTitle": "Download {{name}} ({{size}}) from the session's host",
+    "previewFileTitle": "Preview {{name}} ({{size}})",
     "openLinkTitle": "Open {{url}} in a new tab",
     "downloadingFile": "Downloading {{name}}…",
     "downloadFailed": "Download failed: {{message}}"

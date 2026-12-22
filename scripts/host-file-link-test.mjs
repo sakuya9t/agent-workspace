@@ -1,7 +1,8 @@
 // Headless-Chrome proof of the terminal's host-file links: a path a session
 // prints is underlined on hover and, on click, downloads the file from the
 // daemon host (POST …/files/stat + GET …/files/download; client
-// terminalLinks.ts / terminalPaths.ts).
+// terminalLinks.ts / terminalPaths.ts). An image opens in a preview dialog
+// first (ImagePreviewModal.tsx), which has the download button.
 //
 // The session is a real shell printing real paths, in two rounds:
 //
@@ -18,7 +19,8 @@
 // `reports/TTS landscape and Chinese dialects.md`): one on a single row,
 // hovered on a word in the middle, and one a TUI word-wrapped at one of its
 // spaces onto a second row, the way Claude Code wraps text. And (round 1c) a path
-// right after a full-width colon (session c07f04a7), as Chinese text prints one.
+// right after a full-width colon (session c07f04a7), as Chinese text prints one,
+// and (round 1d) a pointer that moves on before the daemon has answered.
 //
 //   cargo build -p asm-daemon && (cd client && npm run build)
 //   node scripts/host-file-link-test.mjs     # sandboxed: daemon + chrome
@@ -28,7 +30,32 @@
 import fs from "node:fs";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
-import { createSandbox, checker, sleep, TINY_PNG } from "./lib/testenv.mjs";
+import { crc32, deflateSync } from "node:zlib";
+import { createSandbox, checker, escapePreview, savePreview, sleep, TINY_PNG } from "./lib/testenv.mjs";
+
+/** A real PNG of the given size: a gray gradient. */
+function makePng(width, height) {
+  const chunk = (type, data) => {
+    const body = Buffer.concat([Buffer.from(type, "latin1"), data]);
+    const out = Buffer.alloc(body.length + 8);
+    out.writeUInt32BE(data.length, 0);
+    body.copy(out, 4);
+    out.writeUInt32BE(crc32(body), body.length + 4);
+    return out;
+  };
+  const head = Buffer.alloc(13);
+  head.writeUInt32BE(width, 0);
+  head.writeUInt32BE(height, 4);
+  head[8] = 8; // bits per sample; color type 0 is gray
+  const rows = Buffer.alloc((width + 1) * height);
+  for (let y = 0; y < height; y++) rows.fill(Math.floor((y / height) * 255), y * (width + 1) + 1, (y + 1) * (width + 1));
+  return Buffer.concat([
+    Buffer.from("89504e470d0a1a0a", "hex"),
+    chunk("IHDR", head),
+    chunk("IDAT", deflateSync(rows)),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
+}
 
 const { check, report } = checker();
 const sb = await createSandbox("asm-links");
@@ -77,6 +104,15 @@ async function main() {
       WebSocket.prototype.send = function (d) {
         if (typeof d === "string") window.__sent.push(d);
         return send.call(this, d);
+      };
+      // Round 1d: how much longer the daemon takes to answer, in ms.
+      window.__statDelay = 0;
+      const realFetch = window.fetch;
+      window.fetch = async (url, init) => {
+        if (window.__statDelay && String(url).includes("/files/stat")) {
+          await new Promise((r) => setTimeout(r, window.__statDelay));
+        }
+        return realFetch(url, init);
       };`,
   });
   await S("Page.navigate", { url: `${sb.http}/` });
@@ -196,9 +232,16 @@ async function main() {
     check("relative path: hover makes it a link", state?.pointer && /menu\.png/.test(state.title ?? ""), JSON.stringify(state));
     const since = events.length;
     await click(p);
+    check("relative path: click opens the image preview", await waitFor("document.querySelector('.image-modal img')?.naturalWidth === 1"));
+    await sleep(300);
+    check("image preview: nothing is downloaded until asked", !events.slice(since).some((e) => e.method === "Browser.downloadWillBegin"));
+    await savePreview(page);
     const dl = await nextDownload(since);
-    check("relative path: click downloads the file", dl && dl.bytes.equals(TINY_PNG), dl ? `${dl.name} ${dl.bytes.length}B` : "no download");
-    check("relative path: saved under its own name", dl?.name === "menu.png", dl?.name);
+    check("image preview: Download saves the file", dl && dl.bytes.equals(TINY_PNG), dl ? `${dl.name} ${dl.bytes.length}B` : "no download");
+    check("image preview: saved under its own name", dl?.name === "menu.png", dl?.name);
+    await evalJs("[...document.querySelectorAll('.image-modal .btn')].at(-1)?.click(), true");
+    check("image preview: its close button closes it", await waitFor("!document.querySelector('.image-modal')"));
+    check("image preview: closing gives the keyboard back to the terminal", await evalJs("!!document.activeElement?.closest('.terminal-host')"));
   }
   {
     const { p, state } = await hover(absPath, 5);
@@ -268,7 +311,7 @@ async function main() {
 
   // ── round 1c: a path run into CJK text ─────────────────────────────────────
   const cjkPath = join(sb.tmp, "out", "office-O2.png");
-  const cjkBytes = randomBytes(2500);
+  const cjkBytes = makePng(941, 1672); // a phone screen's shape, taller than the window
   fs.writeFileSync(cjkPath, cjkBytes);
   fs.writeFileSync(join(sb.cwd, "d.sh"), `printf -- '- 窄长手机比例：%s\\nCJK-DONE\\n' '${cjkPath}'\n`);
   await type("sh d.sh");
@@ -279,9 +322,48 @@ async function main() {
     check("path after a full-width colon: hover makes it a link", state?.pointer && /office-O2\.png/.test(state.title ?? ""), JSON.stringify(state));
     const since = events.length;
     await click(p);
+    check("path after a full-width colon: click opens its preview", await waitFor("document.querySelector('.image-modal img')?.naturalHeight === 1672"));
+    const fit = JSON.parse(await evalJs(`JSON.stringify((() => {
+      const img = document.querySelector('.image-modal img').getBoundingClientRect();
+      const view = document.querySelector('.image-modal .diff-view');
+      return { w: img.width, h: img.height, top: img.top, bottom: img.bottom, win: innerHeight, scrolls: view.scrollHeight > view.clientHeight };
+    })())`));
+    check(
+      "image preview: a tall image fits the window whole, in proportion",
+      fit.top >= 0 && fit.bottom <= fit.win && !fit.scrolls && Math.abs(fit.w / fit.h - 941 / 1672) < 0.01,
+      JSON.stringify(fit),
+    );
+    await savePreview(page);
     const dl = await nextDownload(since);
-    check("path after a full-width colon: click downloads the file", dl && dl.bytes.equals(cjkBytes), dl ? `${dl.name} ${dl.bytes.length}B` : "no download");
+    check("path after a full-width colon: Download saves the file", dl && dl.bytes.equals(cjkBytes), dl ? `${dl.name} ${dl.bytes.length}B` : "no download");
+    check("image preview: Escape closes it", await escapePreview(page));
   }
+
+  // ── round 1d: the daemon answers after the pointer has moved on ────────────
+  fs.writeFileSync(join(sb.cwd, "slow-a.txt"), "a");
+  fs.writeFileSync(join(sb.cwd, "slow-b.txt"), "b");
+  fs.writeFileSync(join(sb.cwd, "e.sh"), `printf 'some words before slow-a.txt\\nmore words before slow-b.txt\\nSLOW-DONE\\n'\n`);
+  await type("sh e.sh");
+  check("round-1d output rendered", await waitFor(`document.querySelector('.terminal-host .xterm-rows')?.textContent.includes('SLOW-DONE')`));
+  await evalJs("window.__statDelay = 500");
+  {
+    await mouse("mouseMoved", await cellOf("some words before", 2));
+    await mouse("mouseMoved", await cellOf("slow-a.txt", 3)); // and rests there
+    const early = await hoverState();
+    check(
+      "slow answer: a pointer already resting on the path gets its link",
+      !early.title && (await waitFor(`/slow-a\\.txt/.test(document.querySelector('.terminal-host .xterm')?.title ?? "")`, 3000)),
+      JSON.stringify([early, await hoverState()]),
+    );
+  }
+  {
+    await mouse("mouseMoved", await cellOf("slow-b.txt", 3));
+    await mouse("mouseMoved", await cellOf("SLOW-DONE", 3));
+    await sleep(1200);
+    const state = await hoverState();
+    check("slow answer: a pointer that has left the row gets none", !state.title && !state.pointer, JSON.stringify(state));
+  }
+  await evalJs("window.__statDelay = 0");
 
   // ── round 2: Claude-style hard wrap under mouse reporting ──────────────────
   // A path longer than the row: `- ` + (cols-2) chars fill row one exactly,
@@ -323,8 +405,16 @@ async function main() {
     check("wrapped path: hovering its second row links the joined path", state?.pointer && /deep-file\.png/.test(state.title ?? ""), JSON.stringify(state));
     const since = events.length;
     await click(p);
+    // Its bytes are random, so there is nothing to show; the download stays.
+    check("wrapped path: a .png that is no image says so", await waitFor("/can't be shown/.test(document.querySelector('.image-modal .diff-view')?.textContent ?? '')"));
+    await savePreview(page);
     const dl = await nextDownload(since);
-    check("wrapped path: click downloads the joined file", dl && dl.bytes.equals(wrapBytes), dl ? `${dl.name} ${dl.bytes.length}B` : "no download");
+    check("wrapped path: Download saves the joined file", dl && dl.bytes.equals(wrapBytes), dl ? `${dl.name} ${dl.bytes.length}B` : "no download");
+    const before = await evalJs("window.__sent.length");
+    check("image preview: Escape closes it here too", await escapePreview(page));
+    await sleep(200);
+    const keys = JSON.parse(await evalJs(`JSON.stringify(window.__sent.slice(${before}))`)).map((f) => JSON.parse(f)).filter((f) => f.t === "i").map((f) => f.d);
+    check("image preview: that Escape never reaches the app", !keys.includes("\x1b"), JSON.stringify(keys));
   }
   {
     // And from the first row's half.
@@ -332,8 +422,10 @@ async function main() {
     check("wrapped path: its first row is the same link", /deep-file\.png/.test(state?.title ?? ""), JSON.stringify(state));
     const since = events.length;
     await click(p);
+    await savePreview(page);
     const dl = await nextDownload(since);
-    check("wrapped path: click on the first row downloads it too", dl && dl.bytes.equals(wrapBytes), dl ? `${dl.bytes.length}B` : "no download");
+    check("wrapped path: a click on the first row opens it too", dl && dl.bytes.equals(wrapBytes), dl ? `${dl.bytes.length}B` : "no download");
+    await escapePreview(page);
   }
   const sent = JSON.parse(await evalJs(`JSON.stringify(window.__sent.slice(${sentBefore}))`))
     .map((f) => JSON.parse(f))

@@ -1,4 +1,4 @@
-import type { IBufferCell, IBufferRange, IDisposable, Terminal } from "@xterm/xterm";
+import type { IBufferCell, IBufferRange, IDisposable, ILink, Terminal } from "@xterm/xterm";
 import { MAX_STAT_PATHS, type HostFile } from "./api";
 import {
   findPathCandidates,
@@ -11,7 +11,8 @@ import {
 
 /**
  * Terminal links. A path the session printed (a screenshot, a report, a build
- * artifact on the daemon host) is underlined on hover and downloads on click.
+ * artifact on the daemon host) is underlined on hover and opens on click: the
+ * caller previews an image and downloads anything else.
  * A web link the session drew as an OSC 8 hyperlink (Codex draws every
  * Markdown link to a URL that way) opens in a new tab.
  *
@@ -176,94 +177,133 @@ export function attachTerminalLinks(
     return { chars, under };
   };
 
-  const provider = term.registerLinkProvider({
-    provideLinks(bufferLineNumber, callback) {
-      const buf = term.buffer.active;
-      const cols = term.cols;
-      const y = bufferLineNumber - 1; // 0-based buffer row
-      const top = Math.max(0, y - WINDOW_ROWS);
-      const bottom = Math.min(buf.length - 1, y + WINDOW_ROWS);
-      const rows: RowCells[] = [];
-      const underlined: boolean[][] = [];
-      const wrapped: boolean[] = [];
-      for (let r = top; r <= bottom; r++) {
-        const cells = rowCells(r);
-        if (!cells) break;
-        rows.push(cells.chars);
-        underlined.push(cells.under);
-        // The window's first row starts a line even if it continues one above.
-        wrapped.push(r > top && !!buf.getLine(r)?.isWrapped);
+  /**
+   * WORKAROUND (@xterm/xterm 5.5.0): the linkifier applies a late answer to the
+   * cell the pointer was on when it asked, and ignores moves along the row until
+   * then. So a pointer that reached a link while the daemon was still answering,
+   * and stopped there, got no link until it moved again. Replay its last move.
+   */
+  const rehover = () => {
+    const linkifier = (
+      term as unknown as {
+        _core?: {
+          linkifier?: {
+            _isMouseOut?: boolean;
+            _lastMouseEvent?: MouseEvent;
+            _lastBufferCell?: unknown;
+            _handleMouseMove?: (e: MouseEvent) => void;
+          };
+        };
       }
-      const here = y - top;
-      const covers = (c: { start: { row: number }; end: { row: number } }) =>
-        c.start.row <= here && here <= c.end.row;
-      const printed = findPathCandidates(rows, wrapped, cols).filter(covers);
-      const runs = findUnderlinedRuns(rows, underlined).filter(covers);
-      if (printed.length === 0 && runs.length === 0) {
+    )._core?.linkifier;
+    if (!linkifier?._lastMouseEvent || linkifier._isMouseOut) return;
+    linkifier._lastBufferCell = undefined; // or the same cell is "no move"
+    linkifier._handleMouseMove?.(linkifier._lastMouseEvent);
+  };
+
+  /** Counts the rows asked about, to tell an answer that comes too late. */
+  let asked = 0;
+
+  const provider = term.registerLinkProvider({
+    provideLinks(bufferLineNumber, reply) {
+      const turn = ++asked;
+      let late = false;
+      findLinks(bufferLineNumber, (links) => {
+        // The pointer has gone to another row, whose links these are not.
+        if (turn !== asked) return;
+        reply(links);
+        if (late) rehover();
+      });
+      late = true;
+    },
+  });
+
+  function findLinks(bufferLineNumber: number, callback: (links: ILink[] | undefined) => void) {
+    const buf = term.buffer.active;
+    const cols = term.cols;
+    const y = bufferLineNumber - 1; // 0-based buffer row
+    const top = Math.max(0, y - WINDOW_ROWS);
+    const bottom = Math.min(buf.length - 1, y + WINDOW_ROWS);
+    const rows: RowCells[] = [];
+    const underlined: boolean[][] = [];
+    const wrapped: boolean[] = [];
+    for (let r = top; r <= bottom; r++) {
+      const cells = rowCells(r);
+      if (!cells) break;
+      rows.push(cells.chars);
+      underlined.push(cells.under);
+      // The window's first row starts a line even if it continues one above.
+      wrapped.push(r > top && !!buf.getLine(r)?.isWrapped);
+    }
+    const here = y - top;
+    const covers = (c: { start: { row: number }; end: { row: number } }) =>
+      c.start.row <= here && here <= c.end.row;
+    const printed = findPathCandidates(rows, wrapped, cols).filter(covers);
+    const runs = findUnderlinedRuns(rows, underlined).filter(covers);
+    if (printed.length === 0 && runs.length === 0) {
+      callback(undefined);
+      return;
+    }
+    if (runs.length === 0) {
+      withCandidates(printed);
+      return;
+    }
+    const wanted = runs.map((r) => normalizeLabel(r.text));
+    void labelsFor(wanted).then((known) => {
+      // First, so a label wins over a bare file name in it (`app.py`) that
+      // happens to name a file in the working directory too.
+      const labelled: PathCandidate[] = [];
+      runs.forEach((r, i) => {
+        const target = known.get(wanted[i]);
+        if (target) labelled.push({ start: r.start, end: r.end, paths: [target] });
+      });
+      withCandidates([...labelled, ...printed]);
+    });
+
+    function withCandidates(candidates: PathCandidate[]) {
+      if (candidates.length === 0) {
         callback(undefined);
         return;
       }
-      if (runs.length === 0) {
-        withCandidates(printed);
+      const paths = [...new Set(candidates.flatMap((c) => c.paths))].slice(0, MAX_STAT_PATHS);
+      if (paths.every((p) => lookup(p) !== undefined)) answer(candidates);
+      else void ask(paths).then(() => answer(candidates));
+    }
+
+    function answer(candidates: PathCandidate[]) {
+      const hits = pickLinks(candidates, cols, (p) => lookup(p) ?? null);
+      if (hits.length === 0) {
+        callback(undefined);
         return;
       }
-      const wanted = runs.map((r) => normalizeLabel(r.text));
-      void labelsFor(wanted).then((known) => {
-        // First, so a label wins over a bare file name in it (`app.py`) that
-        // happens to name a file in the working directory too.
-        const labelled: PathCandidate[] = [];
-        runs.forEach((r, i) => {
-          const target = known.get(wanted[i]);
-          if (target) labelled.push({ start: r.start, end: r.end, paths: [target] });
-        });
-        withCandidates([...labelled, ...printed]);
-      });
-
-      function withCandidates(candidates: PathCandidate[]) {
-        if (candidates.length === 0) {
-          callback(undefined);
-          return;
-        }
-        const paths = [...new Set(candidates.flatMap((c) => c.paths))].slice(0, MAX_STAT_PATHS);
-        if (paths.every((p) => lookup(p) !== undefined)) answer(candidates);
-        else void ask(paths).then(() => answer(candidates));
-      }
-
-      function answer(candidates: PathCandidate[]) {
-        const hits = pickLinks(candidates, cols, (p) => lookup(p) ?? null);
-        if (hits.length === 0) {
-          callback(undefined);
-          return;
-        }
-        callback(
-          hits.map(({ candidate: c, file }) => {
-            const range: IBufferRange = {
-              start: { x: c.start.x + 1, y: top + c.start.row + 1 },
-              end: { x: c.end.x + 1, y: top + c.end.row + 1 },
-            };
-            return {
-              range,
-              text: file.path,
-              decorations: { pointerCursor: true, underline: true },
-              // The click is ours (see the module comment); xterm's own
-              // activation would fire a second download, or none at all.
-              activate: () => {},
-              hover: () => {
-                hovered = { key: `file:${file.path}`, range, open: () => opts.open(file) };
-                setTitle(opts.title(file));
-              },
-              leave: () => {
-                if (hovered?.range === range) {
-                  hovered = null;
-                  setTitle(null);
-                }
-              },
-            };
-          }),
-        );
-      }
-    },
-  });
+      callback(
+        hits.map(({ candidate: c, file }) => {
+          const range: IBufferRange = {
+            start: { x: c.start.x + 1, y: top + c.start.row + 1 },
+            end: { x: c.end.x + 1, y: top + c.end.row + 1 },
+          };
+          return {
+            range,
+            text: file.path,
+            decorations: { pointerCursor: true, underline: true },
+            // The click is ours (see the module comment); xterm's own
+            // activation would fire a second download, or none at all.
+            activate: () => {},
+            hover: () => {
+              hovered = { key: `file:${file.path}`, range, open: () => opts.open(file) };
+              setTitle(opts.title(file));
+            },
+            leave: () => {
+              if (hovered?.range === range) {
+                hovered = null;
+                setTitle(null);
+              }
+            },
+          };
+        }),
+      );
+    }
+  }
 
   // OSC 8 links: xterm finds them and reports hover and leave; the click is
   // ours, as above. Left at xterm's default, a click that did get through
@@ -319,6 +359,7 @@ export function attachTerminalLinks(
   window.addEventListener("mouseup", onMouseUp, true);
   return {
     dispose() {
+      asked++; // answers still on their way have no terminal to go to
       provider.dispose();
       term.options.linkHandler = null;
       container.removeEventListener("mousedown", onMouseDown, true);

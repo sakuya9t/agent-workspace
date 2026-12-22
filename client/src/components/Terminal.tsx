@@ -11,10 +11,12 @@ import { ALT_DOWN, ALT_UP, CtrlLatch, SOFT_RETURN, TerminalHandle } from "../ter
 import { useIsPhone } from "../useIsPhone";
 import { useIsTouch } from "../useIsTouch";
 import { useTerminalPaste } from "../useTerminalPaste";
+import { ImagePreviewModal } from "./ImagePreviewModal";
 import { PasteSheet } from "./PasteSheet";
 import { TermControlPanel } from "./TermControlPanel";
 import { formatBytes, formatFileSize } from "../format";
 import { triggerDownload } from "../download";
+import { baseName, imageType } from "../paths";
 import { attachTerminalLinks } from "../terminalLinks";
 import { replayBytes, scrollbackLines, useTerminalPrefs } from "../terminalPrefs";
 import i18n from "../i18n";
@@ -221,8 +223,14 @@ export function TerminalView({
       showError(i18n.t("terminal.downloadFailed", { message: (e as Error).message }));
     }
   };
-  const downloadRef = useRef(downloadHostFile);
-  downloadRef.current = downloadHostFile;
+  /** The image a clicked path opened. */
+  const [preview, setPreview] = useState<HostFile | null>(null);
+  const openHostFile = (file: HostFile) => {
+    if (imageType(file.resolved)) setPreview(file);
+    else void downloadHostFile(file);
+  };
+  const openFileRef = useRef(openHostFile);
+  openFileRef.current = openHostFile;
 
   const onPickFile = (e: ChangeEvent<HTMLInputElement>) => {
     const f = e.target.files?.[0];
@@ -261,16 +269,17 @@ export function TerminalView({
     term.open(container);
     safeFit(fit);
 
-    // Paths the session prints become download links to the file on the host,
-    // and its OSC 8 web links open in a new tab (terminalLinks.ts). Registered
+    // Paths the session prints become links to the file on the host (an image
+    // opens in a preview, anything else downloads), and its OSC 8 web links
+    // open in a new tab (terminalLinks.ts). Registered
     // before the listeners below so its capture-phase press handler sees a
     // click on a link first.
     const termLinks = attachTerminalLinks(term, container, {
       stat: (paths) => api.statHostFiles(target, sessionId, paths),
       labels: () => api.hostFileLinks(target, sessionId),
-      open: (file) => void downloadRef.current(file),
+      open: (file) => openFileRef.current(file),
       title: (file) =>
-        i18n.t("terminal.downloadFileTitle", {
+        i18n.t(imageType(file.resolved) ? "terminal.previewFileTitle" : "terminal.downloadFileTitle", {
           name: baseName(file.resolved),
           size: formatFileSize(file.size),
         }),
@@ -1365,6 +1374,14 @@ export function TerminalView({
         />
       )}
       {pasteSheet && <PasteSheet onSubmit={submitPaste} onClose={closePasteSheet} />}
+      {preview && (
+        <ImagePreviewModal
+          target={target}
+          sessionId={sessionId}
+          file={preview}
+          onClose={() => setPreview(null)}
+        />
+      )}
       {(pasteStatus || Object.keys(uploads).length > 0) && (
         <div className={`paste-status paste-status--${pasteStatus?.kind ?? "busy"}`}>
           {pasteStatus && <div role="status">{pasteStatus.msg}</div>}
@@ -1375,12 +1392,6 @@ export function TerminalView({
       )}
     </div>
   );
-}
-
-/** The last component of a host path, under either separator (a Windows host
- *  reports `C:\Users\…`). */
-function baseName(p: string): string {
-  return p.split(/[\\/]/).pop() || p;
 }
 
 function safeFit(fit: FitAddon) {

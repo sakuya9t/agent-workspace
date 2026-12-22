@@ -8,3 +8,24 @@ export function shortPath(p: string): string {
   if (parts.length <= 3) return p;
   return `...${sep}` + parts.slice(-2).join(sep);
 }
+
+/** The last component of a host path, under either separator (a Windows host
+ *  reports `C:\Users\…`). */
+export function baseName(p: string): string {
+  return p.split(/[\\/]/).pop() || p;
+}
+
+const IMAGE_TYPES: Record<string, string> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+};
+
+/** The MIME type of an image the client shows inline, by the file's extension;
+ *  null for any other file. Not SVG: it is a document that can hold scripts. */
+export function imageType(path: string): string | null {
+  const ext = path.match(/\.([A-Za-z]+)$/)?.[1].toLowerCase();
+  return (ext && IMAGE_TYPES[ext]) || null;
+}

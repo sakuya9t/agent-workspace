@@ -62,6 +62,25 @@ export const TINY_PNG = Buffer.from(
   "base64",
 );
 
+/**
+ * An image link opens a preview dialog. Press its Download button once the image
+ * has arrived; false if no dialog (or no image) came. `page` is `openPage()`'s.
+ */
+export async function savePreview({ evalJs, waitFor }) {
+  const button = "document.querySelector('.image-modal .btn.primary')";
+  if (!(await waitFor(`!!${button} && !${button}.disabled`))) return false;
+  await evalJs(`${button}.click(), true`);
+  return true;
+}
+
+/** Press Escape, wherever the focus is, and wait for the preview to go away. */
+export async function escapePreview({ S, waitFor }) {
+  for (const type of ["keyDown", "keyUp"]) {
+    await S("Input.dispatchKeyEvent", { type, key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  }
+  return waitFor("!document.querySelector('.image-modal')");
+}
+
 function findChrome() {
   const programFiles = [process.env.ProgramFiles, process.env["ProgramFiles(x86)"], process.env.LOCALAPPDATA];
   const candidates = [

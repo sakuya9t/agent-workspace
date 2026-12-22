@@ -24,7 +24,7 @@
 
 import fs from "node:fs";
 import { join } from "node:path";
-import { createSandbox, checker, sleep, TINY_PNG } from "./lib/testenv.mjs";
+import { createSandbox, checker, escapePreview, savePreview, sleep, TINY_PNG } from "./lib/testenv.mjs";
 
 const { check, report } = checker();
 const sb = await createSandbox("asm-codex-links");
@@ -258,8 +258,10 @@ async function main() {
     check("hovering the underlined label links the file it names", state?.pointer && /momo-front\.png/.test(state.title ?? ""), JSON.stringify(state));
     const since = events.length;
     if (p) await click(p);
+    await savePreview(page);
     const dl = await nextDownload(since);
-    check("clicking the label downloads that file", dl && dl.bytes.equals(TINY_PNG) && dl.name === "momo-front.png", dl ? `${dl.name} ${dl.bytes.length}B` : "no download");
+    await escapePreview(page);
+    check("clicking the label previews that file, to download", dl && dl.bytes.equals(TINY_PNG) && dl.name === "momo-front.png", dl ? `${dl.name} ${dl.bytes.length}B` : "no download");
   }
   {
     const { state } = await hover("Use", 1);
@@ -272,8 +274,10 @@ async function main() {
     check("the path's second row links the joined path", state?.pointer && /momo-back\.png/.test(state.title ?? ""), JSON.stringify(state));
     const since = events.length;
     if (p) await click(p);
+    await savePreview(page);
     const dl = await nextDownload(since);
-    check("clicking it downloads the file", dl && dl.bytes.toString() === BACK_BYTES, dl ? `${dl.name} ${dl.bytes.length}B` : "no download");
+    await escapePreview(page);
+    check("clicking it previews the file, to download", dl && dl.bytes.toString() === BACK_BYTES, dl ? `${dl.name} ${dl.bytes.length}B` : "no download");
   }
   {
     const { state } = await hover("/momo-", 1);

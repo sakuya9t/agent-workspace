@@ -2725,6 +2725,20 @@ body.col-resizing iframe {
     -8px 0;
 }
 
+/* One image on its own (a path clicked in the terminal). The dialog is as wide as
+   the image needs, and the image as tall as the window allows, less the dialog's
+   margin, title row and padding. Two classes, to outrank .modal further down. */
+.modal.image-modal {
+  width: auto;
+  padding: 0;
+}
+.image-modal:focus {
+  outline: none;
+}
+.image-modal .diff-image {
+  max-height: calc(100vh - 140px);
+}
+
 /* commit detail modal */
 .commit-modal {
   width: 620px;
@@ -3895,6 +3909,12 @@ body.col-resizing iframe {
     resize: none;
     padding: 0;
     overflow: hidden;
+  }
+  .modal.image-modal {
+    width: 100vw;
+  }
+  .image-modal .diff-image {
+    max-height: calc(92dvh - 140px);
   }
   /* Three Markdown modes plus Close do not fit beside a useful filename on a
      narrow phone, so the controls get their own row. */
