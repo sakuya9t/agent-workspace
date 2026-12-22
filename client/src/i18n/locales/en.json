@@ -124,6 +124,7 @@
     "modelDefault": "Default (agent's own)",
     "modelDefaultNamed": "Default · {{model}}",
     "modelCustom": "Custom…",
+    "modelsRefreshing": "Checking the connected providers for new models…",
     "modelCustomPlaceholder": "model id (e.g. sonnet, o3, anthropic/claude-sonnet-4)",
     "dangerous": "dangerous",
     "runInLabel": "Run in",
@@ -455,6 +456,10 @@
     "reasoning": "Reasoning",
     "total": "Total",
     "rateLimits": "Rate limits",
+    "rateLimitsOf": "Remaining usage · {{provider}}",
+    "usedAndLeft": "{{used}}% used · {{left}}% left",
+    "balance": "{{amount}} left",
+    "balanceOf": "{{amount}} left of {{limit}}",
     "resets": "resets {{when}}",
     "readingLine": "Reading: {{when}}"
   },

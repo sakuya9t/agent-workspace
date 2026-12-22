@@ -113,6 +113,11 @@ export interface PluginModels {
   supported: boolean;
   models: AgentModel[];
   default: string | null;
+  /**
+   * `models` is a list the agent stored earlier: ask for a current one with
+   * `api.refreshModels`. Absent from daemons that predate it.
+   */
+  refreshable?: boolean;
 }
 
 export interface SessionSummary {
@@ -135,6 +140,16 @@ export interface RateLimitWindow {
   resets_at: number | null;
 }
 
+/** Money left on a provider account that bills by balance. */
+export interface AccountBalance {
+  label: string;
+  remaining: number;
+  /** The full amount `remaining` counts down from, when there is one. */
+  limit: number | null;
+  /** ISO 4217 code. */
+  currency: string;
+}
+
 /** Best-effort per-session usage, read from the agent's on-disk transcript. */
 export interface SessionUsage {
   available: boolean;
@@ -149,6 +164,10 @@ export interface SessionUsage {
   reasoning_tokens: number | null;
   total_tokens: number | null;
   rate_limits: RateLimitWindow[];
+  /** Absent from daemons that predate it. */
+  balances?: AccountBalance[];
+  /** Whose account the limits and balances describe, for an agent with several providers. */
+  provider?: string | null;
   updated_at: string | null;
   note: string | null;
 }
@@ -717,6 +736,14 @@ export const api = {
   /** The selectable models for one agent on this host (new-session / fork dropdown). */
   listModels: (t: Target, pluginId: string) =>
     req<{ models: PluginModels }>(t, `/api/plugins/${pluginId}/models`).then((r) => r.models),
+  /**
+   * The same, after the agent's model providers were asked what they offer now.
+   * Takes seconds, and updates the list the agent itself stores on the host.
+   */
+  refreshModels: (t: Target, pluginId: string) =>
+    req<{ models: PluginModels }>(t, `/api/plugins/${pluginId}/models/refresh`, {
+      method: "POST",
+    }).then((r) => r.models),
   listSessions: (t: Target) =>
     req<{ sessions: Session[] }>(t, "/api/sessions").then((r) => r.sessions),
   getSummary: (t: Target, id: string) =>

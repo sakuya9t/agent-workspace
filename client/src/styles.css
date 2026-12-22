@@ -1703,6 +1703,12 @@ body.col-resizing iframe {
   letter-spacing: 0.5px;
   margin: 8px 0 4px;
 }
+.model-refreshing {
+  font-size: 11px;
+  line-height: 14px;
+  min-height: 14px;
+  margin: -4px 0 8px;
+}
 .checkbox {
   display: flex;
   align-items: center;

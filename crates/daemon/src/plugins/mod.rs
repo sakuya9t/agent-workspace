@@ -10,6 +10,7 @@ pub mod builtin;
 pub mod conversation;
 pub mod file_links;
 pub mod fork;
+pub mod provider_usage;
 pub mod title;
 pub mod usage;
 
@@ -58,7 +59,7 @@ pub struct AgentOption {
 /// `id` is what gets passed to the agent's model flag (a Claude alias like
 /// `sonnet`, a Codex model id, or an opencode `provider/model`); `label` is the
 /// human-facing name — often the same string, but a friendlier one when we have it.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AgentModel {
     pub id: String,
     pub label: String,
@@ -143,6 +144,21 @@ pub trait AgentPlugin: Send + Sync {
     /// has to shell out to list its models — Codex/opencode — may do so here.
     fn models(&self) -> Vec<AgentModel> {
         Vec::new()
+    }
+
+    /// Whether [`models`](Self::models) answers from a list the agent stored
+    /// earlier, which [`refresh_models`](Self::refresh_models) can bring up to
+    /// date. The dialog then shows the stored list at once and replaces it when
+    /// the refresh is done.
+    fn models_refreshable(&self) -> bool {
+        false
+    }
+
+    /// Ask the model providers what they offer now, save that where the agent
+    /// keeps its own list, and return it. Blocks on the network. Falls back to
+    /// the stored list when the refresh fails.
+    fn refresh_models(&self) -> Vec<AgentModel> {
+        self.models()
     }
 
     /// The model this agent is currently configured to default to on *this* host,
@@ -411,6 +427,9 @@ pub struct PluginModels {
     /// The agent's currently configured default model on this host, preselected
     /// in the dropdown. `None` = fall back to a generic "Default" entry.
     pub default: Option<String>,
+    /// Whether `models` is a stored list the client should ask to have refreshed
+    /// (`POST /api/plugins/:id/models/refresh`).
+    pub refreshable: bool,
 }
 
 impl PluginModels {
@@ -418,17 +437,32 @@ impl PluginModels {
     /// (possibly subprocess-backed) `models()` and config detection, so callers
     /// run it off the async runtime.
     pub fn describe(plugin: &dyn AgentPlugin) -> Self {
+        Self::with_models(plugin, |p| p.models())
+    }
+
+    /// Like [`describe`](Self::describe), with the list brought up to date
+    /// first. Slower still: it waits for the model providers.
+    pub fn refresh(plugin: &dyn AgentPlugin) -> Self {
+        Self::with_models(plugin, |p| p.refresh_models())
+    }
+
+    fn with_models(
+        plugin: &dyn AgentPlugin,
+        list: impl Fn(&dyn AgentPlugin) -> Vec<AgentModel>,
+    ) -> Self {
         if !plugin.supports_models() {
             return PluginModels {
                 supported: false,
                 models: Vec::new(),
                 default: None,
+                refreshable: false,
             };
         }
         PluginModels {
             supported: true,
-            models: plugin.models(),
+            models: list(plugin),
             default: plugin.detect_default_model(),
+            refreshable: plugin.models_refreshable(),
         }
     }
 }

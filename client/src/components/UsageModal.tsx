@@ -52,6 +52,7 @@ export function UsageModal({ target, sessionId, agent, onClose }: Props) {
 
 function UsageBody({ u, agent }: { u: SessionUsage; agent: string }) {
   const { t } = useTranslation();
+  const balances = u.balances ?? [];
   const ctxPct =
     u.context_tokens != null && u.context_window
       ? Math.min(100, (u.context_tokens / u.context_window) * 100)
@@ -95,17 +96,24 @@ function UsageBody({ u, agent }: { u: SessionUsage; agent: string }) {
         {u.total_tokens != null && <Stat label={t("usage.total")} value={u.total_tokens} strong />}
       </div>
 
-      {u.rate_limits.length > 0 && (
+      {(u.rate_limits.length > 0 || balances.length > 0) && (
         <div className="usage-block">
           <div className="usage-block-head">
-            <span>{t("usage.rateLimits")}</span>
+            <span>
+              {u.provider
+                ? t("usage.rateLimitsOf", { provider: u.provider })
+                : t("usage.rateLimits")}
+            </span>
           </div>
           {u.rate_limits.map((r, i) => (
             <div className="usage-rl" key={i}>
               <div className="usage-block-head sub">
                 <span>{r.label}</span>
                 <span className="mono">
-                  {r.used_percent.toFixed(1)}%
+                  {t("usage.usedAndLeft", {
+                    used: r.used_percent.toFixed(1),
+                    left: Math.max(0, 100 - r.used_percent).toFixed(1),
+                  })}
                   {r.resets_at ? ` · ${t("usage.resets", { when: fmtReset(r.resets_at) })}` : ""}
                 </span>
               </div>
@@ -115,6 +123,19 @@ function UsageBody({ u, agent }: { u: SessionUsage; agent: string }) {
                   style={{ width: `${Math.min(100, r.used_percent)}%` }}
                 />
               </div>
+            </div>
+          ))}
+          {balances.map((b, i) => (
+            <div className="usage-block-head sub" key={i}>
+              <span>{b.label}</span>
+              <span className="mono">
+                {b.limit != null
+                  ? t("usage.balanceOf", {
+                      amount: money(b.remaining, b.currency),
+                      limit: money(b.limit, b.currency),
+                    })
+                  : t("usage.balance", { amount: money(b.remaining, b.currency) })}
+              </span>
             </div>
           ))}
         </div>
@@ -140,6 +161,10 @@ function Stat({ label, value, strong }: { label: string; value: number | null; s
 
 function fmt(n: number): string {
   return n.toLocaleString();
+}
+
+function money(amount: number, currency: string): string {
+  return amount.toLocaleString(undefined, { style: "currency", currency });
 }
 
 function heat(pct: number): string {

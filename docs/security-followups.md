@@ -210,7 +210,7 @@ fix through the daemon's own listener again.
   Re-evaluate once the worktree is the only isolation boundary (a bypassed
   sandbox can still reach anything the daemon user can).
 
-## 10. Usage endpoint reads the Claude OAuth token and calls out — LOW
+## 10. Usage endpoint reads agent credentials and calls out — LOW
 
 - **What:** `GET /api/sessions/:id/usage` for Claude sessions reads the CLI's
   own `~/.claude/.credentials.json` and makes an outbound HTTPS call to
@@ -220,8 +220,18 @@ fix through the daemon's own listener again.
 - **Current mitigation:** best-effort and read-only — no token refresh, no
   writes to the credentials file; a missing/expired token just omits the
   rate-limit rows.
-- **Guidance:** if a "no outbound network" deployment mode is added, gate this
-  fetch behind it.
+- **pi sessions (2026-12-21):** the same route reads pi's `auth.json` (or the
+  provider's API-key environment variable) and asks the session's model provider
+  what is left on the account, for the providers listed in
+  `plugins/provider_usage.rs`. A credential goes only to that provider's own
+  host, never to an endpoint overridden in pi's `models.json`. Nothing is
+  written: an expired OAuth login is reported, not renewed, and a key stored as
+  a `!command` is not run. Results, failures included, are cached 60s.
+  `POST /api/plugins/pi/models/refresh` is separate: there pi itself contacts
+  its providers and updates its own `models-store.json`, as its TUI does on
+  start.
+- **Guidance:** if a "no outbound network" deployment mode is added, gate these
+  fetches behind it.
 
 ## 11. Gateway→downstream trust relies on a non-loopback hop — LOW (topology-dependent)
 

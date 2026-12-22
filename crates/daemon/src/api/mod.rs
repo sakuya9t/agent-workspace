@@ -12,7 +12,7 @@ use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::config::Config;
-use crate::plugins::{current_platform, PluginModels};
+use crate::plugins::{current_platform, AgentPlugin, PluginModels};
 use crate::session_manager::{CreateSessionRequest, ForkRequest, SessionManager};
 use crate::source_control::SourceControl;
 use crate::util::now_millis;
@@ -67,6 +67,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/fs/mkdir", post(fs::mkdir))
         .route("/api/plugins", get(list_plugins))
         .route("/api/plugins/:id/models", get(list_plugin_models))
+        .route(
+            "/api/plugins/:id/models/refresh",
+            post(refresh_plugin_models),
+        )
         .route("/api/workspaces", get(list_workspaces).post(add_workspace))
         .route("/api/workspaces/clone", post(clone_workspace))
         .route("/api/workspaces/:id", delete(remove_workspace))
@@ -302,12 +306,30 @@ async fn list_plugin_models(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, AppError> {
+    plugin_models(&state, &id, PluginModels::describe).await
+}
+
+/// The same answer after the agent's model providers were asked what they offer
+/// now, which also updates the list the agent itself stores. A `POST` because of
+/// that write. Only worth calling when the list says it is `refreshable`.
+async fn refresh_plugin_models(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    plugin_models(&state, &id, PluginModels::refresh).await
+}
+
+async fn plugin_models(
+    state: &AppState,
+    id: &str,
+    read: fn(&dyn AgentPlugin) -> PluginModels,
+) -> Result<Json<serde_json::Value>, AppError> {
     let plugin = state
         .manager
         .registry()
-        .get(&id)
+        .get(id)
         .ok_or_else(|| AppError(StatusCode::NOT_FOUND, format!("unknown agent plugin `{id}`")))?;
-    let models = tokio::task::spawn_blocking(move || PluginModels::describe(plugin.as_ref()))
+    let models = tokio::task::spawn_blocking(move || read(plugin.as_ref()))
         .await
         .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, format!("models task: {e}")))?;
     Ok(Json(json!({ "models": models })))

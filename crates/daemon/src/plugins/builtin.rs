@@ -2,7 +2,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
@@ -525,9 +525,16 @@ impl AgentPlugin for PiPlugin {
     }
     // Like opencode, pi fronts many providers and can list what this host is
     // actually logged into (`pi --list-models`), so the dropdown shows the real
-    // catalog rather than a curated guess.
+    // catalog rather than a curated guess. That list is the one pi stored when
+    // it last asked its providers, so it needs refreshing.
     fn models(&self) -> Vec<AgentModel> {
         list_pi_models(self.detect_binary().as_deref())
+    }
+    fn models_refreshable(&self) -> bool {
+        true
+    }
+    fn refresh_models(&self) -> Vec<AgentModel> {
+        refresh_pi_models(self.detect_binary().as_deref())
     }
     fn detect_default_model(&self) -> Option<String> {
         detect_pi_model()
@@ -1140,7 +1147,7 @@ fn parse_opencode_config_model(text: &str) -> Option<String> {
 
 /// Strip `//` and `/* */` comments from JSONC, leaving comment-looking sequences
 /// *inside* strings alone (so a `"https://…"` value survives).
-fn strip_jsonc_comments(text: &str) -> String {
+pub(super) fn strip_jsonc_comments(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let bytes = text.as_bytes();
     let mut i = 0;
@@ -1372,7 +1379,8 @@ fn parse_opencode_models_output(stdout: &str) -> Vec<AgentModel> {
 
 // ---- pi model enumeration (`pi --list-models`) ----
 
-/// List the models pi can reach on this host by running `pi --list-models`.
+/// List the models pi can reach on this host by running `pi --list-models`: the
+/// catalogs in its `models-store.json`, for the providers it has a login for.
 /// Empty on any failure (missing binary, error exit, timeout) — the dropdown
 /// then falls back to the detected default plus a free-text "Custom…".
 fn list_pi_models(binary: Option<&str>) -> Vec<AgentModel> {
@@ -1380,12 +1388,102 @@ fn list_pi_models(binary: Option<&str>) -> Vec<AgentModel> {
         return Vec::new();
     };
     let cmd = super::agent_command(bin, &["--list-models".to_string()]);
-    // pi refreshes provider catalogs over the network before listing, with its
-    // own 15s bound; allow for that plus startup.
+    // Current versions only read the stored catalogs, but older ones refresh them
+    // over the network first, with a 15s bound; allow for that plus startup.
     match run_capture(cmd, Duration::from_secs(25)) {
         Some(out) => parse_pi_models_output(&out),
         None => Vec::new(),
     }
+}
+
+/// How long a refreshed catalog counts as current. Covers several clients (or
+/// dialogs) asking at about the same time.
+const PI_REFRESH_TTL: Duration = Duration::from_secs(60);
+
+/// Have pi ask every provider it is logged into for its models, which updates
+/// pi's own `models-store.json`, and return them. The stored list on failure.
+fn refresh_pi_models(binary: Option<&str>) -> Vec<AgentModel> {
+    static REFRESHED: Mutex<Option<Instant>> = Mutex::new(None);
+    let Some(bin) = binary else {
+        return Vec::new();
+    };
+    // Held throughout, so that concurrent requests share one refresh.
+    let mut refreshed = REFRESHED.lock().unwrap_or_else(|e| e.into_inner());
+    if refreshed.is_none_or(|at| at.elapsed() >= PI_REFRESH_TTL) {
+        if let Some(report) = run_pi_model_refresh(bin) {
+            for (provider, error) in &report.errors {
+                tracing::warn!(%provider, %error, "pi could not refresh a model catalog");
+            }
+            *refreshed = Some(Instant::now());
+            return report.models;
+        }
+        tracing::warn!("refreshing pi's model catalogs failed; using the stored list");
+    }
+    list_pi_models(binary)
+}
+
+#[derive(Debug, PartialEq)]
+struct PiModelReport {
+    models: Vec<AgentModel>,
+    /// Providers whose catalog could not be refreshed, with pi's reason. Their
+    /// models are still listed, from the last good catalog.
+    errors: Vec<(String, String)>,
+}
+
+/// Run `pi_models.js` inside pi (see there for why it takes a script).
+fn run_pi_model_refresh(bin: &str) -> Option<PiModelReport> {
+    // Also pi's cwd, so that no project's `.pi` settings apply.
+    let dir = std::env::temp_dir().join(format!("asm-pi-models-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).ok()?;
+    let script = dir.join("pi_models.js");
+    let out = std::fs::write(&script, include_str!("pi_models.js"))
+        .ok()
+        .and_then(|()| {
+            let mut cmd = super::agent_command(
+                bin,
+                &[
+                    // The script loads the user's extensions itself.
+                    "--no-extensions".to_string(),
+                    "-e".to_string(),
+                    script.to_string_lossy().into_owned(),
+                    // Never reached: the script exits first. It is what keeps pi
+                    // from opening its TUI or waiting for a prompt.
+                    "--list-models".to_string(),
+                ],
+            );
+            cmd.current_dir(&dir);
+            // Well past the script's own 15s bound: killing pi while it renews
+            // an OAuth login could lose the new token.
+            run_capture(cmd, Duration::from_secs(40))
+        });
+    let _ = std::fs::remove_dir_all(&dir);
+    parse_pi_model_report(&out?)
+}
+
+/// Find the script's report in pi's stdout, which extensions may write to too.
+fn parse_pi_model_report(stdout: &str) -> Option<PiModelReport> {
+    let report = stdout.lines().rev().find_map(|line| {
+        let v: serde_json::Value = serde_json::from_str(line).ok()?;
+        v["asm_pi_models"].is_array().then_some(v)
+    })?;
+    let models = report["asm_pi_models"]
+        .as_array()?
+        .iter()
+        .filter_map(|m| {
+            let (provider, id) = (m["provider"].as_str()?, m["id"].as_str()?);
+            Some(AgentModel::plain(&format!("{provider}/{id}")))
+        })
+        .collect();
+    let errors = report["errors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| {
+            let text = |key: &str| Some(e[key].as_str()?.to_string());
+            Some((text("provider")?, text("message")?))
+        })
+        .collect();
+    Some(PiModelReport { models, errors })
 }
 
 /// Parse `pi --list-models` stdout: a padded table whose rows are
@@ -1855,6 +1953,26 @@ openai     gpt-4o             128K     16K      no        yes
             .map(|m| m.id.clone())
             .collect();
         assert_eq!(ids, vec!["anthropic/claude-sonnet-4-5", "openai/gpt-4o"]);
+    }
+
+    #[test]
+    fn pi_model_report_is_found_among_other_output() {
+        let out = concat!(
+            "an extension's own chatter\n",
+            "{\"unrelated\":true}\n",
+            r#"{"asm_pi_models":[{"provider":"ollama-cloud","id":"glm-5.4"},{"provider":"openrouter","id":"z-ai/glm-5"}],"errors":[{"provider":"deepseek","message":"timed out"}]}"#,
+            "\nmore chatter\n",
+        );
+        let report = parse_pi_model_report(out).expect("report");
+        let ids: Vec<&str> = report.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["ollama-cloud/glm-5.4", "openrouter/z-ai/glm-5"]);
+        assert_eq!(report.errors, [("deepseek".to_string(), "timed out".to_string())]);
+
+        // Nothing logged in is a report of no models, not a failed refresh.
+        let none = parse_pi_model_report(r#"{"asm_pi_models":[],"errors":[]}"#).expect("report");
+        assert!(none.models.is_empty());
+        // What an older pi prints when it can't load the script.
+        assert_eq!(parse_pi_model_report("provider  model  context\n"), None);
     }
 
     #[test]

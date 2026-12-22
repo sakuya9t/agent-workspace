@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::Value;
 
+use super::provider_usage::{self, AccountBalance, AccountUsage};
+
 /// Allow the agent's file mtime to predate our recorded start by this much
 /// (clock skew / launch lag) before we consider it too stale to be ours.
 pub(crate) const SLACK_MS: i64 = 120_000;
@@ -62,8 +64,14 @@ pub struct AgentUsage {
     pub reasoning_tokens: Option<u64>,
     /// Cumulative total tokens for the session.
     pub total_tokens: Option<u64>,
-    /// Account-wide subscription rate-limit windows (Codex rollouts, Claude OAuth, agy CLI).
+    /// Account-wide subscription rate-limit windows (Codex rollouts, Claude OAuth, agy CLI,
+    /// or the model provider a pi session uses).
     pub rate_limits: Vec<RateLimitWindow>,
+    /// Money left on the account, for a provider that bills by balance (pi only).
+    pub balances: Vec<AccountBalance>,
+    /// Whose account `rate_limits` and `balances` describe, for an agent that
+    /// fronts more than one provider.
+    pub provider: Option<String>,
     /// ISO timestamp of the reading we parsed.
     pub updated_at: Option<String>,
     /// Human note about method / caveats.
@@ -316,7 +324,7 @@ fn fetch_claude_rate_limits() -> Option<Vec<RateLimitWindow>> {
 /// `limits` array that includes model-scoped weekly windows (what `/usage`
 /// renders); prefer it, falling back to the older `five_hour`/`seven_day`
 /// top-level objects. Windows the account doesn't have come back null.
-fn parse_claude_rate_limits(v: &Value) -> Vec<RateLimitWindow> {
+pub(super) fn parse_claude_rate_limits(v: &Value) -> Vec<RateLimitWindow> {
     fn reset_secs(w: &Value) -> Option<i64> {
         w["resets_at"]
             .as_i64()
@@ -373,7 +381,7 @@ fn parse_claude_rate_limits(v: &Value) -> Vec<RateLimitWindow> {
 
 /// Parse an RFC 3339 timestamp (`2026-07-03T04:00:00Z`, optional fractional
 /// seconds, `Z` or numeric offset) into unix seconds, without a date crate.
-fn iso8601_to_unix_secs(s: &str) -> Option<i64> {
+pub(super) fn iso8601_to_unix_secs(s: &str) -> Option<i64> {
     let s = s.trim();
     let num = |r: std::ops::Range<usize>| -> Option<i64> { s.get(r)?.parse::<i64>().ok() };
     let (y, mo, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
@@ -765,7 +773,7 @@ fn codex_file_cwd(head: &str) -> Option<String> {
 }
 
 /// Human label for a rate-limit window given its length in minutes.
-fn window_label(minutes: u64) -> String {
+pub(super) fn window_label(minutes: u64) -> String {
     if minutes == 0 {
         "window".to_string()
     } else if minutes.is_multiple_of(1440) {
@@ -823,13 +831,80 @@ fn encode_pi_dir(cwd: &Path) -> String {
     format!("--{body}--")
 }
 
-/// Read per-session token usage from pi's own session JSONL.
+/// Usage for a pi session: its tokens from pi's own session JSONL, plus what is
+/// left on the account of the provider it is using, asked of that provider. The
+/// account part stands alone until the session has had a turn.
 pub fn pi_usage(cx: &TranscriptContext) -> Option<AgentUsage> {
-    let file = pi_session_path(cx)?;
-    let text = fs::read_to_string(&file).ok()?;
-    let mut u = parse_pi_text(&text)?;
-    u.source = Some(format!("pi session {}", file.display()));
-    Some(u)
+    let session = pi_session_path(cx).and_then(|f| Some((fs::read_to_string(&f).ok()?, f)));
+    let tokens = session.as_ref().and_then(|(text, file)| {
+        let mut u = parse_pi_text(text)?;
+        u.source = Some(format!("pi session {}", file.display()));
+        Some(u)
+    });
+    let provider = session
+        .as_ref()
+        .and_then(|(text, _)| pi_session_provider(text))
+        .or_else(pi_default_provider);
+    let account = provider.map(|p| provider_usage::account_usage(&p));
+    with_account_usage(tokens, account)
+}
+
+/// Add the provider's account to a session's own token counts, or the reason it
+/// is missing to the note.
+fn with_account_usage(
+    tokens: Option<AgentUsage>,
+    account: Option<Result<AccountUsage, String>>,
+) -> Option<AgentUsage> {
+    let had_tokens = tokens.is_some();
+    let mut u = tokens.unwrap_or_default();
+    let remark = match account {
+        Some(Ok(account)) => {
+            u.available = true;
+            u.rate_limits = account.windows;
+            u.balances = account.balances;
+            u.provider = Some(account.provider.to_string());
+            if had_tokens {
+                "Limits and balances are account-wide.".to_string()
+            } else {
+                "No turns in this session yet; showing the account-wide limits only.".to_string()
+            }
+        }
+        Some(Err(reason)) => reason,
+        None => String::new(),
+    };
+    if !remark.is_empty() {
+        u.note = Some(match u.note.take() {
+            Some(note) => format!("{note} {remark}"),
+            None => remark,
+        });
+    }
+    (had_tokens || u.note.is_some()).then_some(u)
+}
+
+/// The provider a pi session is on now. `/model` can move it mid-session, which
+/// pi records as a `model_change` before the new provider has answered anything.
+fn pi_session_provider(text: &str) -> Option<String> {
+    text.lines()
+        .rev()
+        .filter(|line| line.contains("\"provider\""))
+        .find_map(|line| {
+            let v: Value = serde_json::from_str(line).ok()?;
+            let entry = match v["type"].as_str()? {
+                "model_change" => &v,
+                "message" if v["message"]["role"] == "assistant" => &v["message"],
+                _ => return None,
+            };
+            let provider = entry["provider"].as_str()?;
+            (!provider.is_empty()).then(|| provider.to_string())
+        })
+}
+
+/// The provider pi starts on when nothing says otherwise.
+fn pi_default_provider() -> Option<String> {
+    let text = fs::read_to_string(pi_agent_dir()?.join("settings.json")).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    let provider = v["defaultProvider"].as_str()?.trim();
+    (!provider.is_empty()).then(|| provider.to_string())
 }
 
 /// pi records one `usage` object per assistant message — `{input, output,
@@ -1866,6 +1941,59 @@ mod tests {
             r#"{"type":"message","id":"a1","parentId":null,"message":{"role":"user","content":"hi"}}"#,
         );
         assert!(parse_pi_text(text).is_none());
+    }
+
+    #[test]
+    fn pi_provider_follows_a_model_switch() {
+        let turn = r#"{"type":"message","message":{"role":"assistant","provider":"anthropic","model":"m","usage":{"input":1}}}"#;
+        let switch = r#"{"type":"model_change","provider":"ollama-cloud","modelId":"glm-5.4"}"#;
+        // Text that merely quotes the key is not an entry about the model.
+        let user = r#"{"type":"message","message":{"role":"user","content":"\"provider\"","provider":"x"}}"#;
+        let provider = |lines: &[&str]| pi_session_provider(&lines.join("\n"));
+        assert_eq!(provider(&[turn, switch, user]).as_deref(), Some("ollama-cloud"));
+        assert_eq!(provider(&[switch, turn]).as_deref(), Some("anthropic"));
+        assert_eq!(provider(&[user]), None);
+    }
+
+    #[test]
+    fn pi_account_usage_joins_the_session_or_stands_alone() {
+        let account = || AccountUsage {
+            provider: "Ollama Cloud",
+            windows: vec![RateLimitWindow {
+                label: "5-hour".into(),
+                used_percent: 1.5,
+                window_minutes: Some(300),
+                resets_at: None,
+            }],
+            balances: Vec::new(),
+        };
+        let tokens = || AgentUsage {
+            available: true,
+            input_tokens: Some(7),
+            note: Some("Tokens.".into()),
+            ..Default::default()
+        };
+
+        let both = with_account_usage(Some(tokens()), Some(Ok(account()))).unwrap();
+        assert_eq!(both.input_tokens, Some(7));
+        assert_eq!(both.rate_limits.len(), 1);
+        assert_eq!(both.provider.as_deref(), Some("Ollama Cloud"));
+        assert!(both.note.unwrap().starts_with("Tokens. "));
+
+        // Before the first turn the limits are shown on their own.
+        let early = with_account_usage(None, Some(Ok(account()))).unwrap();
+        assert!(early.available);
+        assert_eq!(early.input_tokens, None);
+
+        // A provider that can't be read leaves the tokens and says why.
+        let failed = with_account_usage(Some(tokens()), Some(Err("No login.".into()))).unwrap();
+        assert!(failed.available && failed.rate_limits.is_empty());
+        assert_eq!(failed.note.as_deref(), Some("Tokens. No login."));
+        let nothing = with_account_usage(None, Some(Err("No login.".into()))).unwrap();
+        assert!(!nothing.available);
+        assert_eq!(nothing.note.as_deref(), Some("No login."));
+
+        assert!(with_account_usage(None, None).is_none());
     }
 
     #[test]
