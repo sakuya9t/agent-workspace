@@ -139,7 +139,7 @@ check("file:// URLs are decoded to the host path", () => {
 check("wide characters keep the link on the right cells", () => {
   const cols = 30;
   const cands = findPathCandidates([row("  /home/u/文档/a.png", cols, new Set(["文", "档"]))], [false], cols);
-  assert.deepEqual(pathsOf(cands), [["/home/u/文档/a.png"]]);
+  assert.deepEqual(cands[0].paths, ["/home/u/文档/a.png"]);
   // 2 + "/home/u/" (8) + 2 wide chars (4 cells) + "/a.png" (6) = last cell 19
   assert.deepEqual(cands[0].start, { x: 2, row: 0 });
   assert.deepEqual(cands[0].end, { x: 19, row: 0 });
@@ -288,6 +288,87 @@ check("prose around a path with spaces stays out of it", () => {
   assert.ok(!spacedOnes.some((p) => p.includes("it.") || p.includes("and /tmp")), JSON.stringify(spacedOnes));
   const links = pickLinks(cands, cols, files("reports/a b.md", "/tmp/c d.md"));
   assert.deepEqual(links.map((l) => l.path).sort(), ["/tmp/c d.md", "reports/a b.md"]);
+});
+
+// ── CJK text run into a path: what Claude Code printed in session c07f04a7 ──
+
+const artDir = "/tmp/claude-1000/s/363932833869/scratchpad/art/";
+const CJK = /[\u3001-\u30ff\u4e00-\u9fff\uac00-\ud7a3\uff01-\uff60]/u;
+/** `row`, with every CJK character two cells wide. */
+const cjkRow = (text, cols) => row(text, cols, new Set(Array.from(text).filter((c) => CJK.test(c))));
+/** The links one row gets when only `real` exist, as the paths they open. */
+const cjkLinks = (text, ...real) =>
+  pickLinks(findPathCandidates([cjkRow(text, 160)], [false], 160), 160, files(...real)).map((l) => l.path);
+
+check("a path right after a full-width colon is linked, without its label", () => {
+  const cols = 127;
+  const rows = [
+    cjkRow(`  - 普通比例 9:16：${artDir}office-O1.png`, cols),
+    cjkRow(`  - 窄长手机比例：${artDir}office-O2.png`, cols),
+  ];
+  const links = pickLinks(
+    findPathCandidates(rows, [false, false], cols),
+    cols,
+    files(artDir + "office-O1.png", artDir + "office-O2.png"),
+  );
+  const len = (artDir + "office-O1.png").length;
+  assert.deepEqual(
+    links.map((l) => [l.path, l.candidate.start, l.candidate.end]).sort(),
+    [
+      // Column 20 (1-based) is where the session's recording draws it.
+      [artDir + "office-O1.png", { x: 19, row: 0 }, { x: 19 + len - 1, row: 0 }],
+      [artDir + "office-O2.png", { x: 18, row: 1 }, { x: 18 + len - 1, row: 1 }],
+    ],
+  );
+});
+
+check("…and on a phone, where the TUI cuts it at the edge", () => {
+  const cols = 42;
+  const path = artDir + "office-O2.png";
+  const room = cols - 18; // after "  - 窄长手机比例："
+  const rows = [
+    cjkRow(`  - 窄长手机比例：${path.slice(0, room)}`, cols),
+    row("    " + path.slice(room, room + cols - 4), cols),
+  ];
+  assert.ok(path.length <= room + cols - 4);
+  assert.deepEqual(onlyLink(rows, cols, path), [
+    path,
+    { x: 18, row: 0 },
+    { x: 4 + path.length - room - 1, row: 1 },
+  ]);
+});
+
+check("a path inside a sentence with no spaces is linked", () => {
+  assert.deepEqual(cjkLinks("图片在/tmp/a.png里。", "/tmp/a.png"), ["/tmp/a.png"]);
+  assert.deepEqual(cjkLinks("见“docs/r.md”。", "docs/r.md"), ["docs/r.md"]);
+  assert.deepEqual(cjkLinks("路径:/tmp/a.png", "/tmp/a.png"), ["/tmp/a.png"]);
+  assert.deepEqual(cjkLinks("改了src/a.rs:42，还有报告.md。", "src/a.rs", "报告.md").sort(), ["src/a.rs"]);
+  assert.deepEqual(cjkLinks("改了src/a.rs:42，报告.md。", "src/a.rs", "报告.md").sort(), ["src/a.rs", "报告.md"]);
+  assert.deepEqual(cjkLinks("ファイルは/tmp/a.pngです", "/tmp/a.png"), ["/tmp/a.png"]);
+  assert.deepEqual(cjkLinks("파일/tmp/a.png를", "/tmp/a.png"), ["/tmp/a.png"]);
+});
+
+check("a file name that holds such text is still linked whole", () => {
+  const p = "/home/u/文档/标题：副标题（终稿）.md";
+  assert.deepEqual(cjkLinks(p, p, "/home/u", "副标题"), [p]);
+  assert.deepEqual(cjkLinks(`报告：${p}。`, p), [p]);
+});
+
+check("a path with spaces is linked with such text around it", () => {
+  assert.deepEqual(cjkLinks("报告：/tmp/my shots/a b.png，请看", "/tmp/my shots/a b.png"), ["/tmp/my shots/a b.png"]);
+});
+
+check("a URL's CJK parts are not taken for paths", () => {
+  const cands = findPathCandidates([cjkRow("见https://example.com/文档/a.png", 60)], [false], 60);
+  assert.deepEqual(pathsOf(cands), []);
+});
+
+check("a dense CJK row asks for few enough paths to fit one request", () => {
+  const text = "在Node.js里用React写src/App.tsx，再改README.md和docs/a.md；最后跑npm test，看/tmp/out/b.png。";
+  const cands = findPathCandidates([cjkRow(text, 160)], [false], 160);
+  const asked = [...new Set(cands.flatMap((c) => c.paths))];
+  assert.ok(asked.length <= 64, `${asked.length} paths`);
+  for (const p of ["src/App.tsx", "README.md", "docs/a.md", "/tmp/out/b.png"]) assert.ok(asked.includes(p), p);
 });
 
 // ── link labels drawn without their path (Codex, session 66209ac8) ────────

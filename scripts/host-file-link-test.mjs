@@ -17,7 +17,8 @@
 // Between the two (round 1b), paths with spaces in them (session 1eaa9c04:
 // `reports/TTS landscape and Chinese dialects.md`): one on a single row,
 // hovered on a word in the middle, and one a TUI word-wrapped at one of its
-// spaces onto a second row, the way Claude Code wraps text.
+// spaces onto a second row, the way Claude Code wraps text. And (round 1c) a path
+// right after a full-width colon (session c07f04a7), as Chinese text prints one.
 //
 //   cargo build -p asm-daemon && (cd client && npm run build)
 //   node scripts/host-file-link-test.mjs     # sandboxed: daemon + chrome
@@ -263,6 +264,23 @@ async function main() {
     await click(p);
     const dl = await nextDownload(since);
     check("path wrapped at a space: click downloads the joined file", dl && dl.bytes.equals(wrapSpacedBytes), dl ? `${dl.name} ${dl.bytes.length}B` : "no download");
+  }
+
+  // ── round 1c: a path run into CJK text ─────────────────────────────────────
+  const cjkPath = join(sb.tmp, "out", "office-O2.png");
+  const cjkBytes = randomBytes(2500);
+  fs.writeFileSync(cjkPath, cjkBytes);
+  fs.writeFileSync(join(sb.cwd, "d.sh"), `printf -- '- 窄长手机比例：%s\\nCJK-DONE\\n' '${cjkPath}'\n`);
+  await type("sh d.sh");
+  check("round-1c output rendered", await waitFor(`document.querySelector('.terminal-host .xterm-rows')?.textContent.includes('CJK-DONE')`));
+  {
+    // cellOf counts characters; the 7 wide ones before the path take 2 cells.
+    const { p, state } = await hover(cjkPath, 7 + 5);
+    check("path after a full-width colon: hover makes it a link", state?.pointer && /office-O2\.png/.test(state.title ?? ""), JSON.stringify(state));
+    const since = events.length;
+    await click(p);
+    const dl = await nextDownload(since);
+    check("path after a full-width colon: click downloads the file", dl && dl.bytes.equals(cjkBytes), dl ? `${dl.name} ${dl.bytes.length}B` : "no download");
   }
 
   // ── round 2: Claude-style hard wrap under mouse reporting ──────────────────

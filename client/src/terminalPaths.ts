@@ -37,6 +37,12 @@
  * tokens. A TUI wraps such a path at a space like any other text, so a run may
  * also go on to the next row when that row's first word could not have fitted
  * at the end of this one.
+ *
+ * Chinese, Japanese and Korean text puts no space around a path at all
+ * (`窄长比例：/tmp/a.png`, `在/tmp/a.png里`), so the label and the path are one
+ * token. File names hold the same characters (`标题：副标题.md`), so they can't
+ * simply end one. The token is offered whole, and so are its pieces between the
+ * places where such text could meet a path (see `seamPieces`).
  */
 
 /** One terminal row, one entry per cell: the cell's characters, `" "` for an
@@ -216,6 +222,96 @@ function spellings(text: string): string[] {
   return out.filter(looksLikePath);
 }
 
+/** Full-width and CJK punctuation, and the curly quotes, dash and ellipsis CJK
+ *  text shares with Latin. */
+const CJK_PUNCTUATION =
+  /[\u2014\u2018\u2019\u201c\u201d\u2026\u3001-\u3003\u3008-\u3011\u3014-\u301f\uff01-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65]/u;
+
+/** Below this there are no CJK letters and no full-width punctuation. */
+const FIRST_CJK = "\u1100";
+
+/** Letters of the scripts that run straight into a path without a space. */
+const CJK_LETTER =
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u30fc]/u;
+
+type CharKind = "punctuation" | "cjk" | "other";
+
+/** Most pieces of one token worth asking about. */
+const MAX_SEAM_PIECES = 24;
+
+/** Most seams one path may run across (`/文档/标题：副标题（终稿）.md` has 9). More
+ *  is prose, and a paragraph of it joins row after row at the right edge. */
+const MAX_SEAMS = 12;
+
+/** Part of a token, and how many seams it runs across. */
+interface Piece {
+  candidate: PathCandidate;
+  seams: number;
+}
+
+/** Fewest seams first: how likely a piece is to be a path and nothing else. */
+const bySeams = (a: Piece, b: Piece) => a.seams - b.seams;
+
+/**
+ * The parts of `cells` that could be a path with CJK text run into it, likeliest
+ * first; none for text without any. A path may start after CJK punctuation or
+ * where CJK letters give way to others, and end at the reverse. An ASCII `:`
+ * right after a CJK letter (`路径:/tmp/a.png`) counts as punctuation.
+ *
+ * Only pieces that start in the first `head` cells and end in the last `tail`
+ * are returned: for cells made of several tokens, the other pieces belong to
+ * fewer of them and are found there.
+ */
+function seamPieces(cells: Cell[], head = cells.length, tail = cells.length): Piece[] {
+  // Nearly all text has none, and this runs for every token on every hover.
+  if (!cells.some((c) => c.ch >= FIRST_CJK)) return [];
+  const starts = [{ at: 0, seam: 0 }];
+  const ends: { at: number; seam: number }[] = [];
+  let seam = 0;
+  let prev: CharKind | null = null;
+  let clause = ""; // since the last punctuation, while a path may still start
+  for (let i = 0; i < cells.length; i++) {
+    const { ch } = cells[i];
+    if (ch === "") continue; // the right half goes with its left half
+    let kind: CharKind = "other";
+    if (ch >= FIRST_CJK) {
+      if (CJK_PUNCTUATION.test(ch)) kind = "punctuation";
+      else if (CJK_LETTER.test(ch)) kind = "cjk";
+    } else if (ch === ":" && prev === "cjk") {
+      kind = "punctuation";
+    }
+    if (prev !== null && kind !== prev) {
+      seam++;
+      // Past the last start: nothing from here on is near enough to one.
+      if (i >= head && seam - starts[starts.length - 1].seam > MAX_SEAMS) return [];
+      const opens = prev === "punctuation" || (prev === "cjk" && kind === "other");
+      // Not inside a URL: `https://x.com/文档/a.png` holds no path of ours.
+      if (opens && i < head && !clause.includes("://")) starts.push({ at: i, seam });
+      const closes = kind === "punctuation" || (prev === "other" && kind === "cjk");
+      if (closes && i > cells.length - tail) ends.push({ at: i, seam });
+    }
+    if (i < head) clause = kind === "punctuation" ? "" : clause + ch;
+    prev = kind;
+  }
+  ends.push({ at: cells.length, seam: seam + 1 });
+
+  const spans = starts.flatMap((s) =>
+    ends
+      // Not the whole, which is offered already, nor a directory.
+      .filter((e) => e.at > s.at && e.at - s.at < cells.length && cells[e.at - 1].ch !== "/")
+      .map((e) => ({ from: s.at, to: e.at, seams: e.seam - s.seam }))
+      .filter((span) => span.seams <= MAX_SEAMS),
+  );
+  spans.sort((a, b) => a.seams - b.seams);
+  const out: Piece[] = [];
+  for (const { from, to, seams } of spans) {
+    const c = candidate(cells.slice(from, to));
+    if (c) out.push({ candidate: c, seams });
+    if (out.length === MAX_SEAM_PIECES) break;
+  }
+  return out;
+}
+
 function candidate(cells: Cell[]): PathCandidate | null {
   const token = trim(cells);
   if (token.length === 0) return null;
@@ -242,28 +338,31 @@ export function findPathCandidates(
 ): PathCandidate[] {
   const lines = logicalLines(rows, wrapped).map((l) => tokenize(l, cols));
   const out: PathCandidate[] = [];
+  const pieces: Piece[] = [];
+  const offer = (cells: Cell[], head?: number, tail?: number) => {
+    const c = candidate(cells);
+    if (c) out.push(c);
+    pieces.push(...seamPieces(cells, head, tail));
+  };
   lines.forEach((line, i) => {
-    for (const t of line.tokens) {
-      const c = candidate(t);
-      if (c) out.push(c);
-    }
+    for (const t of line.tokens) offer(t);
     // A token a TUI cut: try it joined with each following row's leading
     // token, for as long as each of those was cut in turn.
-    let joined = line.tokens[line.tokens.length - 1];
+    const first = line.tokens[line.tokens.length - 1];
+    let joined = first;
     for (let j = i + 1; j < lines.length && j <= i + MAX_JOIN_ROWS; j++) {
       if (!cutInto(lines[j - 1], lines[j], cols)) break;
       const next = lines[j];
       // The untrimmed cells: punctuation mid-path (a `.` before an extension
       // cut at the edge) is part of the path once the rows are joined.
       joined = [...joined, ...next.tokens[0]];
-      const c = candidate(joined);
-      if (c) out.push(c);
+      offer(joined, first.length, next.tokens[0].length);
       if (next.tokens.length !== 1) break;
     }
   });
-  // Last, so that when a line holds more spellings than one stat request
-  // carries, these are the ones left out.
-  out.push(...spacedCandidates(lines, cols));
+  // In this order, so that when a line holds more spellings than one stat
+  // request carries, the least likely are the ones left out.
+  out.push(...pieces.sort(bySeams).map((p) => p.candidate), ...spacedCandidates(lines, cols));
   return out;
 }
 
@@ -333,6 +432,7 @@ function cutInto(line: LineTokens, next: LineTokens, cols: number): boolean {
  */
 function spacedCandidates(lines: LineTokens[], cols: number): PathCandidate[] {
   const out: PathCandidate[] = [];
+  const pieces: Piece[] = [];
 
   /** The run from token `sk` of line `si` to token `k` of line `i` sits
    *  between two of the same quote. */
@@ -350,6 +450,10 @@ function spacedCandidates(lines: LineTokens[], cols: number): PathCandidate[] {
         const c = candidate(cells);
         if (c) out.push(c);
       }
+      const around = seamPieces(cells, lines[si].tokens[sk].length, lines[i].tokens[k].length);
+      pieces.push(
+        ...around.filter(({ candidate: { paths } }) => FILE_END.test(paths[0]) && /[/\\]/.test(paths[0])),
+      );
     }
     if (words >= MAX_PATH_WORDS) return;
     const line = lines[i];
@@ -378,7 +482,7 @@ function spacedCandidates(lines: LineTokens[], cols: number): PathCandidate[] {
       if (trim(tok).length > 0) walk(i, k, i, k, tok, 1, false);
     }),
   );
-  return out;
+  return [...out, ...pieces.sort(bySeams).map((p) => p.candidate)];
 }
 
 /** Position of a cell in reading order, for comparing spans. */
