@@ -23,6 +23,7 @@ mod events;
 mod forum;
 mod fs;
 mod host_files;
+pub mod page_preview;
 mod paste;
 mod scm;
 mod startup_config;
@@ -46,6 +47,8 @@ pub struct AppState {
     pub node_label: String,
     /// Tracks the single live WS attacher per session (takeover).
     pub attachments: Arc<ws::Attachments>,
+    /// The HTML pages clients have opened for preview.
+    pub previews: Arc<page_preview::PagePreviews>,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -168,6 +171,12 @@ pub fn router(state: AppState) -> Router {
         .route("/api/sessions/:id/files/stat", post(host_files::stat))
         .route("/api/sessions/:id/files/download", get(host_files::download))
         .route("/api/sessions/:id/files/links", get(host_files::links))
+        .route("/api/sessions/:id/files/page", post(page_preview::open))
+        // No token: the ticket in the path is the credential.
+        .route(
+            &format!("{}:ticket/*path", page_preview::ROUTE_PREFIX),
+            get(page_preview::serve),
+        )
         .route("/api/sessions/:id/scm/status", get(scm::status))
         .route("/api/sessions/:id/scm/discard", post(scm::discard))
         .route("/api/sessions/:id/scm/diff", get(scm::diff))
@@ -1236,6 +1245,7 @@ mod tests {
             node_id: "test-node-id".into(),
             node_label: "test-node".into(),
             attachments: super::ws::Attachments::new(),
+            previews: Default::default(),
         });
         (app, dir, manager)
     }
@@ -1688,6 +1698,78 @@ mod tests {
             let r = app.clone().oneshot(local("GET", uri, None)).await.unwrap();
             assert_eq!(r.status(), status, "{uri}");
         }
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A page opens with the files around it, for a browser that holds no token,
+    /// and gets nothing else.
+    #[tokio::test]
+    async fn router_serves_a_page_preview_sandboxed_from_the_api() {
+        let (app, dir, manager) = test_router_and_manager(None);
+        let cwd = crate::util::canonicalize(&dir).unwrap().join("work");
+        std::fs::create_dir_all(cwd.join("docs")).unwrap();
+        std::fs::create_dir_all(cwd.join("shots")).unwrap();
+        std::fs::write(cwd.join("docs").join("报告 1.html"), "<h1>hi</h1>").unwrap();
+        std::fs::write(cwd.join("shots").join("clip.mp4"), b"0123456789").unwrap();
+        std::fs::write(cwd.join(".env"), b"SECRET=1").unwrap();
+        insert_session_at(&manager, "s1", &cwd);
+        let call = |req: Request<Body>| {
+            let app = app.clone();
+            async move { app.oneshot(req).await.unwrap() }
+        };
+        // Neither loopback nor a token, as a page's own requests are off-host.
+        let anonymous = |uri: String| Request::builder().uri(uri).body(Body::empty()).unwrap();
+        let open = |path: &str| {
+            local("POST", "/api/sessions/s1/files/page", Some(serde_json::json!({ "path": path })))
+        };
+
+        let opened = call(open("docs/报告 1.html")).await;
+        assert_eq!(opened.status(), StatusCode::OK);
+        let opened = json(opened).await;
+        assert_eq!(opened["path"], "docs/报告 1.html");
+        let base = opened["base"].as_str().unwrap().to_string();
+
+        let page = call(anonymous(format!("{base}docs/%E6%8A%A5%E5%91%8A%201.html"))).await;
+        assert_eq!(page.status(), StatusCode::OK);
+        let h = page.headers();
+        assert_eq!(h["content-type"], "text/html");
+        let policy = h["content-security-policy"].to_str().unwrap();
+        assert!(policy.starts_with("sandbox allow-scripts "), "{policy}");
+        assert!(!policy.contains("allow-same-origin"), "{policy}");
+        assert_eq!(h["referrer-policy"], "no-referrer");
+
+        // A file above the page's folder, in part, as a video player asks.
+        let mut part = anonymous(format!("{base}shots/clip.mp4"));
+        part.headers_mut().insert("range", "bytes=2-4".parse().unwrap());
+        let part = call(part).await;
+        assert_eq!(part.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(part.headers()["content-type"], "video/mp4");
+        assert_eq!(&to_bytes(part.into_body(), 64).await.unwrap()[..], b"234");
+
+        for uri in [
+            format!("{base}.env"),
+            format!("{base}%2e%2e/data/asm.sqlite3"),
+            format!("{base}/etc/passwd"),
+            "/api/preview/nope/docs/a.html".to_string(),
+        ] {
+            assert_eq!(call(anonymous(uri.clone())).await.status(), StatusCode::NOT_FOUND, "{uri}");
+        }
+        assert_eq!(call(open("docs/missing.html")).await.status(), StatusCode::NOT_FOUND);
+
+        // Its scripts can't use the API through a trusted loopback connection,
+        // but can fetch the page's own files.
+        let from_page = |mut req: Request<Body>| {
+            req.headers_mut().insert("origin", "null".parse().unwrap());
+            req
+        };
+        for req in [local("GET", "/api/sessions", None), open("docs/报告 1.html")] {
+            assert_eq!(call(from_page(req)).await.status(), StatusCode::FORBIDDEN);
+        }
+        let data = call(from_page(anonymous(format!("{base}shots/clip.mp4")))).await;
+        assert_eq!(data.status(), StatusCode::OK);
+        assert_eq!(data.headers()["access-control-allow-origin"], "*");
 
         drop(app);
         let _ = std::fs::remove_dir_all(dir);

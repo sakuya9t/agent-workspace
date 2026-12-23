@@ -155,6 +155,7 @@ async fn main() -> Result<()> {
         node_id: server_id.clone(),
         node_label: config.node_label.clone(),
         attachments: api::ws::Attachments::new(),
+        previews: Default::default(),
     };
     let app = api::router(state);
 

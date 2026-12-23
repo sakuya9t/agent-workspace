@@ -832,6 +832,17 @@ export const api = {
   /** A file on the daemon host, by a path its terminal printed, to save. */
   downloadHostFile: (t: Target, id: string, path: string) =>
     getDownload(t, `/api/sessions/${id}/files/download?path=${encodeURIComponent(path)}`),
+  /**
+   * The address of an HTML page on the daemon host, by a path its terminal
+   * printed. It needs no token and expires, and the page's relative links work
+   * from it. Not through a relay, which wants its key on every request: the
+   * page's own requests can't carry it.
+   */
+  openHostPage: (t: Target, id: string, path: string) =>
+    req<{ base: string; path: string }>(t, `/api/sessions/${id}/files/page`, {
+      method: "POST",
+      body: JSON.stringify({ path }),
+    }).then((r) => baseOf(t.baseUrl) + r.base + r.path.split("/").map(encodeURIComponent).join("/")),
   clearTerminalHistory: (t: Target, id: string) =>
     req<{ dropped_bytes: number }>(t, `/api/sessions/${id}/clear-history`, { method: "POST" }),
   ackAttention: (t: Target, id: string) =>

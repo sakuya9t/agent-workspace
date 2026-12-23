@@ -29,3 +29,8 @@ export function imageType(path: string): string | null {
   const ext = path.match(/\.([A-Za-z]+)$/)?.[1].toLowerCase();
   return (ext && IMAGE_TYPES[ext]) || null;
 }
+
+/** Is this an HTML page, by the file's extension? */
+export function isHtmlPage(path: string): boolean {
+  return /\.html?$/i.test(path);
+}

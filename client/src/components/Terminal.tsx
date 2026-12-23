@@ -12,11 +12,12 @@ import { useIsPhone } from "../useIsPhone";
 import { useIsTouch } from "../useIsTouch";
 import { useTerminalPaste } from "../useTerminalPaste";
 import { ImagePreviewModal } from "./ImagePreviewModal";
+import { PagePreviewModal } from "./PagePreviewModal";
 import { PasteSheet } from "./PasteSheet";
 import { TermControlPanel } from "./TermControlPanel";
 import { formatBytes, formatFileSize } from "../format";
 import { triggerDownload } from "../download";
-import { baseName, imageType } from "../paths";
+import { baseName, imageType, isHtmlPage } from "../paths";
 import { attachTerminalLinks } from "../terminalLinks";
 import { replayBytes, scrollbackLines, useTerminalPrefs } from "../terminalPrefs";
 import i18n from "../i18n";
@@ -223,10 +224,18 @@ export function TerminalView({
       showError(i18n.t("terminal.downloadFailed", { message: (e as Error).message }));
     }
   };
-  /** The image a clicked path opened. */
+  /** The image or HTML page a clicked path opened. */
   const [preview, setPreview] = useState<HostFile | null>(null);
+  /** What shows `file` in place; null if it can only be downloaded. */
+  const previewFor = (file: HostFile) => {
+    if (imageType(file.resolved)) return ImagePreviewModal;
+    // Not through a relay: see `api.openHostPage`.
+    if (isHtmlPage(file.resolved) && !target.relayKey) return PagePreviewModal;
+    return null;
+  };
+  const PreviewModal = preview && previewFor(preview);
   const openHostFile = (file: HostFile) => {
-    if (imageType(file.resolved)) setPreview(file);
+    if (previewFor(file)) setPreview(file);
     else void downloadHostFile(file);
   };
   const openFileRef = useRef(openHostFile);
@@ -270,16 +279,16 @@ export function TerminalView({
     safeFit(fit);
 
     // Paths the session prints become links to the file on the host (an image
-    // opens in a preview, anything else downloads), and its OSC 8 web links
-    // open in a new tab (terminalLinks.ts). Registered
-    // before the listeners below so its capture-phase press handler sees a
-    // click on a link first.
+    // or HTML page opens in a preview, anything else downloads), and its OSC 8
+    // web links open in a new tab (terminalLinks.ts). Registered before the
+    // listeners below so its capture-phase press handler sees a click on a
+    // link first.
     const termLinks = attachTerminalLinks(term, container, {
       stat: (paths) => api.statHostFiles(target, sessionId, paths),
       labels: () => api.hostFileLinks(target, sessionId),
       open: (file) => openFileRef.current(file),
       title: (file) =>
-        i18n.t(imageType(file.resolved) ? "terminal.previewFileTitle" : "terminal.downloadFileTitle", {
+        i18n.t(previewFor(file) ? "terminal.previewFileTitle" : "terminal.downloadFileTitle", {
           name: baseName(file.resolved),
           size: formatFileSize(file.size),
         }),
@@ -1374,8 +1383,8 @@ export function TerminalView({
         />
       )}
       {pasteSheet && <PasteSheet onSubmit={submitPaste} onClose={closePasteSheet} />}
-      {preview && (
-        <ImagePreviewModal
+      {preview && PreviewModal && (
+        <PreviewModal
           target={target}
           sessionId={sessionId}
           file={preview}

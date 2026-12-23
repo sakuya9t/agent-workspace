@@ -54,7 +54,9 @@ pub const AGENT_CLAIM_ROUTE: &str = "/api/agent/claim";
 pub struct LoopbackTrust(pub bool);
 
 /// Auth policy:
-/// - `/health`, static assets, and the auth bootstrap endpoints are public.
+/// - `/health`, static assets, and the auth bootstrap endpoints are public. So
+///   are previewed pages, whose address holds a ticket.
+/// - A page without an origin (`Origin: null`) gets nothing else under `/api`.
 /// - Loopback connections (localhost, and SSH local port-forwards, which
 ///   terminate on loopback of the remote host) are trusted without a token —
 ///   but ONLY on the primary listener. Relayed traffic (tunnel listener) is
@@ -77,6 +79,17 @@ pub async fn require_auth(State(state): State<AppState>, mut req: Request, next:
     req.extensions_mut().insert(LoopbackTrust(trusted));
 
     let path = req.uri().path().to_string();
+    // A page without an origin is a sandboxed one: an HTML preview, whose
+    // scripts must not get this API, least of all through loopback trust. CORS
+    // doesn't stop them, being open to any origin. No client of ours sends
+    // `null`. The page's own files are under the preview route.
+    if path.starts_with("/api") && !is_preview(&path) && has_null_origin(&req) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "a sandboxed page can't use this API" })),
+        )
+            .into_response();
+    }
     if is_public(&path) {
         return next.run(req).await;
     }
@@ -147,6 +160,16 @@ fn is_public(path: &str) -> bool {
     !path.starts_with("/api")
         || path == "/api/auth/status"
         || path == "/api/auth/enroll"
+        // The ticket in the path is the credential.
+        || is_preview(path)
+}
+
+fn is_preview(path: &str) -> bool {
+    path.starts_with(crate::api::page_preview::ROUTE_PREFIX)
+}
+
+fn has_null_origin(req: &Request) -> bool {
+    req.headers().get("origin").is_some_and(|o| o == "null")
 }
 
 fn peer_is_loopback(req: &Request) -> bool {
@@ -186,6 +209,8 @@ mod tests {
         assert!(is_public("/assets/index.js"));
         assert!(is_public("/api/auth/status"));
         assert!(is_public("/api/auth/enroll"));
+        assert!(is_public("/api/preview/ticket/a.html"));
+        assert!(!is_public("/api/previews"));
         assert!(!is_public("/api/sessions"));
         assert!(!is_public("/api/auth/devices"));
         assert!(!is_public("/api/sessions/abc/stream"));

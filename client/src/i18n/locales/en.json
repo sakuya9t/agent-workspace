@@ -481,10 +481,12 @@
     "truncated": "This file is too large to show in full — this is the beginning of it.",
     "showingBeforeDeletion": "This file was deleted; showing the version before the deletion."
   },
-  "imagePreview": {
-    "loading": "Loading image…",
+  "preview": {
+    "loadingImage": "Loading image…",
     "notAnImage": "This file can't be shown as an image. You can still download it.",
-    "download": "Download"
+    "newTab": "Open in new tab",
+    "download": "Download",
+    "downloading": "Downloading…"
   },
   "commitModal": {
     "loading": "Loading commit…",

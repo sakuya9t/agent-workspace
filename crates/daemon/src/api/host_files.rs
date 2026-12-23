@@ -14,6 +14,9 @@
 //!   file links in the agent's latest replies, for a TUI (Codex) that draws
 //!   such a link as its label alone. See `plugins/file_links.rs`.
 //!
+//! An HTML page can also be shown in place, with the files it loads: see
+//! `page_preview.rs`.
+//!
 //! A path is read the way the agent meant it: relative to the session's working
 //! directory, `~` as the daemon user's home, and absolute as is. Anything the
 //! daemon user can read is reachable, which is deliberate and adds nothing to
@@ -50,6 +53,16 @@ pub(crate) enum Unresolved {
     Missing,
     /// A directory, socket, FIFO or device: nothing a download could hold.
     NotAFile,
+}
+
+impl From<Unresolved> for AppError {
+    fn from(e: Unresolved) -> Self {
+        match e {
+            Unresolved::Invalid => AppError(StatusCode::BAD_REQUEST, "not a path".into()),
+            Unresolved::Missing => AppError(StatusCode::NOT_FOUND, "no such file".into()),
+            Unresolved::NotAFile => AppError(StatusCode::BAD_REQUEST, "not a regular file".into()),
+        }
+    }
 }
 
 /// A printed path, resolved to a regular file on this host.
@@ -107,7 +120,7 @@ fn home_relative(raw: &str) -> Option<&str> {
     Some(rest)
 }
 
-async fn session_cwd(state: &AppState, id: &str) -> Result<PathBuf, AppError> {
+pub(crate) async fn session_cwd(state: &AppState, id: &str) -> Result<PathBuf, AppError> {
     let session = state
         .manager
         .get_session(id)?
@@ -217,14 +230,7 @@ pub async fn download(
     let raw = params.path;
     let file = tokio::task::spawn_blocking(move || resolve(&cwd, &raw))
         .await
-        .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, format!("task join: {e}")))?
-        .map_err(|e| match e {
-            Unresolved::Invalid => AppError(StatusCode::BAD_REQUEST, "not a path".into()),
-            Unresolved::Missing => AppError(StatusCode::NOT_FOUND, "no such file".into()),
-            Unresolved::NotAFile => {
-                AppError(StatusCode::BAD_REQUEST, "not a regular file".into())
-            }
-        })?;
+        .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, format!("task join: {e}")))??;
 
     let filename = file
         .path

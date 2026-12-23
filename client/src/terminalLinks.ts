@@ -12,7 +12,7 @@ import {
 /**
  * Terminal links. A path the session printed (a screenshot, a report, a build
  * artifact on the daemon host) is underlined on hover and opens on click: the
- * caller previews an image and downloads anything else.
+ * caller previews an image or HTML page and downloads anything else.
  * A web link the session drew as an OSC 8 hyperlink (Codex draws every
  * Markdown link to a URL that way) opens in a new tab.
  *

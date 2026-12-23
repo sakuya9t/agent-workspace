@@ -105,5 +105,6 @@ pub async fn revoke_device(
     if !ok {
         return Err(AppError(StatusCode::NOT_FOUND, "no such device".into()));
     }
+    state.previews.clear();
     Ok(Json(json!({ "revoked": true })))
 }

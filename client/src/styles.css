@@ -2725,18 +2725,46 @@ body.col-resizing iframe {
     -8px 0;
 }
 
-/* One image on its own (a path clicked in the terminal). The dialog is as wide as
-   the image needs, and the image as tall as the window allows, less the dialog's
-   margin, title row and padding. Two classes, to outrank .modal further down. */
-.modal.image-modal {
-  width: auto;
+/* A file on its own (a path clicked in the terminal). Two classes, to outrank
+   .modal further down. */
+.modal.preview-modal {
   padding: 0;
 }
-.image-modal:focus {
+.preview-modal:focus {
   outline: none;
+}
+/* As wide as the image needs, and the image as tall as the window allows, less
+   the dialog's margin, title row and padding. */
+.modal.image-modal {
+  width: auto;
 }
 .image-modal .diff-image {
   max-height: calc(100vh - 140px);
+}
+/* A page gets the room a window would give it. */
+.modal.page-modal {
+  width: 1600px;
+  height: calc(100vh - 40px);
+  resize: none;
+}
+/* A link among buttons: undo what the title row and links give it. */
+.page-modal a.btn {
+  display: inline-flex;
+  align-items: center;
+  font-weight: 400;
+  text-decoration: none;
+}
+.page-modal-error {
+  flex: none;
+}
+/* White, as a browser window is, for a page that sets no background. */
+.page-frame {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  border: 0;
+  border-top: 1px solid var(--border);
+  background: #fff;
 }
 
 /* commit detail modal */
@@ -3910,8 +3938,12 @@ body.col-resizing iframe {
     padding: 0;
     overflow: hidden;
   }
-  .modal.image-modal {
+  .modal.image-modal,
+  .modal.page-modal {
     width: 100vw;
+  }
+  .modal.page-modal {
+    height: 92dvh;
   }
   .image-modal .diff-image {
     max-height: calc(92dvh - 140px);

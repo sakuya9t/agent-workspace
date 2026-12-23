@@ -1,8 +1,9 @@
 // Headless-Chrome proof of the terminal's host-file links: a path a session
 // prints is underlined on hover and, on click, downloads the file from the
 // daemon host (POST …/files/stat + GET …/files/download; client
-// terminalLinks.ts / terminalPaths.ts). An image opens in a preview dialog
-// first (ImagePreviewModal.tsx), which has the download button.
+// terminalLinks.ts / terminalPaths.ts). An image or HTML page opens in a preview
+// dialog first (ImagePreviewModal.tsx, PagePreviewModal.tsx), which has the
+// download button.
 //
 // The session is a real shell printing real paths, in two rounds:
 //
@@ -20,7 +21,9 @@
 // hovered on a word in the middle, and one a TUI word-wrapped at one of its
 // spaces onto a second row, the way Claude Code wraps text. And (round 1c) a path
 // right after a full-width colon (session c07f04a7), as Chinese text prints one,
-// and (round 1d) a pointer that moves on before the daemon has answered.
+// and (round 1d) a pointer that moves on before the daemon has answered. And
+// (round 1e) an HTML page: it must find the files around it, and must not reach
+// the daemon's API, this client, or the local network.
 //
 //   cargo build -p asm-daemon && (cd client && npm run build)
 //   node scripts/host-file-link-test.mjs     # sandboxed: daemon + chrome
@@ -28,6 +31,7 @@
 // The app is served same-origin on loopback (no token). See testenv.mjs.
 
 import fs from "node:fs";
+import http from "node:http";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { crc32, deflateSync } from "node:zlib";
@@ -364,6 +368,125 @@ async function main() {
     check("slow answer: a pointer that has left the row gets none", !state.title && !state.pointer, JSON.stringify(state));
   }
   await evalJs("window.__statDelay = 0");
+
+  // ── round 1e: an HTML page and the files around it ─────────────────────────
+  // Another service on the local network, open to any origin.
+  let lanHits = 0;
+  const lan = http.createServer((_req, res) => {
+    lanHits++;
+    res.writeHead(200, { "access-control-allow-origin": "*" }).end("lan");
+  });
+  await new Promise((r) => lan.listen(0, "127.0.0.1", r));
+  const pageDir = join(sb.cwd, "docs", "report");
+  fs.mkdirSync(join(pageDir, "img"), { recursive: true });
+  fs.writeFileSync(join(sb.cwd, ".env"), "SECRET=1");
+  fs.writeFileSync(join(pageDir, "style.css"), "h1 { color: rgb(1, 2, 3); }");
+  fs.writeFileSync(join(pageDir, "dep.mjs"), "export const dep = 'module';");
+  fs.writeFileSync(join(pageDir, "data.json"), '{"n":7}');
+  fs.writeFileSync(join(pageDir, "img", "b 2.png"), TINY_PNG);
+  fs.writeFileSync(join(pageDir, "next.html"), "<p id=next>next page</p>");
+  fs.writeFileSync(
+    join(pageDir, "app.mjs"),
+    `import { dep } from "./dep.mjs";
+    const tried = (f) => Promise.resolve().then(f).then((v) => "ok " + v, (e) => "refused " + e.name + " " + e.message.slice(0, 20));
+    const image = (src) => new Promise((ok, no) => {
+      const i = new Image();
+      i.onload = () => ok(i.naturalWidth);
+      i.onerror = () => no(new Error("no image"));
+      i.src = src;
+    });
+    const text = (url, init) => fetch(url, init).then((r) => r.ok ? r.text() : Promise.reject(new Error(r.status)));
+    const socket = (path) => new Promise((ok, no) => {
+      const w = new WebSocket(new URL(path, location.href).href.replace("http", "ws"));
+      w.onopen = () => ok("open");
+      w.onerror = () => no(new Error("no socket"));
+    });
+    const result = {
+      dep,
+      style: getComputedStyle(document.querySelector("h1")).color,
+      above: await tried(() => image("../../shots/menu.png")),
+      built: await tried(() => image("img/" + ["b", 2].join(" ") + ".png")),
+      json: await tried(() => text("data.json")),
+      env: await tried(() => text("../../.env")),
+      api: await tried(() => text("/api/sessions")),
+      stream: await tried(() => socket("/api/sessions/${session.id}/stream")),
+      lan: await tried(() => text("http://127.0.0.1:${lan.address().port}/")),
+      storage: await tried(() => localStorage.length),
+      // In a tab of its own there is no client around it.
+      client: await tried(() => parent === window ? Promise.reject(new Error("no parent")) : parent.document.title),
+    };
+    // Blind: the answer can't be read, so the session list tells.
+    await fetch("/api/sessions/${session.id}/stop?force=true", { method: "POST", mode: "no-cors" }).catch(() => {});
+    document.documentElement.dataset.result = JSON.stringify(result);`,
+  );
+  const pageHtml = `<!DOCTYPE html><meta charset="utf-8"><title>Report</title>
+    <link rel="stylesheet" href="style.css"><h1>Report</h1><a href="next.html">next</a>
+    <script type="module" src="app.mjs"></script>`;
+  fs.writeFileSync(join(pageDir, "index.html"), pageHtml);
+  fs.writeFileSync(join(sb.cwd, "f.sh"), `printf 'Report: docs/report/index.html\\nPAGE-DONE\\n'\n`);
+  await type("sh f.sh");
+  check("round-1e output rendered", await waitFor(`document.querySelector('.terminal-host .xterm-rows')?.textContent.includes('PAGE-DONE')`));
+  {
+    const { p, state } = await hover("docs/report/index.html", 5);
+    check("html page: the link offers a preview", /^Preview index\.html/.test(state?.title ?? ""), state?.title);
+    const since = events.length;
+    await click(p);
+    check("html page: click opens it in the dialog", await waitFor("!!document.querySelector('.page-modal iframe')"));
+    // Chrome gives a sandboxed frame its own process, hence its own target.
+    const inFrame = async (expression) => {
+      const { targetInfos } = await chrome.send("Target.getTargets");
+      const frame = targetInfos.find((t) => t.type === "iframe" && t.url.includes("/api/preview/"));
+      if (!frame) return null;
+      const { sessionId } = await chrome.send("Target.attachToTarget", { targetId: frame.targetId, flatten: true });
+      const { result } = await chrome.send("Runtime.evaluate", { expression, returnByValue: true }, sessionId);
+      await chrome.send("Target.detachFromTarget", { sessionId });
+      return result.value;
+    };
+    const waitFrame = async (expression) => {
+      for (let i = 0; i < 40; i++) {
+        const v = await inFrame(expression).catch(() => null);
+        if (v) return v;
+        await sleep(200);
+      }
+      return null;
+    };
+    const verify = (where, json) => {
+      const r = JSON.parse(json ?? "{}");
+      check(`html page, ${where}: its style sheet and modules load`, r.style === "rgb(1, 2, 3)" && r.dep === "module", JSON.stringify([r.style, r.dep]));
+      check(`html page, ${where}: images load, from a folder above and by a built path`, r.above === "ok 1" && r.built === "ok 1", JSON.stringify([r.above, r.built]));
+      check(`html page, ${where}: it can fetch a file next to it`, r.json === 'ok {"n":7}', r.json);
+      const refused = ["env", "api", "stream", "lan", "storage", "client"].map((k) => [k, r[k]]);
+      check(`html page, ${where}: refused hidden files, the API, the network and this client`, refused.every(([, v]) => v?.startsWith("refused ")), JSON.stringify(refused));
+    };
+    verify("in the dialog", await waitFrame("document.documentElement.dataset.result"));
+    const url = await evalJs("document.querySelector('.page-modal a.btn')?.href");
+    const tab = await chrome.openPage(url);
+    await tab.waitFor("!!document.documentElement.dataset.result");
+    verify("in a new tab", await tab.evalJs("document.documentElement.dataset.result"));
+    await chrome.send("Target.closeTarget", { targetId: tab.targetId });
+    check("html page: nothing reached the local network", lanHits === 0, `${lanHits} requests`);
+    const { sessions } = await sb.api("/api/sessions");
+    check("html page: it could not stop its session", sessions.find((s) => s.id === session.id)?.status === "running");
+
+    const shape = JSON.parse(await evalJs(`JSON.stringify((() => {
+      const f = document.querySelector('.page-frame').getBoundingClientRect();
+      return { w: f.width, h: f.height, bottom: f.bottom, win: [innerWidth, innerHeight] };
+    })())`));
+    check("html page: it gets most of the window, and fits it", shape.bottom <= shape.win[1] && shape.w > shape.win[0] * 0.9 && shape.h > shape.win[1] * 0.8, JSON.stringify(shape));
+    await inFrame("document.querySelector('a').click()");
+    check("html page: a link to the page next to it works", (await waitFrame("document.querySelector('#next')?.textContent")) === "next page");
+
+    check("html page: nothing is downloaded until asked", !events.slice(since).some((e) => e.method === "Browser.downloadWillBegin"));
+    await evalJs("document.querySelector('.page-modal .btn.primary').click(), true");
+    const dl = await nextDownload(since);
+    check("html page: Download saves the page", dl?.name === "index.html" && dl.bytes.toString() === pageHtml, dl?.name);
+    await evalJs("[...document.querySelectorAll('.page-modal .btn')].at(-1)?.click(), true");
+    check(
+      "html page: closing gives the keyboard back to the terminal",
+      (await waitFor("!document.querySelector('.page-modal')")) && (await evalJs("!!document.activeElement?.closest('.terminal-host')")),
+    );
+  }
+  lan.close();
 
   // ── round 2: Claude-style hard wrap under mouse reporting ──────────────────
   // A path longer than the row: `- ` + (cols-2) chars fill row one exactly,

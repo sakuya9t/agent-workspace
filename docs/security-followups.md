@@ -98,6 +98,28 @@ fix through the daemon's own listener again.
   opened by navigation (tokenless on loopback) downloads instead of running
   with the daemon's origin. If a future mode ever grants a client *less* than
   shell access (read-only viewers, SEC-6), these two routes must be gated with it.
+- **Related (HTML page preview, 2026-12-23):** `POST
+  /api/sessions/:id/files/page` issues a ticket, and `GET
+  /api/preview/<ticket>/…` serves a page and the files around it as what they
+  are, so that a report shows with its images, scripts and videos. The page's own
+  requests can't carry a device token, so **the ticket is the credential**: 256
+  random bits, kept in memory, good for 12 hours after its last use, and dropped
+  by a restart or by revoking any device. A page may hold scripts from anywhere
+  (one saved from the web, say), so it is trusted less than the client:
+  - `Content-Security-Policy: sandbox` without `allow-same-origin` gives it an
+    opaque origin, in the dialog and in a tab of its own: no access to the
+    client's storage, tokens or DOM.
+  - `require_auth` answers 403 to `Origin: null` on every other `/api` route,
+    loopback included. Without that, permissive CORS (item 5) and loopback trust
+    (item 6) would hand the page the whole API. **Keep this check if either
+    changes.**
+  - A ticket reaches the session's directory, or only the page's own folder if
+    the page is elsewhere; symlinks are followed first, and hidden files
+    (`.env`, `.git`, `.ssh`) are refused.
+  - It may load from `https:` (fonts, script CDNs), not from plain `http:`,
+    which is the local network. So a hostile page can still send out what it can
+    read: non-hidden files under that directory whose names it guesses.
+  Not offered through a relay, which wants its key on every request.
 - **Related (workspace forum agent tokens, 2026-11-27):** every session in a
   registered workspace gets `ASM_AGENT_TOKEN` in its process environment. The
   token is never put in the stored launch line the API serves. It is the *only*
