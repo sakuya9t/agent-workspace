@@ -230,30 +230,36 @@ fn parse_claude_text(text: &str) -> Option<AgentUsage> {
 
 /// Best-effort context window for a Claude session. The transcript records
 /// neither the window nor the `[1m]` suffix Claude Code uses for the extended
-/// variant, so we estimate from the model id: current families ship a 1M window
-/// as standard, older ones (and Haiku) are 200k. `peak_ctx` is the largest
-/// prompt we actually observed — a 200k model can never exceed its window, so a
-/// peak above 200k is proof of a larger one. That floor corrects any model we
-/// estimate too low, including a 1M-toggled Sonnet whose tag was stripped.
+/// variant, so we estimate from the model id: a 1M window is standard from
+/// Claude 4.6 on, and only the models before it are 200k. An id we can't read a
+/// version from counts as 1M, which is also what Claude Code assumes. Keep it
+/// this way round: the 200k models are a closed set, while a list of the 1M ones
+/// is wrong again at every release. `peak_ctx` is the largest prompt we actually
+/// observed: a 200k model can never exceed its window, so a peak above 200k is
+/// proof of a larger one, such as a 1M-toggled Sonnet 4.5 whose tag was stripped.
 fn claude_context_window(model: &str, peak_ctx: u64) -> u64 {
     let m = model.to_lowercase();
-    // Families whose standard context window is 1M (plus an explicit `1m` tag,
-    // in case a future transcript preserves it).
-    let is_1m = m.contains("1m")
-        || m.contains("opus-4-6")
-        || m.contains("opus-4-7")
-        || m.contains("opus-4-8")
-        || m.contains("sonnet-4-6")
-        || m.contains("sonnet-5")
-        || m.contains("fable")
-        || m.contains("mythos");
-    let estimate = if is_1m { 1_000_000 } else { 200_000 };
-    // Never claim a window smaller than a prompt we've already seen fit in it.
-    if peak_ctx > 200_000 {
-        estimate.max(1_000_000)
+    let is_200k = !m.contains("[1m]") && claude_version(&m).is_some_and(|v| v < (4, 6));
+    if is_200k && peak_ctx <= 200_000 {
+        200_000
     } else {
-        estimate
+        1_000_000
     }
+}
+
+/// `(major, minor)` from a lowercase Claude model id, in either word order and
+/// with whatever a provider puts around it: `claude-opus-4-8`,
+/// `claude-3-5-sonnet-20241022`, `us.anthropic.claude-sonnet-4-20250514-v1:0`.
+/// `None` when the id isn't a Claude one or names no version.
+fn claude_version(model: &str) -> Option<(u32, u32)> {
+    let (_, name) = model.split_once("claude")?;
+    // A snapshot date is a number too, but far longer than a version part.
+    let number = |part: &str| part.parse::<u32>().ok().filter(|_| part.len() <= 2);
+    let mut parts = name
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .skip_while(|part| number(part).is_none());
+    let major = number(parts.next()?)?;
+    Some((major, parts.next().and_then(number).unwrap_or(0)))
 }
 
 // ---------- Claude rate limits (account-wide) ----------
@@ -1587,12 +1593,41 @@ mod tests {
 
     #[test]
     fn claude_context_window_estimates() {
-        // Current 1M families, tagged when small.
-        assert_eq!(claude_context_window("claude-opus-4-8", 0), 1_000_000);
-        assert_eq!(claude_context_window("claude-fable-5", 0), 1_000_000);
-        assert_eq!(claude_context_window("claude-sonnet-4-6", 0), 1_000_000);
-        // Haiku and older models are 200k.
-        assert_eq!(claude_context_window("claude-haiku-4-5", 0), 200_000);
+        // 1M is standard from Claude 4.6 on, whatever the family.
+        for model in [
+            "claude-opus-4-6",
+            "claude-sonnet-4-6",
+            "claude-opus-4-8",
+            "claude-fable-5",
+            "claude-fable-5-2",
+            "claude-opus-5-5",
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
+            "claude-haiku-5-5",
+            "us.anthropic.claude-opus-5-6",
+            "claude-opus-4.8",
+        ] {
+            assert_eq!(claude_context_window(model, 0), 1_000_000, "{model}");
+        }
+        // So is a model newer than this code, or one whose id has no version.
+        assert_eq!(claude_context_window("claude-opus-7", 0), 1_000_000);
+        assert_eq!(claude_context_window("claude-newfamily-6-1", 0), 1_000_000);
+        assert_eq!(claude_context_window("claude-sonnet-latest", 0), 1_000_000);
+        // Everything before 4.6 is 200k, with or without a snapshot date.
+        for model in [
+            "claude-haiku-4-5",
+            "claude-haiku-4-5-20251001",
+            "claude-opus-4-5@20251101",
+            "claude-opus-4-1-20250805",
+            "claude-opus-4-20250514",
+            "us.anthropic.claude-sonnet-4-20250514-v1:0",
+            "claude-3-5-sonnet-20241022",
+            "claude-3-opus-20240229",
+        ] {
+            assert_eq!(claude_context_window(model, 0), 200_000, "{model}");
+        }
+        // An explicit tag wins, in case a transcript preserves it.
+        assert_eq!(claude_context_window("claude-sonnet-4-5[1m]", 0), 1_000_000);
         // Empirical floor: a prompt bigger than 200k proves a >200k window even
         // when the model id alone would estimate 200k (e.g. a 1M-toggled Sonnet
         // whose `[1m]` tag the transcript strips).
