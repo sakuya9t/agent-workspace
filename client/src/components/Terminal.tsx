@@ -13,11 +13,12 @@ import { useIsTouch } from "../useIsTouch";
 import { useTerminalPaste } from "../useTerminalPaste";
 import { ImagePreviewModal } from "./ImagePreviewModal";
 import { PagePreviewModal } from "./PagePreviewModal";
+import { VideoPreviewModal } from "./VideoPreviewModal";
 import { PasteSheet } from "./PasteSheet";
 import { TermControlPanel } from "./TermControlPanel";
 import { formatBytes, formatFileSize } from "../format";
 import { triggerDownload } from "../download";
-import { baseName, imageType, isHtmlPage } from "../paths";
+import { baseName, imageType, isHtmlPage, isVideo } from "../paths";
 import { attachTerminalLinks } from "../terminalLinks";
 import { replayBytes, scrollbackLines, useTerminalPrefs } from "../terminalPrefs";
 import i18n from "../i18n";
@@ -224,13 +225,15 @@ export function TerminalView({
       showError(i18n.t("terminal.downloadFailed", { message: (e as Error).message }));
     }
   };
-  /** The image or HTML page a clicked path opened. */
+  /** The image, HTML page or video a clicked path opened. */
   const [preview, setPreview] = useState<HostFile | null>(null);
   /** What shows `file` in place; null if it can only be downloaded. */
   const previewFor = (file: HostFile) => {
     if (imageType(file.resolved)) return ImagePreviewModal;
-    // Not through a relay: see `api.openHostPage`.
-    if (isHtmlPage(file.resolved) && !target.relayKey) return PagePreviewModal;
+    // The rest not through a relay: see `api.hostPreviewUrl`.
+    if (target.relayKey) return null;
+    if (isHtmlPage(file.resolved)) return PagePreviewModal;
+    if (isVideo(file.resolved)) return VideoPreviewModal;
     return null;
   };
   const PreviewModal = preview && previewFor(preview);

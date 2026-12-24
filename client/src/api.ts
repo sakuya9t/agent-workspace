@@ -833,12 +833,12 @@ export const api = {
   downloadHostFile: (t: Target, id: string, path: string) =>
     getDownload(t, `/api/sessions/${id}/files/download?path=${encodeURIComponent(path)}`),
   /**
-   * The address of an HTML page on the daemon host, by a path its terminal
-   * printed. It needs no token and expires, and the page's relative links work
-   * from it. Not through a relay, which wants its key on every request: the
-   * page's own requests can't carry it.
+   * An address for a file on the daemon host, by a path its terminal printed,
+   * that the browser can load by itself: an HTML page, whose relative links work
+   * from there, or a video. It needs no token and expires. Not through a relay,
+   * which wants its key on every request: the browser's own can't carry it.
    */
-  openHostPage: (t: Target, id: string, path: string) =>
+  hostPreviewUrl: (t: Target, id: string, path: string) =>
     req<{ base: string; path: string }>(t, `/api/sessions/${id}/files/page`, {
       method: "POST",
       body: JSON.stringify({ path }),

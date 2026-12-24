@@ -484,6 +484,8 @@
   "preview": {
     "loadingImage": "Loading image…",
     "notAnImage": "This file can't be shown as an image. You can still download it.",
+    "notPlayable": "This browser can't play this video. You can still download it.",
+    "soundOnly": "Only the sound plays: this browser can't show a picture for this file. You can still download it.",
     "newTab": "Open in new tab",
     "download": "Download",
     "downloading": "Downloading…"

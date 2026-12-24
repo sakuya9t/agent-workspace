@@ -34,3 +34,8 @@ export function imageType(path: string): string | null {
 export function isHtmlPage(path: string): boolean {
   return /\.html?$/i.test(path);
 }
+
+/** Is this a video browsers can usually play, by the file's extension? */
+export function isVideo(path: string): boolean {
+  return /\.(mp4|m4v|mov|webm|mkv)$/i.test(path);
+}

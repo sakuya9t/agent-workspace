@@ -78,7 +78,7 @@ export async function escapePreview({ S, waitFor }) {
   for (const type of ["keyDown", "keyUp"]) {
     await S("Input.dispatchKeyEvent", { type, key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
   }
-  return waitFor("!document.querySelector('.image-modal')");
+  return waitFor("!document.querySelector('.preview-modal')");
 }
 
 function findChrome() {

@@ -2733,13 +2733,23 @@ body.col-resizing iframe {
 .preview-modal:focus {
   outline: none;
 }
-/* As wide as the image needs, and the image as tall as the window allows, less
-   the dialog's margin, title row and padding. */
-.modal.image-modal {
+/* As wide as the image or video needs, and that as tall as the window allows,
+   less the dialog's margin, title row and padding. */
+.modal.image-modal,
+.modal.video-modal {
   width: auto;
 }
-.image-modal .diff-image {
+.image-modal .diff-image,
+.preview-video {
   max-height: calc(100vh - 140px);
+}
+.preview-video-view {
+  flex-direction: column;
+  gap: 12px;
+}
+.preview-video {
+  max-width: 100%;
+  background: #000;
 }
 /* A page gets the room a window would give it. */
 .modal.page-modal {
@@ -2748,13 +2758,13 @@ body.col-resizing iframe {
   resize: none;
 }
 /* A link among buttons: undo what the title row and links give it. */
-.page-modal a.btn {
+.preview-modal a.btn {
   display: inline-flex;
   align-items: center;
   font-weight: 400;
   text-decoration: none;
 }
-.page-modal-error {
+.preview-error {
   flex: none;
 }
 /* White, as a browser window is, for a page that sets no background. */
@@ -3939,13 +3949,15 @@ body.col-resizing iframe {
     overflow: hidden;
   }
   .modal.image-modal,
+  .modal.video-modal,
   .modal.page-modal {
     width: 100vw;
   }
   .modal.page-modal {
     height: 92dvh;
   }
-  .image-modal .diff-image {
+  .image-modal .diff-image,
+  .preview-video {
     max-height: calc(92dvh - 140px);
   }
   /* Three Markdown modes plus Close do not fit beside a useful filename on a

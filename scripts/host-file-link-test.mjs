@@ -1,9 +1,9 @@
 // Headless-Chrome proof of the terminal's host-file links: a path a session
 // prints is underlined on hover and, on click, downloads the file from the
 // daemon host (POST …/files/stat + GET …/files/download; client
-// terminalLinks.ts / terminalPaths.ts). An image or HTML page opens in a preview
-// dialog first (ImagePreviewModal.tsx, PagePreviewModal.tsx), which has the
-// download button.
+// terminalLinks.ts / terminalPaths.ts). An image, HTML page or video opens in a
+// preview dialog first (ImagePreviewModal.tsx, PagePreviewModal.tsx,
+// VideoPreviewModal.tsx), which has the download button.
 //
 // The session is a real shell printing real paths, in two rounds:
 //
@@ -23,7 +23,8 @@
 // right after a full-width colon (session c07f04a7), as Chinese text prints one,
 // and (round 1d) a pointer that moves on before the daemon has answered. And
 // (round 1e) an HTML page: it must find the files around it, and must not reach
-// the daemon's API, this client, or the local network.
+// the daemon's API, this client, or the local network. And (round 1f) a video,
+// which must play and seek, and one that no browser can play.
 //
 //   cargo build -p asm-daemon && (cd client && npm run build)
 //   node scripts/host-file-link-test.mjs     # sandboxed: daemon + chrome
@@ -60,6 +61,23 @@ function makePng(width, height) {
     chunk("IEND", Buffer.alloc(0)),
   ]);
 }
+
+/** Two seconds of red, 64x48. WebM: a Chromium without the paid codecs plays it. */
+const TINY_WEBM = Buffer.from(
+  "GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwEAAAAAAAMZEU2bdLpNu4tTq4QVSalmU6yBoU27i1OrhBZU" +
+  "rmtTrIHYTbuMU6uEElTDZ1OsggEeTbuMU6uEHFO7a1OsggLx7AEAAAAAAABZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" +
+  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmsirXsYMPQkBNgI1M" +
+  "YXZmNTkuMjcuMTAwV0GNTGF2ZjU5LjI3LjEwMESJiECfQAAAAAAAFlSua8GuAQAAAAAAADjXgQFzxYg7TnqioyClJ5yBACK1nIN1" +
+  "bmSIgQCGhVZfVlA4g4EBI+ODhAvrwgDgibCBQLqBMJqBAhJUw2f9c3OgY8CAZ8iaRaOHRU5DT0RFUkSHjUxhdmY1OS4yNy4xMDBz" +
+  "c9djwItjxYg7TnqioyClJ2fIoUWjh0VOQ09ERVJEh5RMYXZjNTkuMzcuMTAwIGxpYnZweGfIokWjiERVUkFUSU9ORIeUMDA6MDA6" +
+  "MDIuMDAwMDAwMDAwAAAfQ7Z1QUvngQCjwoEAAICQAwCdASpAADAAAEcIhYWIhYSIAgICdaoD+AP6Agc7eeLPMx5eAP79bvP/45k3" +
+  "MMT/jm3/8WE8DijI//FRAKOWgQDIANEBAAEQEAAYABhYL/QACIwAAKOWgQGQANEBAAEQEAAYABhYL/QACIwAAKOWgQJYANEBAAEQ" +
+  "EAAYABhYL/QACIwAAKOWgQMgANEBAAEQEAAYABhYL/QACIwAAKPCgQPogJADAJ0BKkAAMAAARwiFhYiFhIgCAgJ1qgP4A/oCBzt5" +
+  "4s8zHl4A/v1u8//jmTcwxP+Obf/xYTwOKMj/8VEAo5aBBLAA0QEAARAQABgAGFgv9AAIjAAAo5aBBXgA0QEAARAQABgAGFgv9AAI" +
+  "jAAAo5aBBkAA0QEAARAQABgAGFgv9AAIjAAAo5aBBwgA0QEAARAQABgAGFgv9AAIjAAAHFO7a6O7j7OBALeK94EB8YIBoPCBA7uQ" +
+  "s4ID6LeK94EB8YIBoPCBpw==",
+  "base64",
+);
 
 const { check, report } = checker();
 const sb = await createSandbox("asm-links");
@@ -487,6 +505,55 @@ async function main() {
     );
   }
   lan.close();
+
+  // ── round 1f: a video ──────────────────────────────────────────────────────
+  fs.writeFileSync(join(sb.cwd, "shots", "turn table.webm"), TINY_WEBM);
+  const badVideo = join(sb.tmp, "out", "broken.mp4"); // outside the cwd
+  fs.writeFileSync(badVideo, randomBytes(3000));
+  fs.writeFileSync(join(sb.cwd, "v.sh"), `printf 'Clip: "shots/turn table.webm"\\nCut:\\n${badVideo}\\nCLIP-DONE\\n'\n`);
+  await type("sh v.sh");
+  check("round-1f output rendered", await waitFor(`document.querySelector('.terminal-host .xterm-rows')?.textContent.includes('CLIP-DONE')`));
+  {
+    const { p, state } = await hover("shots/turn table.webm", 2);
+    check("video: the link offers a preview", /^Preview turn table\.webm/.test(state?.title ?? ""), state?.title);
+    const since = events.length;
+    await click(p);
+    // Resolves to what it did: the last frame it could show, after playing from 1.5 s.
+    const play = `(async () => {
+      const v = document.querySelector("video");
+      v.muted = true;
+      v.currentTime = 1.5;
+      await new Promise((r) => v.addEventListener("seeked", r, { once: true }));
+      const from = v.currentTime;
+      await v.play();
+      await new Promise((r) => v.addEventListener("ended", r, { once: true }));
+      return JSON.stringify({ size: [v.videoWidth, v.videoHeight], from, to: v.currentTime });
+    })()`;
+    const played = (json) => {
+      const r = JSON.parse(json);
+      return r.size.join() === "64,48" && Math.abs(r.from - 1.5) < 0.05 && r.to > 1.7;
+    };
+    check("video: click opens it in the dialog", await waitFor("document.querySelector('.video-modal video')?.readyState >= 1"));
+    check("video: it waits to be played", await evalJs("document.querySelector('.video-modal video').paused"));
+    const inDialog = await evalJs(play);
+    check("video: it seeks and plays", played(inDialog), inDialog);
+    const tab = await chrome.openPage(await evalJs("document.querySelector('.video-modal a.btn')?.href"));
+    await tab.waitFor("document.querySelector('video')?.readyState >= 1");
+    const inTab = await tab.evalJs(play);
+    check("video: it plays in a new tab too", played(inTab), inTab);
+    await chrome.send("Target.closeTarget", { targetId: tab.targetId });
+    check("video: nothing is downloaded until asked", !events.slice(since).some((e) => e.method === "Browser.downloadWillBegin"));
+    await evalJs("document.querySelector('.video-modal .btn.primary').click(), true");
+    const dl = await nextDownload(since);
+    check("video: Download saves it", dl?.name === "turn table.webm" && dl.bytes.equals(TINY_WEBM), dl?.name);
+    check("video: Escape closes it", await escapePreview(page));
+  }
+  {
+    const { p } = await hover("out/broken.mp4", 5);
+    await click(p);
+    check("video: one that can't be played says so", await waitFor("/can't play this video/.test(document.querySelector('.video-modal')?.textContent)"));
+    await escapePreview(page);
+  }
 
   // ── round 2: Claude-style hard wrap under mouse reporting ──────────────────
   // A path longer than the row: `- ` + (cols-2) chars fill row one exactly,

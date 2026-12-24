@@ -11,6 +11,9 @@
 //! - [`serve`] (`GET /api/preview/:ticket/*path`) — a file under that ticket.
 //!   The ticket is the credential, so the route is public in `crate::auth`.
 //!
+//! The client plays a video from such an address too: `<video>` can't send a
+//! token either, and streaming beats fetching the whole file into a Blob first.
+//!
 //! A page is less trusted than the client that opened it. The agent that wrote
 //! one could already do anything on this host, but a page may also have been
 //! saved from the web. So:
@@ -123,7 +126,7 @@ pub struct OpenBody {
     path: String,
 }
 
-/// Issue a ticket for the page at `path`, a path as `files/stat` takes it.
+/// Issue a ticket for the page (or video) at `path`, a path as `files/stat` takes it.
 /// Answers `{"base", "path"}`: the page is at `base` + `path`, whose components
 /// are separated by `/` and not yet percent-encoded.
 pub async fn open(

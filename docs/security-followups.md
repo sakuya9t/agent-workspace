@@ -101,7 +101,8 @@ fix through the daemon's own listener again.
 - **Related (HTML page preview, 2026-12-23):** `POST
   /api/sessions/:id/files/page` issues a ticket, and `GET
   /api/preview/<ticket>/…` serves a page and the files around it as what they
-  are, so that a report shows with its images, scripts and videos. The page's own
+  are, so that a report shows with its images, scripts and videos. A video
+  clicked in the terminal plays from such an address too. The page's own
   requests can't carry a device token, so **the ticket is the credential**: 256
   random bits, kept in memory, good for 12 hours after its last use, and dropped
   by a restart or by revoking any device. A page may hold scripts from anywhere
