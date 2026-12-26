@@ -9,6 +9,7 @@ mod domain;
 mod forum;
 mod forum_cli;
 mod host_boot;
+mod jobs;
 mod plugins;
 mod session_manager;
 mod source_control;
@@ -43,6 +44,7 @@ async fn main() -> Result<()> {
     match std::env::args().nth(1).as_deref() {
         Some("token") | Some("enrollment-token") => return print_enrollment_token(),
         Some("forum") => std::process::exit(forum_cli::run(std::env::args().skip(2).collect())),
+        Some("job") => std::process::exit(jobs::cli::run(std::env::args().skip(2).collect())),
         Some("help") | Some("--help") | Some("-h") => {
             print_help();
             return Ok(());
@@ -147,8 +149,12 @@ async fn main() -> Result<()> {
         });
     }
 
+    let jobs = jobs::open(&config, server_id.clone());
+    manager.set_jobs(jobs.clone());
+
     let state = AppState {
         manager: manager.clone(),
+        jobs: jobs.clone(),
         config: Arc::new(config.clone()),
         scm: Arc::new(source_control::GitSourceControl),
         started_at: now_millis(),
@@ -171,6 +177,7 @@ async fn main() -> Result<()> {
     match agent_api(&listener) {
         Ok(api) => {
             tracing::info!(url = %api.url, "agents reach the workspace forum at this address");
+            jobs.start(&api.url);
             manager.set_agent_api(api);
         }
         Err(e) => tracing::warn!("sessions will start without the workspace forum: {e:#}"),
@@ -560,6 +567,7 @@ fn print_help() {
     println!("  asm-daemon           run the daemon");
     println!("  asm-daemon token     print this host's enrollment token");
     println!("  asm-daemon forum     the workspace forum, from inside a session (see `forum help`)");
+    println!("  asm-daemon job       run heavy work when it fits this machine (see `job help`)");
     println!("  asm-daemon help      show this help\n");
     println!("ENV: ASM_BIND, ASM_DATA_DIR, ASM_CONFIG_DIR, ASM_RUNTIME_DIR, ASM_STATIC_DIR, ASM_LOG");
 }

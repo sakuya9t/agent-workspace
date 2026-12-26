@@ -185,6 +185,7 @@ impl SessionManager {
             cwd,
             instance.as_ref().and_then(|inst| inst.branch.as_deref()),
             access.forum.as_ref(),
+            access.jobs.as_deref(),
             &self
                 .worktree_root
                 .join(".instructions")
@@ -211,6 +212,8 @@ impl SessionManager {
         let handle = self
             .backend
             .respawn(spec, &banner(plugin.display_name(), how, recovery))?;
+
+        self.note_launched_with(&sess.id, access.jobs.is_some());
 
         // Only now that it runs: until here a failure leaves the row exactly as
         // it was, so the next start tries again.

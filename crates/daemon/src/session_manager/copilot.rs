@@ -457,6 +457,7 @@ impl SessionManager {
                 let _ = tokio::task::spawn_blocking(move || {
                     manager.copilot_tick(now_millis());
                     manager.forum_tick(now_millis());
+                    manager.job_tick(now_millis());
                 })
                 .await;
             }

@@ -14,6 +14,7 @@ the design rationale start with [`architecture.md`](architecture.md) and
   - [Durable sessions (daemon + asmux)](#durable-sessions-daemon--asmux)
 - [Running the client](#running-the-client)
 - [Saved startup config](#saved-startup-config)
+- [The job queue](#the-job-queue)
 - [Connectivity & auth](#connectivity--auth)
 - [HTTP API](#http-api)
 - [Tests](#tests)
@@ -415,6 +416,50 @@ run: an invalid value stops `start.sh` with the key named (while `stop.sh` and
 save. The same rules are implemented in `scripts/_asm_common.sh`,
 `crates/daemon/src/startup_config.rs`, and `client/src/startupConfig.ts`.
 
+## The job queue
+
+Heavy commands of every session on a host go through one queue, which starts
+each when its declared peak fits in free memory
+([`job-queue.md`](job-queue.md)). `asm-daemon job help` has the commands. It
+needs Linux with cgroup v2 and a systemd user manager; elsewhere the daemon
+runs without it.
+
+**Protect the user's systemd manager, once, as root.** Every job runs under
+it. By default it is among the first processes the kernel kills when memory
+runs out, and every job goes with it. `asm-daemon job list` says when this is
+missing.
+
+```sh
+sudo mkdir -p /etc/systemd/system/user@.service.d
+printf '[Service]\nOOMScoreAdjust=-900\nRestart=on-failure\nRestartSec=1\n' |
+  sudo tee /etc/systemd/system/user@.service.d/asm.conf
+mkdir -p ~/.config/systemd
+printf '[Manager]\nDefaultOOMScoreAdjust=0\n' >> ~/.config/systemd/user.conf
+sudo systemctl daemon-reload      # takes effect when the manager next starts
+```
+
+Both parts are needed: with the first alone, your services become nearly
+unkillable too.
+
+**Settings**, in the daemon's environment:
+
+| Variable | Default | |
+| --- | --- | --- |
+| `ASM_JOBS_RESERVE_RAM` | `8G` | RAM the queue never hands out |
+| `ASM_JOBS_RESERVE_VRAM` | `1G` | the same, on each GPU |
+| `ASM_JOBS_RESERVE_CPUS` | `4` | CPUs it never hands out |
+| `ASM_JOBS_GPU_SHARED_MAX` | `2` | jobs that may share one GPU |
+| `ASM_JOBS_HEAD_WAIT_MAX` | `10m` | after this wait, nothing may delay a job further |
+| `ASM_JOBS_TTL` | `2h` | when a job is reviewed, unless it says otherwise |
+| `ASM_JOBS_TTL_MIN`, `ASM_JOBS_TTL_MAX` | `10m`, `12h` | bounds of what a job may say |
+| `ASM_JOBS_IDLE_REVIEW` | `20m` | a job that does nothing for this long is reviewed early |
+| `ASM_JOBS_REVIEW_WAIT` | `30m` | an unanswered review passes to the user after this |
+| `ASM_JOBS_ON_NO_ANSWER` | `ask-user` | or `stop` |
+| `ASM_JOBS_STOP_GRACE` | `2m` | from asking a job to end to killing it |
+| `ASM_JOBS_DIR` | — | keep a private queue in this directory, apart from the host's |
+
+A value that can't be read turns the queue off, and `job list` says which.
+
 ## Connectivity & auth
 
 The daemon authenticates by connection origin:
@@ -631,6 +676,7 @@ node scripts/holder-theft-test.mjs      # the 2026-07-12 incident, as a regressi
 node scripts/worktree-test.mjs          # per-session git worktrees + cleanup guards
 node scripts/paste-test.mjs             # image paste into the session cwd
 node scripts/relay-test.mjs             # a NAT'd daemon driven through the relay
+node scripts/job-queue-test.mjs         # the job queue: real systemd scopes, waiting, reviews, a second daemon
 node scripts/gateway-test.mjs           # an egress-less downstream through a gateway
 node scripts/termscroll-test.mjs        # attach scrollback / alt-screen
 node scripts/startup-config-test.mjs    # saved startup config through the real start/restart/stop scripts

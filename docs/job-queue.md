@@ -1,7 +1,9 @@
 # Job queue
 
-Status: **designed, not implemented** (2026-12-05; the TTL review added
-2026-12-25). Backlog rows **JOBS-1**, **JOBS-UI**, **JOBS-2**, **JOBS-3**.
+Status: **JOBS-1 is built** (2026-12-26, see [As built](#as-built)); the rest
+is designed, not implemented (2026-12-05; the TTL review added 2026-12-25).
+Backlog rows **JOBS-1**, **JOBS-UI**, **JOBS-2**, **JOBS-3**. Set-up:
+[`setup.md`](setup.md#the-job-queue).
 
 Sessions on one machine share its RAM and its GPU memory. A training run, a
 ComfyUI render or a large build started by one session can exhaust the machine
@@ -1318,8 +1320,9 @@ under 9 GB. What used the memory often survives.
 
 ### Making the manager survive
 
-This is host set-up, done once as root. ASM can't do it, and it hasn't been
-tried yet.
+This is host set-up, done once as root. ASM can't do it. It has been in place
+on the development host since 2026-12-26
+([check](#checked-on-the-development-host)).
 
 ```ini
 # /etc/systemd/system/user@.service.d/asm.conf      (root)
@@ -1920,6 +1923,12 @@ isn't known.
   their own, and none held much more than 3 GB: eight Blender processes of
   one session had 18 GB together, and several games 17 GB. So the manager,
   counted at 9 GB, was ahead of all of them.
+- With the set-up from [Making the manager survive](#making-the-manager-survive)
+  in place and the manager started again at 00:09:51: the manager had an
+  adjustment of -900 and a score of 67, where a small process has 666. Its
+  services, a new service and a new scope all had 0. `Restart=on-failure`
+  was in effect. `systemctl daemon-reload` and a start of the manager were
+  enough, without a reboot.
 - The manager before it logged its last line on 2026-12-22 at 10:46:27,
   while its services were being killed. The next one started at 15:08:39.
 - The memory in `user-1000.slice` peaked at 87 GB of the host's 92. The
@@ -1951,7 +1960,7 @@ image had no systemd.
 | The soft limit's overshoot at gigabyte sizes | only megabyte sizes were tried |
 | A writable cgroup tree in Docker | not tried |
 | NVIDIA MPS | not tried |
-| The protection of the user's systemd manager: the lower adjustment, its restart after a kill, services at 0 | not tried; the first part needs root. The `user.conf` part has been in place on the development host since 2026-12-26 and is read when the manager next starts |
+| The user's systemd manager starting again by itself after a kill, and outliving the next time memory runs out | not tried; it would end everything under it |
 | Sub-agents seeing ASM's note | not tested |
 
 **Tests to write with the code.**
@@ -2059,6 +2068,40 @@ image had no systemd.
   `--gpu-device` and service instances, without changing what is there.
 - **Choosing a host.** It belongs to the pool work
   ([Several hosts](#several-hosts)).
+
+## As built
+
+What JOBS-1 does differently from the text above, or leaves out. The code is
+`crates/daemon/src/jobs/`.
+
+- **Settings are environment variables**, `ASM_JOBS_*`
+  ([`setup.md`](setup.md#the-job-queue)). The file under
+  [Configuration](#configuration) comes with services. The proposed defaults
+  of the open decisions are the ones in use.
+- **Which daemon may own the queue.** Only one on the default data directory.
+  A daemon with its own (`ASM_DATA_DIR`: a dev stack, a test) never takes the
+  host's queue, not even while nobody keeps it: it only passes its sessions'
+  jobs on. `ASM_JOBS_DIR` gives a daemon a private queue, which tests use.
+- **Forwarding** carries the caller in headers beside the owner's secret, on
+  the ordinary `/api/jobs` routes. Instead of a stream, a daemon asks the owner
+  every 5 s for what to type into its sessions.
+- **One version of the note per session**, not two: the newest its agent was
+  given, at launch or typed. Running agents are told one at a time, 30 s
+  apart, and copilots aren't told.
+- **`--ram` is required.** There is no history to suggest a size from yet.
+- **`job start`** has both meanings: with `-- <command>` it is the internal
+  step, without it the user starts a job out of turn.
+- **The user's actions** are printed by the job's CLI and not kept in an
+  events table.
+- **A review can go unheard.** Its notice is marked as typed just before it is
+  typed, so a daemon that dies in between loses it rather than repeating it.
+  The review then passes to the user after `review_wait`.
+- **Not verified:** the manager dying under real jobs. Its handling is tested
+  against a fake host only, because killing the real one ends every service
+  of the user's.
+
+Tests: the Rust tests beside the code, and `scripts/job-queue-test.mjs`, which
+runs real scopes, stand-in agents and a second daemon.
 
 ## Open decisions
 

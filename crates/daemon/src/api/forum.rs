@@ -307,10 +307,6 @@ pub async fn agent_claim(
             StatusCode::NOT_FOUND,
             format!("process {} doesn't run in a session of this daemon", body.pid),
         )),
-        Err(ClaimError::NoWorkspace) => Err(AppError(
-            StatusCode::CONFLICT,
-            "this process's session is not in a registered workspace, so it has no forum".into(),
-        )),
         Err(ClaimError::Failed(e)) => Err(AppError(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("{e:#}"),

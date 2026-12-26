@@ -226,6 +226,7 @@ export async function createSandbox(name = "asm-test") {
     XDG_RUNTIME_DIR: xdgDir,
     XDG_DATA_HOME: join(xdgDir, "data"),
     XDG_CONFIG_HOME: join(xdgDir, "config"),
+    XDG_STATE_HOME: join(xdgDir, "state"), // the job queue's journal
     ASM_DATA_DIR: dataDir,
     ASM_CONFIG_DIR: configDir,
     ASM_RUNTIME_DIR: runDir,

@@ -46,6 +46,7 @@ mod agent_claim;
 mod copilot;
 mod fork;
 mod forum_prompt;
+mod job_prompt;
 mod monitor;
 mod resume;
 mod wheel;
@@ -230,6 +231,11 @@ pub struct SessionManager {
     copilot_watch: Mutex<HashMap<String, copilot::Watch>>,
     /// Forum posts owed to idle agents (see `forum_prompt.rs`).
     forum_prompts: Mutex<forum_prompt::ForumPrompts>,
+    /// The host's job queue, whose notices are typed into sessions (see
+    /// `job_prompt.rs`).
+    jobs: Mutex<Option<Arc<crate::jobs::JobQueue>>>,
+    /// When an agent was last told of the queue.
+    jobs_told_at: Mutex<i64>,
 }
 
 /// Where the daemon answers its agents, and the binary that talks to it.
@@ -249,11 +255,14 @@ pub const ENV_DAEMON_URL: &str = "ASM_DAEMON_URL";
 pub const ENV_SESSION_ID: &str = "ASM_SESSION_ID";
 pub const ENV_AGENT_TOKEN: &str = "ASM_AGENT_TOKEN";
 
-/// What a session is given to take part in its workspace's forum.
+/// What a session is given to use the host's job queue, and to take part in
+/// its workspace's forum if it has one.
 #[derive(Default)]
 struct AgentAccess {
     env: Vec<(String, String)>,
     forum: Option<workspace_instructions::ForumNote>,
+    /// The job CLI's command line, where there is a queue.
+    jobs: Option<String>,
     /// Launch flags that keep a copilot from editing ([`crate::copilot`]).
     restrict: Vec<String>,
 }
@@ -278,6 +287,8 @@ impl SessionManager {
             agent_api: Mutex::new(None),
             copilot_watch: Mutex::new(HashMap::new()),
             forum_prompts: Mutex::new(Default::default()),
+            jobs: Mutex::new(None),
+            jobs_told_at: Mutex::new(0),
         }
     }
 
@@ -287,9 +298,10 @@ impl SessionManager {
         *self.agent_api.lock() = Some(api);
     }
 
-    /// The forum env and note for a session in `workspace_id`. Empty when the
-    /// session has no workspace, or the daemon has no agent API yet; best-effort
-    /// otherwise, since a session without its forum is still a working session.
+    /// How a session's processes speak for it, and what its agent is told: the
+    /// job queue, and the forum of `workspace_id`. Empty when the daemon has no
+    /// agent API yet; best-effort otherwise, since a session without these is
+    /// still a working session.
     /// `risky`: the launch turns off one of the agent's guardrails ([`risky`]).
     fn agent_access(
         &self,
@@ -301,32 +313,39 @@ impl SessionManager {
         let Some(api) = self.agent_api.lock().clone() else {
             return AgentAccess::default();
         };
-        let Some(workspace) = workspace_id.and_then(|id| self.db.get_workspace(id).ok().flatten())
-        else {
-            return AgentAccess::default();
-        };
         let token = match self.db.agent_token(session_id, now_millis()) {
             Ok(token) => token,
             Err(e) => {
-                tracing::warn!(session = %session_id, "no agent token, so no forum: {e:#}");
+                tracing::warn!(session = %session_id, "no agent token, so no forum and no jobs: {e:#}");
                 return AgentAccess::default();
             }
         };
-        let command = copilot::forum_command(&api);
-        let (pair, restrict) = self.pair_access(session_id, agent, &command, risky);
-        AgentAccess {
+        let mut access = AgentAccess {
+            jobs: self
+                .jobs
+                .lock()
+                .as_ref()
+                .is_some_and(|q| q.is_reachable())
+                .then(|| job_prompt::jobs_command(&api)),
             env: vec![
-                (ENV_DAEMON_URL.into(), api.url),
+                (ENV_DAEMON_URL.into(), api.url.clone()),
                 (ENV_SESSION_ID.into(), session_id.into()),
                 (ENV_AGENT_TOKEN.into(), token),
             ],
-            forum: Some(workspace_instructions::ForumNote {
+            ..Default::default()
+        };
+        let workspace = workspace_id.and_then(|id| self.db.get_workspace(id).ok().flatten());
+        if let Some(workspace) = workspace {
+            let command = copilot::forum_command(&api);
+            let (pair, restrict) = self.pair_access(session_id, agent, &command, risky);
+            access.forum = Some(workspace_instructions::ForumNote {
                 workspace: workspace.name,
                 command,
                 pair,
-            }),
-            restrict,
+            });
+            access.restrict = restrict;
         }
+        access
     }
 
     /// Record that `id`'s process runs in this boot. Best-effort: without the
@@ -524,6 +543,7 @@ impl SessionManager {
             Path::new(resolved_cwd),
             instance.and_then(|inst| inst.branch.as_deref()),
             access.forum.as_ref(),
+            access.jobs.as_deref(),
             &self
                 .worktree_root
                 .join(".instructions")
@@ -558,6 +578,7 @@ impl SessionManager {
             state_since: now,
         };
         self.db.insert_session(&session)?;
+        self.note_launched_with(&id, access.jobs.is_some());
         if let Some(inst) = instance {
             self.db.insert_instance(inst)?;
         }
@@ -3909,7 +3930,8 @@ mod tests {
         assert!(note.contains("ASM workspace \"shared\""));
         assert!(note.contains("`\"/opt/asm dir/asm-daemon\" forum unread`"), "{note}");
 
-        // A session outside any workspace has no forum, and no token.
+        // A session outside any workspace has no forum. It still gets a token,
+        // which the job queue takes.
         let loose = manager
             .create_session(CreateSessionRequest {
                 agent_plugin_id: "claude".into(),
@@ -3918,7 +3940,7 @@ mod tests {
             })
             .unwrap();
         let spec = backend.creates.lock().last().cloned().unwrap();
-        assert_eq!(env_of(&spec.env, ENV_AGENT_TOKEN), None);
+        assert!(env_of(&spec.env, ENV_AGENT_TOKEN).is_some());
         assert_eq!(forum_note_of(&loose), None);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -3990,10 +4012,8 @@ mod tests {
             manager.db.agent_token("s-old", 0).unwrap(),
             "minted on the first claim, and kept"
         );
-        assert!(matches!(
-            manager.claim_agent_access(child.id()),
-            Err(ClaimError::NoWorkspace)
-        ));
+        let loose = manager.claim_agent_access(child.id()).unwrap();
+        assert_eq!(loose.session_id, "s-loose", "a session needs no workspace to run jobs");
         assert!(matches!(manager.claim_agent_access(1), Err(ClaimError::NoSession)));
 
         let _ = child.kill();

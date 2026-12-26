@@ -174,7 +174,7 @@ impl Client {
 /// The daemon to ask when `ASM_DAEMON_URL` isn't set: the listener the
 /// daemon's own `ASM_BIND` names (a session inherits the daemon's
 /// environment), reached on loopback, or the default one.
-fn local_daemon_url(bind: Option<&str>) -> String {
+pub(crate) fn local_daemon_url(bind: Option<&str>) -> String {
     let bind = bind
         .and_then(|b| b.parse::<SocketAddr>().ok())
         .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 4600)));

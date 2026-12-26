@@ -1,0 +1,129 @@
+//! Typing what the job queue has to say into the sessions it is for
+//! (docs/job-queue.md → How sessions reach it): a review of a job, that jobs
+//! were lost, and once, to an agent that was started without it, the note
+//! about the queue itself.
+//!
+//! Called with the forum's tick, and under the same rule: the agent is idle
+//! and nobody has typed into it for [`copilot::USER_TYPING_GRACE`]. Prompts
+//! can't go on by themselves. Every notice follows from a job of the session's
+//! own and is typed once, a review is asked again only after an answer started
+//! a new TTL, and the note is typed once per version.
+
+use super::*;
+use crate::copilot;
+use crate::jobs::JobQueue;
+
+/// Between two agents that are told of the queue. When it first comes on, every
+/// running agent is due, and each takes a turn for it.
+const NOTE_GAP_MS: i64 = 30_000;
+
+impl SessionManager {
+    pub fn set_jobs(&self, jobs: Arc<JobQueue>) {
+        *self.jobs.lock() = Some(jobs);
+    }
+
+    /// A process was launched, `told` of the queue in its instructions or not.
+    pub(super) fn note_launched_with(&self, id: &str, told: bool) {
+        let version = if told { workspace_instructions::JOBS_NOTE } else { 0 };
+        if let Err(e) = self.db.set_jobs_note(id, version) {
+            tracing::warn!(session = %id, "an agent may be told of the job queue twice: {e:#}");
+        }
+    }
+
+    pub(super) fn job_tick(&self, now: i64) {
+        let Some(jobs) = self.jobs.lock().clone() else {
+            return;
+        };
+        // Until the sessions of the last run are adopted, a live one looks gone.
+        if !self.is_ready() {
+            return;
+        }
+        for note in jobs.to_type() {
+            match self.jobs_can_reach(&note.session) {
+                Ok(true) => {}
+                Ok(false) => {
+                    jobs.nobody_to_ask(note.what);
+                    continue;
+                }
+                Err(_) => continue,
+            }
+            if let Some(handle) = self.free_for_a_prompt(&note.session, now) {
+                // Marked first: typed twice would start two turns.
+                if jobs.typed(note.what) {
+                    self.type_job_prompt(&note.session, handle.as_ref(), &note.text);
+                }
+            }
+        }
+        if jobs.is_reachable() {
+            self.introduce_jobs(now);
+        }
+    }
+
+    /// Tell one agent that runs without the note about the queue.
+    fn introduce_jobs(&self, now: i64) {
+        if now - *self.jobs_told_at.lock() < NOTE_GAP_MS {
+            return;
+        }
+        let Some(api) = self.agent_api.lock().clone() else {
+            return;
+        };
+        let ids: Vec<String> = self.live.lock().keys().cloned().collect();
+        for id in ids {
+            let due = self.db.jobs_note(&id).is_ok_and(|v| v < workspace_instructions::JOBS_NOTE)
+                && self.jobs_can_reach(&id).unwrap_or(false)
+                // A copilot only reads and reviews.
+                && self.db.copilot_seat(&id).is_ok_and(|seat| seat.is_none());
+            if !due {
+                continue;
+            }
+            let Some(handle) = self.free_for_a_prompt(&id, now) else {
+                continue;
+            };
+            if self.db.set_jobs_note(&id, workspace_instructions::JOBS_NOTE).is_err() {
+                continue;
+            }
+            *self.jobs_told_at.lock() = now;
+            let note = workspace_instructions::jobs_note(&jobs_command(&api));
+            let text = format!(
+                "[ASM] New on this machine, for your later work; nothing to do now but take note. {note}"
+            );
+            self.type_job_prompt(&id, handle.as_ref(), &text);
+            return;
+        }
+    }
+
+    /// Whether `id` is a live session of an agent ASM can instruct.
+    fn jobs_can_reach(&self, id: &str) -> Result<bool> {
+        if self.live_handle(id).is_none() {
+            return Ok(false);
+        }
+        Ok(self
+            .db
+            .get_session(id)?
+            .is_some_and(|s| copilot::AGENTS.contains(&s.agent_plugin_id.as_str())))
+    }
+
+    /// The session's process, if it is idle and the user isn't typing.
+    fn free_for_a_prompt(&self, id: &str, now: i64) -> Option<Arc<dyn BackendSession>> {
+        let sig = self.interactions.lock().get(id).cloned()?;
+        let grace = copilot::USER_TYPING_GRACE.as_millis() as i64;
+        let free = sig.idle.load(Ordering::Relaxed)
+            && now - sig.last_input_ms.load(Ordering::Relaxed) >= grace;
+        if free {
+            self.live_handle(id)
+        } else {
+            None
+        }
+    }
+
+    fn type_job_prompt(&self, id: &str, handle: &dyn BackendSession, text: &str) {
+        if let Err(e) = self.type_prompt(id, handle, text, false) {
+            tracing::warn!(session = %id, "a job prompt couldn't be typed: {e:#}");
+        }
+    }
+}
+
+/// The job CLI, as an agent can paste it.
+pub(super) fn jobs_command(api: &AgentApi) -> String {
+    format!("{} job", shell_word(&api.cli.to_string_lossy()))
+}

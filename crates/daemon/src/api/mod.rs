@@ -23,6 +23,7 @@ mod events;
 mod forum;
 mod fs;
 mod host_files;
+mod jobs;
 pub mod page_preview;
 mod paste;
 mod scm;
@@ -37,6 +38,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[derive(Clone)]
 pub struct AppState {
     pub manager: Arc<SessionManager>,
+    /// The host's job queue, or why there is none here.
+    pub jobs: Arc<crate::jobs::JobQueue>,
     pub config: Arc<Config>,
     pub scm: Arc<dyn SourceControl>,
     pub started_at: i64,
@@ -106,6 +109,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/agent/forum/threads/:thread/read", post(forum::agent_read))
         .route("/api/agent/forum/threads/:thread/posts", post(forum::agent_reply))
         .route("/api/agent/pilot", get(copilot::agent_pilot))
+        .merge(jobs::agent_routes(&state))
+        .merge(jobs::user_routes(&state))
         .route(
             "/api/workspaces/:id/branches/overview",
             get(workspace_branch_overview),
@@ -1228,6 +1233,7 @@ mod tests {
             scripts_dir,
             relay_downstreams: vec![],
             relay_probe_interval: Duration::from_secs(5),
+            jobs: None,
         };
         let db = Db::open(&config.db_path()).unwrap();
         let backend = Arc::new(NativePtyBackend::new(db.events()));
@@ -1246,6 +1252,7 @@ mod tests {
             node_label: "test-node".into(),
             attachments: super::ws::Attachments::new(),
             previews: Default::default(),
+            jobs: crate::jobs::none(),
         });
         (app, dir, manager)
     }

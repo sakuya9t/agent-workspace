@@ -782,6 +782,21 @@ impl Db {
         Ok(())
     }
 
+    /// The version of the job queue's note this session's agent was given.
+    pub fn jobs_note(&self, id: &str) -> Result<i64> {
+        let conn = self.conn.lock();
+        Ok(conn.query_row("SELECT jobs_note FROM sessions WHERE id = ?1", [id], |r| r.get(0))?)
+    }
+
+    pub fn set_jobs_note(&self, id: &str, version: i64) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE sessions SET jobs_note = ?2 WHERE id = ?1",
+            rusqlite::params![id, version],
+        )?;
+        Ok(())
+    }
+
     /// Stamp the host boot a session's process is running in (see `host_boot`).
     pub fn set_boot_id(&self, id: &str, boot_id: &str) -> Result<()> {
         let conn = self.conn.lock();
@@ -1024,6 +1039,11 @@ fn migrate(conn: &Connection) -> Result<()> {
         conn.pragma_update(None, "user_version", 13)?;
         tracing::info!("applied schema migration v13");
     }
+    if version < 14 {
+        conn.execute_batch(SCHEMA_V14)?;
+        conn.pragma_update(None, "user_version", 14)?;
+        tracing::info!("applied schema migration v14");
+    }
     Ok(())
 }
 
@@ -1265,6 +1285,13 @@ const SCHEMA_V13: &str = r#"
 ALTER TABLE forum_threads ADD COLUMN archived_at INTEGER;
 "#;
 
+/// v14: which version of the job queue's note ([`crate::jobs`]) a session's
+/// agent was last given, at launch or typed later. `0`: none, as for every
+/// session that predates it.
+const SCHEMA_V14: &str = r#"
+ALTER TABLE sessions ADD COLUMN jobs_note INTEGER NOT NULL DEFAULT 0;
+"#;
+
 /// Batches terminal events into transactions to keep write amplification low.
 fn event_writer_loop(mut conn: Connection, mut rx: UnboundedReceiver<EventMsg>) {
     // Block for the first event, then drain whatever else is queued.
@@ -1372,6 +1399,7 @@ mod tests {
                 "ALTER TABLE sessions DROP COLUMN state_since;
                  ALTER TABLE sessions DROP COLUMN state_kind;
                  ALTER TABLE sessions DROP COLUMN boot_id;
+                 ALTER TABLE sessions DROP COLUMN jobs_note;
                  DROP TABLE session_titles;
                  DROP TABLE forum_threads;
                  DROP TABLE forum_posts;

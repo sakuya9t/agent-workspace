@@ -2,7 +2,8 @@
 //! This is guidance, not a Git permission boundary.
 //!
 //! The same note introduces the workspace forum when the session belongs to a
-//! registered workspace (see [`crate::forum`]).
+//! registered workspace (see [`crate::forum`]), and the host's job queue when
+//! this daemon keeps one (see [`crate::jobs`]).
 
 use std::path::Path;
 
@@ -68,12 +69,34 @@ fn forum_note(forum: &ForumNote) -> String {
     )
 }
 
+/// The version of [`jobs_note`]. Raise it when the note tells of something new:
+/// each running agent is then told once more (`job_prompt.rs`).
+pub(super) const JOBS_NOTE: i64 = 1;
+
+/// The job queue in one paragraph, since every session carries it whether or
+/// not it ever runs a heavy job. The rest is in `job help`. It names only what
+/// this daemon can do.
+pub(super) fn jobs_note(cmd: &str) -> String {
+    format!(
+        "Job queue: this machine's memory and GPU are shared with other sessions, and work that doesn't \
+         fit gets processes killed. Run anything that may use more than about 4 GB of RAM, or any GPU \
+         memory, through `{cmd} run --ram <peak> [--vram <peak>] -- <command>`. It waits until the job \
+         fits, then runs it. Start it in the background, because the wait can outlast a tool timeout. \
+         Before your first job read `{cmd} help`. Never stop, restart or interrupt a shared service, and \
+         never kill a process you didn't start, even to free memory: other sessions' work is in them. \
+         `{cmd} who <pid>` says whose a process is; leave it alone when the answer is another session or \
+         \"owner unknown\"."
+    )
+}
+
+/// `jobs`: the command line that runs the job CLI, where there is a queue.
 pub(super) fn apply(
     plugin: &str,
     launch: &mut LaunchSpec,
     cwd: &Path,
     tracked_branch: Option<&str>,
     forum: Option<&ForumNote>,
+    jobs: Option<&str>,
     instruction_file: &Path,
 ) -> Result<()> {
     if !matches!(plugin, "codex" | "claude" | "pi" | "opencode" | "agy") {
@@ -83,11 +106,18 @@ pub(super) fn apply(
         .map(str::to_owned)
         .or_else(|| current_branch(cwd));
     // Plain directories and detached checkouts have no branch to preserve.
-    let instruction = match (branch, forum) {
-        (Some(branch), Some(forum)) => format!("{}\n\n{}", branch_note(cwd, &branch), forum_note(forum)),
-        (Some(branch), None) => branch_note(cwd, &branch),
-        (None, Some(forum)) => format!("{HEADER}\n{}", forum_note(forum)),
-        (None, None) => return Ok(()),
+    let notes: Vec<String> = [forum.map(forum_note), jobs.map(jobs_note)]
+        .into_iter()
+        .flatten()
+        .collect();
+    let instruction = match branch {
+        Some(branch) => {
+            let mut parts = vec![branch_note(cwd, &branch)];
+            parts.extend(notes);
+            parts.join("\n\n")
+        }
+        None if notes.is_empty() => return Ok(()),
+        None => format!("{HEADER}\n{}", notes.join("\n\n")),
     };
 
     let args = match plugin {
@@ -245,7 +275,7 @@ mod tests {
         tracked_branch: Option<&str>,
         instruction_file: &Path,
     ) -> Result<()> {
-        super::apply(plugin, launch, cwd, tracked_branch, None, instruction_file)
+        super::apply(plugin, launch, cwd, tracked_branch, None, None, instruction_file)
     }
 
     fn forum() -> ForumNote {
@@ -272,6 +302,7 @@ mod tests {
             Path::new("/workspace"),
             Some("tracked"),
             Some(&forum()),
+            None,
             &file,
         )
         .unwrap();
@@ -299,7 +330,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("asm-plain-forum-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut spec = launch(&["user prompt"]);
-        super::apply("codex", &mut spec, &dir, None, Some(&forum()), &dir.join("unused.md")).unwrap();
+        super::apply("codex", &mut spec, &dir, None, Some(&forum()), None, &dir.join("unused.md")).unwrap();
         let text: String = serde_json::from_str(
             spec.args[1].strip_prefix("developer_instructions=").unwrap(),
         )
@@ -309,6 +340,25 @@ mod tests {
         assert!(!text.contains("Tracked workspace branch"));
         assert_eq!(&spec.args[2..], ["user prompt"]);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_job_queue_is_introduced_to_every_agent_and_only_where_there_is_one() {
+        let dir = scratch("jobs");
+        let note = |forum: Option<&ForumNote>, jobs: Option<&str>| {
+            let mut spec = launch(&[]);
+            super::apply("codex", &mut spec, &dir, None, forum, jobs, &dir.join("unused.md")).unwrap();
+            spec.args.join(" ")
+        };
+        let alone = note(None, Some("/opt/asm/asm-daemon job"));
+        assert!(alone.contains("`/opt/asm/asm-daemon job run --ram <peak>"), "{alone}");
+        assert!(alone.contains(HEADER) && !alone.contains("Workspace forum"));
+        // Services aren't in the queue yet, so no agent is told to name one.
+        assert!(!alone.contains("--service"));
+        let both = note(Some(&forum()), Some("asm-daemon job"));
+        assert!(both.contains("Workspace forum") && both.contains("Job queue:"));
+        assert!(!note(Some(&forum()), None).contains("Job queue:"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn launch(args: &[&str]) -> LaunchSpec {

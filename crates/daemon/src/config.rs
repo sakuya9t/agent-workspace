@@ -73,6 +73,8 @@ pub struct Config {
     /// How often to re-probe each downstream's `/health`
     /// (`ASM_RELAY_PROBE_INTERVAL_MS`, default 5000).
     pub relay_probe_interval: Duration,
+    /// Where the host's job queue is kept (see [`crate::jobs::paths`]).
+    pub jobs: Option<crate::jobs::Paths>,
 }
 
 impl Config {
@@ -100,7 +102,9 @@ impl Config {
         };
 
         // Allow overrides (useful for tests and multi-instance dev).
+        let default_data_dir = data_dir.clone();
         let data_dir = env_path("ASM_DATA_DIR").unwrap_or(data_dir);
+        let own_data_dir = data_dir != default_data_dir;
         let config_dir = env_path("ASM_CONFIG_DIR").unwrap_or(config_dir);
         let runtime_dir = env_path("ASM_RUNTIME_DIR").unwrap_or(runtime_dir);
         let static_dir = env_path("ASM_STATIC_DIR");
@@ -171,6 +175,7 @@ impl Config {
             scripts_dir,
             relay_downstreams,
             relay_probe_interval,
+            jobs: crate::jobs::paths(own_data_dir),
         })
     }
 

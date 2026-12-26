@@ -1,4 +1,5 @@
-//! Forum access for a session process that was never given a token.
+//! Access for a session process that was never given a token: to the forum and
+//! the job queue.
 //!
 //! A session gets `ASM_AGENT_TOKEN` in its environment when its process is
 //! spawned ([`SessionManager::agent_access`]). A process the holder kept alive
@@ -6,7 +7,7 @@
 //! older than the forum started it, it has no token, and nothing outside it
 //! can add one. Restarting it to get one would stop the agent's running work.
 //!
-//! So the forum CLI, when it has no token, asks the daemon which session it
+//! So the CLIs, when it has no token, asks the daemon which session it
 //! runs in (`POST /api/agent/claim`, with its own pid). The daemon follows the
 //! process's parents in `/proc` up to a live session's root process and returns
 //! that session's token, minting it if needed. Only loopback-trusted callers
@@ -30,8 +31,6 @@ pub struct AgentClaim {
 pub enum ClaimError {
     /// The process doesn't descend from any running session's process.
     NoSession,
-    /// The session isn't in a registered workspace, so it has no forum.
-    NoWorkspace,
     Failed(anyhow::Error),
 }
 
@@ -49,20 +48,21 @@ impl SessionManager {
         let Some(session_id) = session_of(pid, &roots, parent_of).cloned() else {
             return Err(ClaimError::NoSession);
         };
-        let session = self
-            .db
-            .get_session(&session_id)?
-            .ok_or(ClaimError::NoSession)?;
-        let in_workspace = match session.workspace_id.as_deref() {
-            Some(id) => self.db.get_workspace(id)?.is_some(),
-            None => false,
-        };
-        if !in_workspace {
-            return Err(ClaimError::NoWorkspace);
+        if self.db.get_session(&session_id)?.is_none() {
+            return Err(ClaimError::NoSession);
         }
         let token = self.db.agent_token(&session_id, now_millis())?;
         tracing::debug!(session = %session_id, pid, "a session process claimed its agent token");
         Ok(AgentClaim { session_id, token })
+    }
+
+    /// The session a process runs in, found by its parents. A process that
+    /// detached from its session isn't found.
+    pub fn session_of_process(&self, pid: u32) -> Result<Option<Session>> {
+        match session_of(pid, &self.session_roots(), parent_of) {
+            Some(id) => self.db.get_session(id),
+            None => Ok(None),
+        }
     }
 
     /// The root process of every live session, by pid. An in-process session
