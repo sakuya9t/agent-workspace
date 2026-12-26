@@ -1,7 +1,7 @@
 # Job queue
 
-Status: **designed, not implemented** (2026-12-05). Backlog rows **JOBS-1**,
-**JOBS-UI**, **JOBS-2**, **JOBS-3**.
+Status: **designed, not implemented** (2026-12-05; the TTL review added
+2026-12-25). Backlog rows **JOBS-1**, **JOBS-UI**, **JOBS-2**, **JOBS-3**.
 
 Sessions on one machine share its RAM and its GPU memory. A training run, a
 ComfyUI render or a large build started by one session can exhaust the machine
@@ -27,6 +27,10 @@ top of what the shared services hold:
 - 2026-11-25: the kernel killed ComfyUI in the middle of a render.
 - 2026-12-01: a 13 GB training run started beside a render while ComfyUI held
   43 GB. Available memory fell to 2 GB and background shells were killed.
+- 2026-12-22 to 2026-12-26: the machine ran out of memory six times. User
+  services were killed each time, and three times the user's systemd manager
+  with them ([When the user's systemd manager
+  dies](#when-the-users-systemd-manager-dies)).
 
 The sessions then built their own turn-taking: one lock file
 (`~/.local/share/gpu-turn/lock`, taken with `flock`), a `holder` file naming who
@@ -73,6 +77,8 @@ every session's needs at once.
   not yet used is its **owed growth**.
 - **Hard ceiling.** The most RAM the kernel lets the job hold: the declared
   size plus a margin of 10%, at least 512 MB.
+- **TTL.** How long the job runs before its owner is asked whether it is
+  still needed ([When a job's TTL runs out](#when-a-jobs-ttl-runs-out)).
 - **Service.** A long-running process that jobs send work to instead of doing
   it themselves. ComfyUI is the one that matters on this host. A service is
   configured, not discovered ([Services](#services)).
@@ -256,7 +262,10 @@ exit code of its own. It never waits in the queue. The same check answers
    on stderr, where the agent reads them with the job's own output, and
    exits with the command's exit code. The command stays a child of the
    shell that ran `job run`: its output, exit code, working directory,
-   environment and Ctrl-C behave as if the wrapper weren't there.
+   environment and Ctrl-C behave as if the wrapper weren't there. If the
+   command has exited and the job still has processes 5 seconds later, the
+   CLI says so before it exits
+   ([When a job's TTL runs out](#when-a-jobs-ttl-runs-out)).
 
 **The job is its cgroup.**
 
@@ -293,6 +302,134 @@ recognises the case from the caller's cgroup, with `ASM_JOB_ID` as the hint.
 | --- | --- |
 | Asks for no more of any resource than the outer job declared, and for no service, GPU or exclusive use the outer job doesn't hold | The command runs inside the outer job's cgroup, under its reservation. The CLI says so |
 | Asks for more, or for something else | Refused at once, with the advice to reserve once at the outer boundary |
+
+The inner job has no TTL of its own. The outer job's counts for both.
+
+## When a job's TTL runs out
+
+A job holds its reservation until its cgroup is empty. Two kinds of job
+would hold it for nothing:
+
+- **a command that hangs;**
+- **a command that has ended and left a process behind,** such as a build
+  tool's background server. The job stays reserved at its full declared size
+  for a process that may use a fraction of it.
+
+The daemon can't tell either from real work. A run that waits for a download
+looks like one that hangs, and a process left behind can be the job itself,
+detached on purpose. The owning session knows. So every job has a TTL, and
+when it runs out the owner reviews the job: is it over, and should its
+resources be released?
+
+**The TTL is not a limit.** No job is killed because its TTL ran out. By
+default, the most that happens without an answer is that a low-priority job
+saves and gives way to one that waits
+([below](#a-low-priority-job-gives-way)).
+
+- **Set with** `--ttl 6h`: how long the job should take, with some margin.
+  The default is `job_ttl` (2 hours).
+- **Bounds.** A shorter TTL than `ttl_min` (10 minutes) is raised to it and
+  a longer one than `ttl_max` (12 hours) is lowered to it, and the CLI says
+  so. Every running job is therefore looked at at least twice a day.
+- **Only running time counts,** not time spent queued or paused.
+
+### What starts a review
+
+| Cause | When |
+| --- | --- |
+| The TTL ran out | always, unless the job [gives way](#a-low-priority-job-gives-way) |
+| The command has exited and the job still has processes | 5 seconds after it exited. Not for a job submitted with `--detach`, which says that this is meant |
+| The job does nothing | it has used less than 1% of one core for `idle_review` (20 minutes). At most once in each TTL. Not for a paused job, nor for a service job, whose client only waits |
+
+A job has one open review at a time. Another cause that comes up meanwhile
+is added to it.
+
+### What the owner is asked
+
+The notice gives what the daemon can measure and the commands to answer
+with:
+
+> Job 41 (`train-lora`) has run for its TTL of 2 h. It holds 20 GB of RAM
+> and 6 GB of GPU memory, and 2 jobs are waiting. Its command is still
+> running. CPU used in the last 20 minutes: none. Check whether it is still
+> working, then answer: `job keep 41 [--ttl D]` if it is needed,
+> `job cancel 41` if it is over or hung.
+
+When the command has exited, the notice gives its exit code and lists the
+processes that are left, each with its pid, command line, age and memory.
+Low activity is a fact in the notice and never a verdict. The daemon has no
+dependable figure for how busy a process keeps the GPU, and the notice says
+so for a job that declared GPU memory.
+
+| The owner answers | Meaning | Effect |
+| --- | --- | --- |
+| `job keep <id> [--ttl D]` | still needed | a new TTL starts now, as long as the last one unless `--ttl` says otherwise |
+| `job keep <id> --ram S [--vram S]` | what is left should live on, and needs less | the same, and the reservation and hard ceiling come down to that size. The rest is free at once. Only downwards, and refused below what the job holds now plus the margin, where the kernel would kill it |
+| `job cancel <id>` | over, or hung | the job is stopped and everything it held is released |
+| `job cancel --requeue <id>` | needed, but it can wait | the job is asked to save, stopped, released, and queued again |
+
+**When the command had already exited,** `job cancel` only clears up. The
+processes left behind get `SIGTERM` and are killed 10 seconds later, and the
+job ends as the command did, `done` or `failed`, not as `cancelled`. A
+`--detach` job is stopped by the normal steps
+([Stopping a job so that it can save](#stopping-a-job-so-that-it-can-save)).
+
+### A low-priority job gives way
+
+A job with a priority below normal has said that it can wait. When its TTL
+runs out while another job needs the room, the daemon doesn't ask. It makes
+the job save, releases what it held and puts it back in the queue. All of
+these must hold:
+
+- its priority is below normal;
+- it was submitted with `--resumable`, its command is still running, and it
+  isn't a service job;
+- a waiting job of the same or a higher priority, not held by the user,
+  would start with this job's reservation released.
+
+What follows:
+
+- **It is stopped like any other job**
+  ([Stopping a job so that it can save](#stopping-a-job-so-that-it-can-save)),
+  and its session is told which job it made way for.
+- **It stays out until that job has started.** Its session holds less once
+  it is stopped, so by the automatic order the job could otherwise be first
+  in line and take the same room back.
+- **Then it queues like a job submitted at that moment,** with the
+  reservation it had. Its next attempt starts with a new TTL.
+- **Low-priority jobs that don't fit together take turns** of one TTL each.
+
+When a condition isn't met, the owner is asked as usual:
+
+- **Nobody is waiting,** or giving way wouldn't let anyone start. Stopping
+  the job would only make it save and start again.
+- **It can't resume.** Giving way would throw away its work, so that is the
+  owner's choice. The notice names the job that waits, and says that
+  `job cancel --requeue` starts this one again from the beginning.
+- **It gave way before and didn't confirm that it saved.** The daemon
+  doesn't try a second time. A job that loses its work at every turn would
+  never finish.
+
+### When nobody answers
+
+- **How the owner hears of it.** The CLI prints the notice on stderr. If the
+  session hasn't answered by the time it is next idle, ASM types the notice
+  into it, once for each review.
+- **When there is nobody to ask,** the review goes to the user at once: the
+  owning session has ended, is a shell session, or the job belongs to
+  `user`.
+- **With no answer after `review_wait`** (30 minutes) the job appears under
+  "Needs you" in the Jobs view and is marked in `job list`. That includes a
+  session that never becomes idle because it waits for the hung job itself.
+  The session can still answer.
+- **An unanswered review stops nothing by default.** `on_no_answer = "stop"`
+  stops the job as `job cancel` does, for a host where nobody is watching.
+- **The prompts end.** A review is closed by an answer, by the user, or by
+  the end of the job, and an open review is never asked again. A new TTL
+  starts only with an answer, so a session that doesn't answer isn't
+  prompted a second time for the same job.
+- **A daemon restart** changes nothing. The time the TTL runs out and the
+  open review are in the journal, along with whether it has been typed.
 
 ## When a job grows past its reservation
 
@@ -430,8 +567,8 @@ A job the user paused by hand is in neither case.
 
 A job that has to be stopped shouldn't lose its work if that can be helped.
 Every stop of a running job goes through the steps below: a job the daemon
-picks when the queue is stuck, the user's Stop in the Jobs view, and a
-session cancelling its own job.
+picks when the queue is stuck, a low-priority job that gives way at its TTL,
+the user's Stop in the Jobs view, and a session cancelling its own job.
 
 1. **The stop is written down before anything is changed.** The journal
    records that this attempt is stopping, with the deadline as a clock time,
@@ -484,7 +621,7 @@ before it looked.
 | The job was submitted with | It is asked by | Meant for |
 | --- | --- | --- |
 | `--stop-by file` (the default with `--resumable`) | a file appearing at the path in `ASM_JOB_STOP_FILE` | a loop that checks once a step; what the sessions' lock does with `GPU_TURN_GIVE_WAY` |
-| `--stop-by signal` (the default otherwise) | `SIGTERM` to the command | a program with a handler of its own; Slurm and systemd ask this way |
+| `--stop-by signal` (the default otherwise) | `SIGTERM` to the command, or to every process of the job when the command itself has exited | a program with a handler of its own; Slurm and systemd ask this way |
 | `--on-stop '<command>'` | that command, run once by a helper outside the job | a trainer that saves when told through an API |
 
 - A job with no handler that is asked by signal ends at once. That is the
@@ -563,6 +700,7 @@ next attempt.
 | Who stopped it | Runs again? |
 | --- | --- |
 | The daemon, to free memory for another job | `--rerun`: yes, from the start. `--resumable`: yes, when a checkpoint was ever confirmed. With none confirmed, only if the job is `--rerun` as well |
+| Nobody: it was lost with the user's systemd manager | as in the row above, once ([details](#when-the-users-systemd-manager-dies)) |
 | Its own session, with `job cancel` | no. Yes with `job cancel --requeue` |
 | The user, with Stop | no. Yes with "Stop and queue again" |
 
@@ -577,8 +715,8 @@ next attempt.
   starting over is acceptable.
 - **The next attempt** starts with `ASM_JOB_ATTEMPT=2`. It runs the
   `--resume-with '<command>'` in place of the first command if one was given
-  and a checkpoint was confirmed; otherwise the first command. It asks for
-  more memory than last time
+  and a checkpoint was confirmed; otherwise the first command. If the job was
+  stopped for its size, it asks for more memory than last time
   ([Getting the size right next time](#getting-the-size-right-next-time)).
 
 ### Where no warning is possible
@@ -634,8 +772,9 @@ ends with the request it suggests.
   repeats the overrun.
 - **Lowering isn't automatic,** because a job that is given too little gets
   killed, and one that is given too much only makes others wait.
-- **A job the daemon queues again after stopping it** gets the same
-  correction: what it reached plus a quarter, since it was still growing.
+- **A job the daemon queues again after stopping it for its size** gets the
+  same correction: what it reached plus a quarter, since it was still
+  growing. A job that gave way at its TTL keeps the reservation it had.
 
 ## Services
 
@@ -831,6 +970,12 @@ stop_grace_max = "10m"
 on_stop_ram = "256M"        # ceiling of the helper that runs a job's --on-stop command
 floor = "3G"
 gpu_shared_max = 2
+job_ttl = "2h"              # a job's TTL when it doesn't give one
+ttl_min = "10m"
+ttl_max = "12h"
+idle_review = "20m"         # a job that does nothing for this long is reviewed early
+review_wait = "30m"         # with no answer for this long, the user is asked
+on_no_answer = "ask-user"   # or "stop"
 # unknown_release = "10m"  # off by default: release an unconfirmed prompt's reservation after this long
 
 [service.comfyui]
@@ -977,7 +1122,9 @@ whether or not it ever runs a heavy job:
   figure the last run reported and correct it where it is written down;
   watch for `ASM_JOB_STOP_FILE`, save, create `ASM_JOB_SAVED_FILE`, exit,
   and say so with `--resumable`; give a service's total size at the peak;
-  `job list --mine`, `job cancel <id>`, `job service restart <name>`.
+  give a `--ttl` and answer the review when it runs out; lower the priority
+  of work that can wait; `job list --mine`, `job keep <id>`,
+  `job cancel <id>`, `job service restart <name>`.
 - **The note and the help name only what the daemon can do.** Both are put
   together from the daemon's capabilities. The sentence about services is
   there only when the daemon handles services and one is configured, and the
@@ -1021,8 +1168,8 @@ capability.
   where it reads the job's output. For a background job that is when it
   next looks.
 - **Typed into the session**, when it has to act and may not be looking:
-  its job is paused for lack of room, is about to be stopped, was stopped,
-  or left a prompt unconfirmed. Typed when the agent is idle, as forum
+  its job is due for review, is paused for lack of room, is about to be
+  stopped, was stopped, or left a prompt unconfirmed. Typed when the agent is idle, as forum
   prompts are, and each notice once.
 - **In the Jobs view**, for the user.
 
@@ -1041,7 +1188,7 @@ capability.
 
 | Command | Does |
 | --- | --- |
-| `run [--ram S] [--vram S] [--gpus N] [--gpu-device NAME] [--cpus N] [--gpu shared\|exclusive] [--service X] [--name N] [--why T] [--priority N] [--max-wait D] [--rerun] [--resumable] [--resume-with CMD] [--stop-by file\|signal] [--on-stop CMD] [--on-stop-ram S] [--stop-grace D] [--as-declared] [--maintenance] -- <command>` | queue, run, and report on a job |
+| `run [--ram S] [--vram S] [--gpus N] [--gpu-device NAME] [--cpus N] [--gpu shared\|exclusive] [--service X] [--name N] [--why T] [--priority N] [--max-wait D] [--rerun] [--resumable] [--resume-with CMD] [--stop-by file\|signal] [--on-stop CMD] [--on-stop-ram S] [--stop-grace D] [--ttl D] [--detach] [--as-declared] [--maintenance] -- <command>` | queue, run, and report on a job |
 | `help` | what the note leaves out: sizes, saving when asked to stop, services |
 | `list [--mine]` | running, paused and queued jobs: owner, declared, measured, and what each queued job waits for |
 | `who <pid>` | which job and session a process belongs to |
@@ -1050,6 +1197,7 @@ capability.
 | `service restart <instance>` | restart a service when nobody's work is in it |
 | `show <id>` | one job in full |
 | `cancel [--requeue] [--now] <id>` | cancel a queued job, or stop a running one after asking it to save (own jobs only, for an agent) |
+| `keep [--ttl D] [--ram S] [--vram S] <id>` | answer a review: the job is still needed, for another TTL, and with a smaller reservation if one is given (own jobs only, for an agent) |
 | `rerun <id>` | queue a stopped job again from the start (own jobs only, for an agent) |
 | `history [--name N]` | past jobs: declared against measured peak, and the request it suggests |
 | `start <id> -- <command>` | internal: run inside the job's scope by `job run`, to redeem the grant |
@@ -1082,7 +1230,8 @@ will take ComfyUI.
 The daemon restarts freely, so the queue has to survive that:
 
 - **Running jobs** are untouched. Their cgroups belong to the user's systemd
-  manager. The new daemon finds the `asm-job-*.scope` units, matches them to
+  manager ([when that dies](#when-the-users-systemd-manager-dies), they
+  don't survive). The new daemon finds the `asm-job-*.scope` units, matches them to
   the `jobs` rows, and resumes watching. A job that hit its soft limit while
   the daemon was away is slowed there, keeps creeping up, and is killed if
   it reaches its hard ceiling before the daemon returns. The machine stays
@@ -1136,6 +1285,132 @@ the owner couldn't type a notice into a session it doesn't run.
   helper scopes of attempts that are over and carries on any stop that was
   in progress. A CLI that reconnects names its job by the same id.
 
+## When the user's systemd manager dies
+
+Every job's cgroup sits under the user's systemd manager
+(`user@1000.service`), the only place where a program without root can make
+cgroups with limits. When the manager dies, systemd kills everything left in
+its cgroup, every job included, and no job can get a cgroup until it runs
+again.
+
+**It happens.** On the development host it died on 2026-12-22 at 10:46, on
+2026-12-25 at 19:42 and on 2026-12-26 at 00:01, each time while the machine
+was short of memory. The first two times it was down for over four hours,
+and nothing told the user. The third time it had been running again for nine
+minutes. The sessions and the holder lived through all three, because they
+are in the login session's cgroup
+([check](#checked-on-the-development-host)).
+
+**Why it goes so early.** When memory runs out, the kernel kills the process
+with the highest score: its size plus an adjustment. systemd gives the
+manager and its services an adjustment, and sessions have none. On this host
+it is worth:
+
+| Process | Adjustment | Counts as if it held, on top of its own size |
+| --- | --- | --- |
+| a session's process, the holder, the ASM daemon | 0 | nothing |
+| the user's systemd manager | 100 | 9 GB |
+| a user service | 200 | 19 GB |
+
+A service of 5 MB is therefore killed before a session's 15 GB training run,
+and once the services are gone, the manager is killed before any process
+under 9 GB. What used the memory often survives.
+
+### Making the manager survive
+
+This is host set-up, done once as root. ASM can't do it, and it hasn't been
+tried yet.
+
+```ini
+# /etc/systemd/system/user@.service.d/asm.conf      (root)
+[Service]
+OOMScoreAdjust=-900
+Restart=on-failure
+RestartSec=1
+
+# ~/.config/systemd/user.conf
+[Manager]
+DefaultOOMScoreAdjust=0
+```
+
+- **The first part** makes the manager one of the last processes to be
+  killed, and starts it again if it dies anyway.
+- **The second part is needed with it.** A service's adjustment is the
+  manager's plus 100 by default, so the services would become nearly
+  unkillable as well. At 0 the kernel goes by size among services, jobs and
+  sessions alike.
+- **ASM checks it.** The adjustment and the restart setting can be read
+  without root. While the manager is unprotected, the Jobs view and
+  `job list` say so and point to the set-up step.
+- **It doesn't prevent running out of memory.** Admission does that for
+  queued work, and the limit over all sessions does it for the rest
+  ([Unqueued work](#unqueued-work-and-limits-per-session)).
+
+### What the queue does when it is gone
+
+**How the owner knows.** It asks the *system* manager for the state of
+`user@<uid>.service` and its invocation id, which is new at every start.
+That works while the user's manager is down. It asks before each grant and
+every few seconds while jobs run, and the journal keeps the id each job
+started under.
+
+**Running jobs are lost, and are reported as lost.** A job is normally over
+when its cgroup is empty. Read that way, a job killed with the manager would
+look finished. So:
+
+- A job ends as `done` only when its command is known to have exited with
+  success.
+- A job whose manager is gone, or has another invocation id by now, ends as
+  `failed` with the reason "the user's systemd manager was killed". A reboot
+  of the host is the same case.
+- Its reservation is released when its cgroup is gone, not when the manager
+  is. Its processes can hold their memory for a moment longer.
+- An open review of the job is closed. A stop in progress ends with the last
+  checkpoint the job confirmed.
+- Each session is told once, with all the jobs it lost, the last confirmed
+  checkpoint of each, and that the jobs weren't at fault.
+
+**Whether a lost job runs again** follows the rule for a job the daemon
+stopped ([Whether it runs again](#whether-it-runs-again)), with the
+reservation it had. The daemon does it once. A job lost a second time waits
+for its owner's decision, so that a job which is itself the cause can't bring
+the machine down over and over.
+
+**Queued jobs keep their place, and nothing starts.** A job that was granted
+and couldn't get its cgroup goes back to its place. The CLI says what the
+queue waits for, and that running the command directly isn't the way out.
+`--max-wait` goes on counting.
+
+**The user is told at once.** The Jobs button shows the attention mark, and
+"Needs you" says since when the manager is down, which jobs were lost, and
+what starts it: `sudo systemctl start user@1000.service`. With the set-up
+above it comes back by itself within seconds.
+
+**When it is back,** the owner sees the new invocation id, settles the jobs
+of the old one, and starts from the head of the queue by the usual rule.
+
+**A service run by the user's manager** (ComfyUI, when it is a user unit)
+dies with it. Its job is lost like any other, and no job is given the
+service until its idle probe answers again.
+
+**Why not go on without cgroups?** The queue could fall back to degraded
+mode ([Other platforms](#other-platforms)) until the manager is back. It
+would then run jobs without a hard ceiling right after the machine ran out
+of memory. Holding the queue is safer, and it is slower to recover if nobody
+sees the notice.
+
+### Sessions must not depend on it unprotected
+
+JOBS-3 gives the sessions and the holder cgroups of their own, and those are
+under the same manager. The sessions that outlived it three times on the
+development host would then have died with it, all at once and with the
+holder. A restart of the manager doesn't bring them back.
+
+So ASM moves sessions or the holder into such cgroups only on a host where
+the manager is protected as above. Otherwise they stay in the login
+session's cgroup. The same goes for a packaged ASM that starts the holder
+with `systemd-run --user --scope` (MVP-PKG).
+
 ## Storage and API
 
 **The journal.** One SQLite file for the host
@@ -1147,7 +1422,8 @@ is in it, not only in memory.
 | --- | --- |
 | Identity | id (a UUID, so ids from different hosts never clash), the daemon the job came through (its node id), owner session id and frozen label, name, why, command, cwd |
 | Request | declared RAM, GPU memory and CPUs, priority, how it is asked to stop, `--rerun`, `--resumable`, `--resume-with` |
-| Course | state, queued / granted / started / ended times, exit code, systemd unit, attempt number |
+| Course | state, queued / granted / started / ended times, when the command itself exited, exit code, systemd unit, the invocation id of the systemd manager it started under, attempt number, whether it was lost with that manager before |
+| Review | the TTL and when it runs out, an open review with its causes and whether it was typed into the session, how often the job was kept, the job it gave way to |
 | Reservation | the current reservation and ceiling after any extension, whether the reservation is suspended while the job is swapped out |
 | GPUs | the GPUs the job was given, by UUID, and whether it shares them |
 | Service | the service and instance it is bound to, its client id, the ids of the prompts it has submitted |
@@ -1169,7 +1445,7 @@ is in it, not only in memory.
 | --- | --- |
 | `GET /api/jobs` | the queue, the host's gauges, its capacity and its node id |
 | `GET /api/jobs/fit` | "would this fit": `now`, `later` with what is short, or `never` |
-| `POST /api/jobs/:id/cancel`, `…/priority`, `…/move`, `…/hold`, `…/release`, `…/start`, `…/pause`, `…/resume`, `…/extend`, `…/swap-out`, `…/stop` | the user's actions on one job ([The Jobs view](#the-jobs-view)) |
+| `POST /api/jobs/:id/cancel`, `…/keep`, `…/priority`, `…/move`, `…/hold`, `…/release`, `…/start`, `…/pause`, `…/resume`, `…/extend`, `…/swap-out`, `…/stop` | the user's actions on one job ([The Jobs view](#the-jobs-view)) |
 | `POST /api/jobs/hold-all`, `…/order/reset` | the user's actions on the queue |
 | `POST /api/jobs/stuck/resolve` | the user's choice when the queue is stuck |
 
@@ -1198,14 +1474,15 @@ usage dialogs do.
 1. **Gauges.** A RAM bar split into: held by jobs, owed to jobs, used outside
    the queue, the reserve, free. A bar for each GPU's memory, split the same
    way. CPUs asked for out of those the queue hands out.
-2. **Needs you.** Shown only when something waits for the user: a stuck
-   queue, a job blocked by memory held outside the queue, a service job
-   whose client is gone with a prompt unconfirmed, and a restart that needs
-   confirming.
+2. **Needs you.** Shown only when something waits for the user: the user's
+   systemd manager is down, a stuck queue, a job blocked by memory held outside the queue, a review that
+   nobody has answered, a service job whose client is gone with a prompt
+   unconfirmed, and a restart that needs confirming.
 3. **Running.** Each job with its owning session (a click opens the
    session), name, why, command, how long it has run, and a bar of what it
-   holds against its reservation and its ceiling. A paused job says what it
-   waits for. A service job lists its prompts.
+   holds against its reservation and its ceiling, when its TTL runs out and
+   how often it was kept. A paused job says what it waits for. A service job
+   lists its prompts.
 4. **Waiting**, in the order the jobs will start. Each with its place, owner,
    what it asks for, how long it has waited, and the reason in words: "short
    of 6 GB of GPU memory, held by job 41".
@@ -1223,6 +1500,7 @@ usage dialogs do.
 | | Priority | raise or lower |
 | | Cancel | removes it |
 | A running job | Pause, resume | freezes and thaws its cgroup; it keeps its memory. Not offered for a service job |
+| | Keep | answers its review: a new TTL, and a smaller reservation if the user gives one |
 | | Give room | raises its reservation by an amount, out of free memory or the reserve |
 | | Swap out | moves a paused job's memory to swap, when the host has swap. Not offered for a service job |
 | | Stop | asks the job to save, waits, then kills its processes. The job doesn't run again; "Stop and queue again" makes it. "Stop now" skips the wait. For a service job, removes its prompts |
@@ -1318,13 +1596,13 @@ both, when one was enough.
 
 - **These actions are the user's.** They are routes under `/api/jobs`, with
   the client's usual authentication. The agent routes don't have them. An
-  agent can cancel its own job and nothing else; with more, sessions would
-  move themselves to the front.
+  agent can keep or cancel its own job and nothing else; with more, sessions
+  would move themselves to the front.
 - **Priority from an agent is capped.** `job run --priority` from a session
   can lower a job below normal. Raising one above normal is done here.
 - **The user's shell has the same actions**: `asm-daemon job move`, `hold`,
   `release`, `start`, `pause`, `resume`, `extend`, `stop`, refused when
-  called with a session's token.
+  called with a session's token. `job keep` works on any job from there.
 - **The owning session is told.** Each action by the user is written to the
   journal with the time, and the job's CLI prints it: "the user moved this
   job to the front", "the user stopped this job". An agent that only saw
@@ -1348,7 +1626,9 @@ additions close the gap:
   `asm.slice`, and the holder in its own scope outside the login session.
   As it is, every session and the holder share the login session's scope
   (`session-3.scope`), a known gap recorded in `crates/daemon/src/main.rs`
-  where the holder is spawned.
+  where the holder is spawned. These scopes are under the user's systemd
+  manager, so this needs the manager protected first
+  ([why](#sessions-must-not-depend-on-it-unprotected)).
 - **A nudge.** When a session's unqueued processes pass a threshold (default
   5 GB), ASM tells its agent to use the queue.
 
@@ -1560,6 +1840,14 @@ has the `cpu`, `memory` and `pids` controllers delegated.
 
 - `systemd-run --user --scope` works from inside a session and puts the
   command in `user@1000.service/<slice>/<unit>.scope`.
+- A scope whose command exited with 7 and left a background process behind:
+  the caller got 7 at once, and the scope stayed `active` with that process
+  in it. `cpu.stat` showed no CPU used over 5 seconds, and `set-property
+  --runtime` lowered `MemoryMax` from 200 MB to 64 MB while it ran.
+  `SIGTERM` to the scope ended the process, and the scope was gone. This is
+  what a TTL review needs (checked 2026-12-25).
+- The command and the process it left had an OOM adjustment of 0, like the
+  session that started them.
 - Writing `cgroup.freeze` froze the scope, and `systemctl --user set-property
   --runtime` changed its limits.
 - The scope's `memory.oom.group` is 0 and its `OOMPolicy` is `stop`.
@@ -1615,6 +1903,37 @@ has the `cpu`, `memory` and `pids` controllers delegated.
 caller, checks a prompt before it queues it, interrupts by `prompt_id`, and
 deletes pending prompts by id.
 
+**Out of memory, 2026-12-22 to 2026-12-26.** Read from the journal, `/proc` and the cgroup
+files. The kernel's own log needs root, so which process used the memory
+isn't known.
+
+- systemd logged processes killed by the OOM killer on 2026-12-22 at
+  10:45, 2026-12-23 at 10:58, and 2026-12-25 at 18:36, 19:21 and 19:42.
+- `user@1000.service` failed on 2026-12-25 at 19:42:49, killed by `SIGKILL`,
+  19 seconds after its services began to be killed. It has `Restart=no` and
+  `KillMode=mixed`. Afterwards its cgroup was gone, with everything in it.
+  It ran again from 23:52:49, with an adjustment of 100, a default of 200
+  for its services, and still unprotected.
+- It was killed again on 2026-12-26 at 00:01:30, by `SIGKILL`. A minute
+  before, systemd had logged a process of `dbus.service` killed by the OOM
+  killer. Seven minutes later the user's processes held 55 GB of memory of
+  their own, and none held much more than 3 GB: eight Blender processes of
+  one session had 18 GB together, and several games 17 GB. So the manager,
+  counted at 9 GB, was ahead of all of them.
+- The manager before it logged its last line on 2026-12-22 at 10:46:27,
+  while its services were being killed. The next one started at 15:08:39.
+- The memory in `user-1000.slice` peaked at 87 GB of the host's 92. The
+  slice and the login session's scope have no limit, so it was the whole
+  machine that ran out.
+- `asmux`, started on 2026-12-20, was still running. It and every other
+  process of the user had an adjustment of 0; eleven processes in
+  `session-3.scope` had been killed.
+- The kernel's score for a small process was 666 with an adjustment of 0,
+  733 with 100 and 800 with 200. A session's process of 16 GB had 774: above
+  the manager, below its services.
+- No systemd unit for ComfyUI was on the host any more. The service entry
+  has to be checked against how it is run when services are built.
+
 **Moving running sessions.** `StartTransientUnit` with a list of PIDs moved
 two running processes from `session-3.scope` into a new scope with a memory
 limit. The new scope reported 0 for memory the processes already held.
@@ -1632,6 +1951,7 @@ image had no systemd.
 | The soft limit's overshoot at gigabyte sizes | only megabyte sizes were tried |
 | A writable cgroup tree in Docker | not tried |
 | NVIDIA MPS | not tried |
+| The protection of the user's systemd manager: the lower adjustment, its restart after a kill, services at 0 | not tried; the first part needs root. The `user.conf` part has been in place on the development host since 2026-12-26 and is read when the manager next starts |
 | Sub-agents seeing ASM's note | not tested |
 
 **Tests to write with the code.**
@@ -1646,9 +1966,20 @@ image had no systemd.
 | | an `--on-stop` command that hangs past the deadline |
 | | a resumable job killed during its first save |
 | | the checkpoint loop stopped in the middle of a step |
+| Reviews | a command that exits and leaves a process: reviewed at once, reservation kept until the answer, and the job ends with the command's own result |
+| | `job keep --ram` below what the job holds is refused |
+| | a session that never answers is prompted once, also across two daemon restarts |
+| | paused and queued time doesn't use up the TTL |
+| | a low-priority job gives way, and the job it made way for starts before it does |
+| | a low-priority job with nobody waiting isn't stopped |
+| | a low-priority job that didn't confirm its save isn't made to give way again |
 | Services | a client that exits right after it submits |
 | | a client that crashes, with its prompt accepted afterwards |
 | | a restart of instance A while A renders and B is idle |
+| The manager | killed while jobs run: they end as `failed`, never as `done`, also when the daemon was restarted in between |
+| | a grant whose scope can't be made goes back to its place |
+| | a job lost twice isn't queued again by the daemon |
+| | a session that lost three jobs gets one notice |
 | The note | an agent launched before services exist, with the daemon then upgraded in place |
 | | two daemon restarts with the same agent kept alive: one prompt, not three |
 
@@ -1665,13 +1996,19 @@ image had no systemd.
 - **GPUs:** state kept as a list by UUID with one entry,
   `CUDA_VISIBLE_DEVICES` set for every job that declares GPU memory, and
   each job's GPUs recorded.
-- **CLI:** `job run`, `list` (with `--mine`), `show`, `cancel`, `who`,
-  `help`.
+- **The TTL review:** its three causes, the notice, `job keep` and
+  `job cancel` as answers. An unanswered review is marked in `job list`
+  until the Jobs view exists.
+- **CLI:** `job run`, `list` (with `--mine`), `show`, `keep`, `cancel`,
+  `who`, `help`.
 - **Sessions:** agent access for every session, the paragraph in each
   agent's note put together from the daemon's capabilities, the one prompt
   to agents already running.
 - **Durability:** the journal, the owner file, forwarding from other
   daemons, restart recovery.
+- **The user's systemd manager:** noticing that it died, reporting its jobs
+  as lost, holding the queue until it is back, the check that it is
+  protected, and the set-up step in the docs.
 - **The user's controls from a shell:** move, hold, release, start,
   priority, cancel.
 - **Sizes:** every job ends with declared against measured, and the peaks
@@ -1686,6 +2023,7 @@ image had no systemd.
 - The button, the gauges, the running, waiting and ended lists, and the
   `jobs` event.
 - Ordering by hand, start now, hold and release, priority, cancel, stop.
+- Unanswered reviews under "Needs you", with Keep and Stop.
 - The owning session is told of each action.
 
 **3. JOBS-2: overruns and services.**
@@ -1695,6 +2033,8 @@ image had no systemd.
 - **Stopping a job so that it can save:** one way of asking per job (file,
   signal or `--on-stop`), the saved file, the time and room to save,
   `--resumable`, `--resume-with` and `job rerun`.
+- **At the TTL:** `job cancel --requeue` as an answer, and low-priority jobs
+  giving way. Both need a job that can save.
 - **Sizes:** requests corrected from history.
 - **Services:** configuration, one job at a time, measurement on the
   service, reclaim, cancel of a job's own prompts only, `job service`,
@@ -1708,7 +2048,7 @@ image had no systemd.
 
 - Session badges.
 - Sessions and the holder in their own cgroups, with limits per session and
-  over all sessions.
+  over all sessions. Only where the user's systemd manager is protected.
 - The nudge for unqueued work.
 - An early-OOM daemon as an optional root-level backstop, in the setup docs.
 
@@ -1745,10 +2085,11 @@ image had no systemd.
    with JOBS-3 and can be left off.
 8. **Stopping a running job for a waiting one.** The stop file and the
    steps around it exist for stuck jobs and for stops by the user. They
-   could also let a waiting job of higher priority make a running
-   `--resumable` job save and give way, as `GPU_TURN_GIVE_WAY` lets a
-   session ask. Proposed: not automatic. The user does it from the Jobs
-   view.
+   also let a waiting job make a running one save and give way, as
+   `GPU_TURN_GIVE_WAY` lets a session ask. Decided by the user on
+   2026-12-25: a low-priority job gives way when its TTL runs out. Proposed:
+   only when it is `--resumable` and someone is waiting, and at no other
+   time automatically. Otherwise the user does it from the Jobs view.
 9. **Choosing between GPUs**, once there are several. Proposed: an idle GPU
    first, then the tightest fit. The alternative packs jobs onto one GPU to
    keep another wholly free, at the cost of jobs sharing a GPU's time.
@@ -1770,3 +2111,14 @@ image had no systemd.
     its instructions from its next relaunch. That starts one turn in about
     fifteen sessions. The alternative tells nobody, and running agents learn
     at their next relaunch or from the reminder for unqueued work.
+15. **The TTL.** Decided by the user on 2026-12-25: when it runs out, the
+    owning session reviews whether the job is over. Proposed: 2 hours by
+    default and 12 at most, an early review after 20 minutes without
+    activity, and after 30 minutes with no answer the user is asked and
+    nothing is stopped. The alternative, `on_no_answer = "stop"`, frees the
+    resources on a host nobody watches and can end a job that was working.
+16. **The user's systemd manager.** Proposed: protect it with the root
+    set-up step before JOBS-1 is used, and require that for JOBS-3. While it
+    is down, hold the queue. The alternative is to go on in degraded mode,
+    which keeps jobs moving on a host nobody watches and gives up the hard
+    ceiling.
