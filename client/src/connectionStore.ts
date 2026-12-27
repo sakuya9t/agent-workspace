@@ -6,7 +6,8 @@ import i18n from "./i18n";
  * aggregates their sessions in the left panel.
  *
  * - `baseUrl === ""` is same-origin (the daemon serving this page / the Vite
- *   dev proxy) — the local/loopback case, no token needed.
+ *   dev proxy) — on loopback no token is needed; a page opened from another
+ *   machine enrolls like any device, and keeps its token here.
  * - A non-empty `baseUrl` is a remote daemon: direct LAN, an SSH-forwarded
  *   localhost port, or one reached through a relay (`baseUrl` then ends in
  *   `/n/<node_id>` and `relayKey`/`via` are set). `token` is set when the
@@ -95,9 +96,14 @@ function load(): DaemonConn[] {
       const arr = JSON.parse(raw) as DaemonConn[];
       if (Array.isArray(arr) && arr.length) {
         // Ensure the local daemon is always present and first, preserving its
-        // connected state; default older entries (no `connected`) to true.
+        // connected state and its token (a page opened from another machine has
+        // one); default older entries (no `connected`) to true.
         const persistedLocal = arr.find((d) => d.id === "local");
-        const local: DaemonConn = { ...LOCAL, connected: persistedLocal?.connected ?? true };
+        const local: DaemonConn = {
+          ...LOCAL,
+          connected: persistedLocal?.connected ?? true,
+          token: persistedLocal?.token ?? null,
+        };
         const others = arr
           .filter((d) => d.id !== "local" && d.baseUrl !== "")
           .map((d) => ({ ...d, connected: d.connected ?? true }));

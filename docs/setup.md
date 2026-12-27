@@ -518,8 +518,9 @@ cargo run -q -p asm-daemon -- token       # or via cargo (no binary on PATH)
 It's also logged on startup and shown in the client's **Connect** dialog when
 you're connected locally (a loopback-only endpoint). On the remote device,
 enter `http://<host>:4600` plus the enrollment token in the Connect dialog; the
-client receives a device token stored locally for future connections. Revoke
-devices via `POST /api/auth/devices/:id/revoke`.
+client receives a device token stored locally for future connections. A page
+opened straight from that daemon (`http://<host>:4600` in the browser) asks for
+the token itself, under "This machine". Revoke devices via `POST /api/auth/devices/:id/revoke`.
 
 ### Remote via relay (NAT'd hosts, no tunnels)
 
@@ -693,6 +694,7 @@ node scripts/copy-paste-test.mjs           # copy/paste personas (T1 + T2)
 node scripts/archive-kickout-test.mjs      # archiving kicks every client out of the session view
 node scripts/confirm-destructive-test.mjs  # stop / archive ask before they act
 node scripts/stop-protection-test.mjs      # working/blocked sessions refuse an unforced stop
+node scripts/host-sign-in-test.mjs         # a page opened from the LAN asks for the token (skips without a LAN address)
 node scripts/config-ui-test.mjs            # Config dialog over a real Vite + 2 daemons (needs client/node_modules, not dist)
 ```
 

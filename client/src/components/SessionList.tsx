@@ -7,6 +7,7 @@ import { useUiStore } from "../store";
 import { triggerDownload } from "../download";
 import { useIsPhone } from "../useIsPhone";
 import { ConfigButton, ManageButton } from "./HostButtons";
+import { HostSignIn } from "./HostSignIn";
 import { DaemonState, useDaemonPlugins, useDaemonStates } from "../useDaemons";
 import { canForkInto } from "./NewSessionDialog";
 import { StopSessionDialog } from "./StopSessionDialog";
@@ -521,6 +522,8 @@ export function SessionList() {
     // Only treat a daemon as unreachable when we have NO cached data. A single
     // dropped poll keeps the last data, so the tree stays stable (no flicker).
     const unreachable = connected && Boolean(st.error) && !bundle;
+    // It answered, and doesn't know this device (yet, or any more).
+    const signIn = unreachable && (st.error as { status?: number }).status === 401;
     const active = bundle?.sessions.filter((s) => isLive(s.status)) ?? [];
     const wsIds = new Set((bundle?.workspaces ?? []).map((w) => w.id));
     const adhoc = active.filter((s) => !s.workspace_id || !wsIds.has(s.workspace_id));
@@ -539,9 +542,11 @@ export function SessionList() {
               ? t("sessionList.disconnected")
               : bundle
                 ? `${bundle.health.hostname} · ${bundle.health.platform}`
-                : unreachable
-                  ? t("sessionList.unreachable")
-                  : t("sessionList.connecting")}
+                : signIn
+                  ? t("signIn.needed")
+                  : unreachable
+                    ? t("sessionList.unreachable")
+                    : t("sessionList.connecting")}
           </span>
           <div className="tree-actions">
             {connected && bundle && <span className="tree-badge">{active.length}</span>}
@@ -589,12 +594,13 @@ export function SessionList() {
           <div className="tree-empty">{t("sessionList.disconnectedNotPolling")}</div>
         )}
 
-        {open && unreachable && (
+        {open && unreachable && !signIn && (
           <div className="tree-empty error-line">
             {daemon.baseUrl || t("sessionList.local")} —{" "}
             {(st.error as Error)?.message ?? t("sessionList.unreachable")}
           </div>
         )}
+        {open && signIn && <HostSignIn daemon={daemon} />}
 
         {open && connected && bundle && (
           <div className="tree-children">

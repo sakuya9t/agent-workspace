@@ -679,6 +679,12 @@
     "adding": "Adding…",
     "add": "Add daemon"
   },
+  "signIn": {
+    "needed": "sign in",
+    "hint": "This device isn't registered here yet. Enter the token that `asm-daemon token` prints on that machine.",
+    "connect": "Connect",
+    "connecting": "Connecting…"
+  },
   "relay": {
     "empty": "No relays yet. Relays don't appear on their own — add one from the Add · Relay tab with its URL and access key. Hosts that dial out to it then show up here, ready to connect.",
     "urlLabel": "Relay URL",

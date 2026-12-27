@@ -27,6 +27,15 @@ export interface DaemonState {
 }
 
 /**
+ * Why the last poll of each daemon failed, by query key; gone once one works.
+ * TanStack drops the error of a query without data as soon as it fetches
+ * again, so on its own a refused host flips to "connecting" with every poll,
+ * and what is being typed into its sign-in field goes with it.
+ */
+const lastErrors = new Map<string, unknown>();
+const errorKey = (d: DaemonConn) => JSON.stringify(daemonQueryKey(d));
+
+/**
  * Polls every connected daemon in parallel and returns their health, sessions,
  * and workspaces. TanStack dedupes by query key, so multiple components calling
  * this share one set of requests per daemon.
@@ -39,12 +48,18 @@ export function useDaemonStates(): DaemonState[] {
       queryKey: daemonQueryKey(d),
       queryFn: async (): Promise<DaemonBundle> => {
         const t = targetOf(d);
-        const [health, sessions, workspaces] = await Promise.all([
-          api.health(t),
-          api.listSessions(t),
-          api.listWorkspaces(t),
-        ]);
-        return { health, sessions, workspaces };
+        try {
+          const [health, sessions, workspaces] = await Promise.all([
+            api.health(t),
+            api.listSessions(t),
+            api.listWorkspaces(t),
+          ]);
+          lastErrors.delete(errorKey(d));
+          return { health, sessions, workspaces };
+        } catch (e) {
+          lastErrors.set(errorKey(d), e);
+          throw e;
+        }
       },
       // A disconnected host stays in the list but is not polled.
       enabled: d.connected,
@@ -68,7 +83,7 @@ export function useDaemonStates(): DaemonState[] {
   return daemons.map((d, i) => ({
     daemon: d,
     data: withAttached(results[i].data, pushed[d.id]),
-    error: results[i].error,
+    error: results[i].error ?? (results[i].data ? null : (lastErrors.get(errorKey(d)) ?? null)),
     isLoading: results[i].isLoading,
   }));
 }
