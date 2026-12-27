@@ -12,66 +12,20 @@
 //
 // A second daemon, on a data directory of its own like a dev stack's, passes
 // its sessions' jobs on to the first.
-//
-// The agent is a stand-in named `claude`. It logs each line typed into it, runs
-// the commands it finds in its `.do` file, and answers a review by running the
-// `job cancel` it names. Commands come by file because ASM doesn't type into a
-// session within 30 s of the user's input.
 
 import fs from "node:fs";
 import os from "node:os";
 import { join } from "node:path";
-import { spawn, spawnSync } from "node:child_process";
 import { createSandbox, checker, sleep, DAEMON_BIN } from "./lib/testenv.mjs";
+import { needSystemd, queueOf, standInAgents, until } from "./lib/jobs.mjs";
 
-const systemd = spawnSync("systemd-run", ["--user", "--scope", "--quiet", "true"], { stdio: "ignore" });
-if (systemd.status !== 0) {
-  console.log("SKIP  no user systemd manager here, and the job queue needs one");
-  process.exit(0);
-}
+needSystemd();
 
 const { check, report } = checker();
 const sb = await createSandbox("asm-jobs");
 const dev = await createSandbox("asm-jobs-dev");
-const agentDir = join(sb.tmp, "agents");
-const fakeBin = join(sb.tmp, "bin");
-fs.mkdirSync(agentDir, { recursive: true });
-fs.mkdirSync(fakeBin, { recursive: true });
-fs.writeFileSync(
-  join(fakeBin, "claude"),
-  `#!/usr/bin/env node
-const fs = require("fs");
-const path = require("path");
-const { exec } = require("child_process");
-const file = (kind) => path.join(process.env.FAKE_AGENT_DIR, process.env.ASM_SESSION_ID + "." + kind);
-const at = process.argv.indexOf("--append-system-prompt-file");
-fs.writeFileSync(file("note"), at < 0 ? "none" : fs.readFileSync(process.argv[at + 1], "utf8"));
-process.stdout.write("fake agent ready\\r\\n> ");
-const run = (cmd) => exec(cmd, (e, out, err) =>
-  fs.appendFileSync(file("ran"), JSON.stringify({ cmd, code: e ? e.code : 0, out, err }) + "\\n"));
-setInterval(() => {
-  if (!fs.existsSync(file("do"))) return;
-  const cmds = fs.readFileSync(file("do"), "utf8");
-  fs.unlinkSync(file("do"));
-  cmds.split("\\n").filter(Boolean).forEach(run);
-}, 200);
-let buf = "";
-process.stdin.on("data", (d) => {
-  buf += d;
-  let i;
-  while ((i = buf.search(/[\\r\\n]/)) >= 0) {
-    const line = buf.slice(0, i).trim();
-    buf = buf.slice(i + 1);
-    if (!line) continue;
-    fs.appendFileSync(file("lines"), line + "\\n");
-    const n = line.match(/job cancel (\\d+)/);
-    if (n) run("'" + process.env.FAKE_CLI + "' job cancel " + n[1]);
-    process.stdout.write("\\r\\ndone\\r\\n> ");
-  }
-});
-`,
-  { mode: 0o755 },
-);
+const agents = standInAgents(sb.tmp);
+const { agentFile, tell, ran, typed } = agents;
 
 const DAEMON_ENV = {
   // The user's real manager runs the scopes. Everything else of the daemon's
@@ -82,45 +36,10 @@ const DAEMON_ENV = {
   ASM_JOBS_RESERVE_CPUS: String(Math.max(0, os.cpus().length - 8)),
   ASM_JOBS_TTL_MIN: "1s",
   ASM_JOBS_STOP_GRACE: "3s",
-  PATH: `${fakeBin}:${process.env.PATH}`,
-  FAKE_AGENT_DIR: agentDir,
-  FAKE_CLI: DAEMON_BIN,
+  ...agents.env,
 };
 
-/** `asm-daemon job <args>` from outside every session: the user's shell. */
-function job(args, { input, cwd = sb.cwd, env = {}, base = sb.base, bin = DAEMON_BIN } = {}) {
-  const child = spawn(bin, ["job", ...args], {
-    cwd,
-    env: { ...sb.env({ XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR, ASM_BIND: base }), ...env },
-  });
-  const r = { child, out: "", err: "", code: null };
-  child.stdout.on("data", (d) => (r.out += d));
-  child.stderr.on("data", (d) => (r.err += d));
-  child.stdin.end(input ?? "");
-  r.done = new Promise((res) =>
-    child.on("close", (code) => {
-      r.code = code;
-      res(r);
-    }),
-  );
-  return r;
-}
-const run = (flags, command, opts) => job(["run", "--ram", "100M", ...flags, "--", ...command], opts);
-const num = (r) => Number(r.err.match(/^job (\d+):/m)?.[1]);
-
-async function until(fn, ms = 15000) {
-  const end = Date.now() + ms;
-  while (Date.now() < end) {
-    const v = await fn();
-    if (v) return v;
-    await sleep(100);
-  }
-  return null;
-}
-const show = async (n) => (await sb.api(`/api/jobs/${n}`)).job;
-const jobs = async () => (await sb.api("/api/jobs")).jobs;
-const named = async (name) => (await jobs()).find((j) => j.name === name);
-const isState = (name, state) => until(async () => ((await named(name))?.state === state ? named(name) : null));
+const { job, run, num, show, jobs, named, isState, scopes, clear, tail } = queueOf(sb);
 
 // ── a job is the command, in a cgroup of its own ─────────────────────────────
 
@@ -169,8 +88,16 @@ async function logged() {
 }
 
 async function outgrown() {
-  // Twice what the ceiling and this host's small swap could hold.
-  const r = await run(["--name", "big"], ["python3", "-c", "b=[]\nfor _ in range(40): b.append(b'x'*(64<<20))"]).done;
+  // A job that only grows is given more or paused (job-overrun-test.mjs). The
+  // kernel still kills one that gets past its ceiling, so that is brought down.
+  const r = run(["--name", "big"], ["python3", "-c", "b=bytearray(80<<20)\nimport time; time.sleep(60)"]);
+  const held = await until(async () => {
+    const j = await named("big");
+    return j?.held_ram > 80 * 2 ** 20 ? j : null;
+  });
+  const cgroup = fs.readFileSync(`/proc/${held.pids[0]}/cgroup`, "utf8").trim().slice(3);
+  fs.writeFileSync(`/sys/fs/cgroup${cgroup}/memory.max`, String(20 * 2 ** 20));
+  await r.done;
   const j = await show(num(r));
   check("a job past its ceiling is killed, alone", r.code === 137 && j.state === "killed", `${r.code} ${j.state}`);
   const brief = await run(["--name", "brief"], ["python3", "-c", "b=bytearray(80<<20)"]).done;
@@ -182,14 +109,18 @@ async function outgrown() {
 }
 
 async function refused() {
-  const [never, unsaid, high] = await Promise.all([
+  const [never, unsaid] = await Promise.all([
     job(["run", "--ram", "9000G", "--", "true"]).done,
     job(["run", "--", "true"]).done,
-    job(["fit", "--ram", "100M"]).done,
   ]);
   check("what can't ever fit is refused at once (76)", never.code === 76 && /never run here/.test(never.err), never.err.trim());
   check("a job must say its peak (2)", unsaid.code === 2 && /--ram/.test(unsaid.err), unsaid.err.trim());
-  check("`fit` answers without running anything", high.code === 0 && /start now/.test(high.out), high.out.trim());
+}
+
+/** Before anything else runs: the other parts can have every CPU for a moment. */
+async function fits() {
+  const r = await job(["fit", "--ram", "100M"]).done;
+  check("`fit` answers without running anything", r.code === 0 && /start now/.test(r.out) && (await jobs()).length === 0, r.out.trim());
 }
 
 async function nested() {
@@ -239,7 +170,7 @@ async function waiting() {
   check("a job that fits starts", !!h);
   const next = run(["--name", "next", "--cpus", "5"], ["echo", "my turn"]);
   check("one that doesn't fit waits", !!(await isState("next", "queued")));
-  check("…and is told for what", !!(await until(() => next.err.includes(`job ${h.num}`))), next.err.trim());
+  check("…and is told for what", !!(await until(() => new RegExp(`running: job .*\\b${h.num}\\b`).test(next.err))), next.err.trim());
 
   const killed = run(["--name", "killed", "--cpus", "5"], ["echo", "never"]);
   await isState("killed", "queued");
@@ -294,18 +225,6 @@ async function arranged() {
 
 // ── an agent: the review when a TTL runs out ─────────────────────────────────
 
-const agentFile = (s, kind) => {
-  const p = join(agentDir, `${s.id}.${kind}`);
-  return fs.existsSync(p) ? fs.readFileSync(p, "utf8") : "";
-};
-const ran = (s, what) =>
-  until(() => agentFile(s, "ran").split("\n").filter(Boolean).map((l) => JSON.parse(l)).find((r) => r.cmd.includes(what)), 40000);
-const tell = (s, ...cmds) => {
-  const p = join(agentDir, `${s.id}.do`);
-  fs.writeFileSync(p + ".new", cmds.join("\n"));
-  fs.renameSync(p + ".new", p);
-};
-
 // No workspace: the queue is for every session.
 const startAgent = async (on) => {
   const body = JSON.stringify({ agent_plugin_id: "claude", cwd: on.cwd });
@@ -313,7 +232,6 @@ const startAgent = async (on) => {
   await until(() => agentFile(session, "note"));
   return session;
 };
-const typed = (s) => agentFile(s, "lines").split("\n").filter(Boolean);
 
 async function reviewed() {
   const [a, b] = await Promise.all([startAgent(sb), startAgent(sb)]);
@@ -396,31 +314,21 @@ let ok = false;
 try {
   await sb.startDaemon("daemon", DAEMON_ENV);
   const t0 = Date.now();
+  await fits();
   await Promise.all([transparent(), missing(), outgrown(), refused().then(() => Promise.all([busy(), logged()])), nested(), leftovers(), waiting().then(arranged).then(interrupted), reviewed(), forwarded()]);
   await restarted();
   const left = await jobs();
   check("no job is left behind", left.length === 0, left.map((j) => j.name).join(" "));
   // Other queues of this user's may have scopes too: only this one's count.
   await sleep(7000); // abandoned scopes are cleared after 5 s
-  const units = [];
-  for (let n = 1, j; (j = await show(n).catch(() => null)); n++) units.push(`asm-job-${j.id}*.scope`);
-  const scopes = spawnSync("systemctl", ["--user", "list-units", "--all", "--no-legend", "--plain", ...units], { encoding: "utf8" });
-  check("…nor a scope", units.length > 0 && scopes.stdout.trim() === "", scopes.stdout.trim());
+  const abandoned = await scopes();
+  check("…nor a scope", abandoned === "", abandoned);
   ok = report(`the job queue, in ${Math.round((Date.now() - t0) / 1000)} s`);
 } catch (e) {
   console.error(e);
 } finally {
-  // Only this queue's jobs. Their scopes would outlive the sandbox.
-  for (const j of await jobs().catch(() => [])) {
-    await job(["cancel", String(j.num), "--now"]).done;
-  }
-  await sleep(300);
-  if (!ok) {
-    for (const d of ["daemon", "daemon2"]) {
-      const log = sb.logPath(d);
-      if (fs.existsSync(log)) console.log(`--- ${d}\n${fs.readFileSync(log, "utf8").split("\n").slice(-40).join("\n")}`);
-    }
-  }
+  await clear();
+  if (!ok) ["daemon", "daemon2"].forEach((d) => tail(d));
   dev.cleanup();
   sb.cleanup();
   process.exit(ok ? 0 : 1);

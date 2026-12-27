@@ -1,13 +1,15 @@
 //! The host's job queue: sessions run heavy work through `asm-daemon job run`,
 //! which starts it when what it needs is free (docs/job-queue.md).
 //!
-//! This is stage JOBS-1. A job runs in a systemd scope of its own with a hard
-//! memory ceiling. A job that outgrows what it declared isn't handled yet,
-//! only reported, and services such as ComfyUI aren't in the queue.
+//! A job runs in a systemd scope of its own with a hard memory ceiling. One
+//! that outgrows what it declared gets more while there is room, and is paused
+//! while there isn't.
 //!
 //! - [`admit`]: which job starts next. Pure.
 //! - [`host`]: reading the machine, behind a trait.
 //! - [`journal`]: the records, one file for the host.
+//! - [`papers`]: the files by which a job is asked to save, and says it has.
+//! - [`services`]: what jobs may send their work to, and how it is spoken to.
 //! - [`queue`]: the queue, kept by one daemon per host.
 //! - [`forward`]: asking the daemon that keeps the queue, from another one.
 //! - [`cli`]: `asm-daemon job …`.
@@ -18,7 +20,9 @@ pub mod forward;
 mod host;
 mod job;
 mod journal;
+mod papers;
 mod queue;
+mod services;
 mod settings;
 mod units;
 
@@ -74,12 +78,15 @@ pub fn paths(own_data_dir: bool) -> Option<Paths> {
         return Some(Paths {
             owner: d.join("jobs.owner"),
             journal: d.join("jobs.sqlite3"),
+            services: d.join("jobs.toml"),
             may_own: true,
         });
     }
     let state = dir("XDG_STATE_HOME").or_else(|| Some(dir("HOME")?.join(".local/state")))?;
     let runtime = dir("XDG_RUNTIME_DIR").unwrap_or_else(|| state.clone());
+    let config = dir("XDG_CONFIG_HOME").or_else(|| Some(dir("HOME")?.join(".config")))?;
     Some(Paths {
+        services: config.join("asm/jobs.toml"),
         owner: runtime.join("asm/jobs.owner"),
         journal: state.join("asm/jobs.sqlite3"),
         may_own: !own_data_dir,

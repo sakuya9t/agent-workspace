@@ -748,8 +748,25 @@ export interface HostJob {
   command: string[];
   cwd: string;
   priority: number;
-  state: "queued" | "starting" | "running" | "done" | "failed" | "cancelled" | "killed";
+  state: "queued" | "starting" | "running" | "done" | "failed" | "cancelled" | "killed" | "stopped";
   stopping: boolean;
+  /** Being stopped. `again`: it goes back in line when it has. */
+  stop: { again: boolean } | null;
+  /** By the user, or because it needs more than there is. */
+  paused: { for: string; by: "user" | "room" } | null;
+  /** The command has ended. What is left is what it started. */
+  main_exited_at: number | null;
+  /** How often it was started. */
+  attempt: number;
+  rerun: boolean;
+  resumable: boolean;
+  /** It saves when it is asked to stop. */
+  saves: boolean;
+  saved_ago_ms: number | null;
+  /** The shared service that does its work, or that it works on. */
+  service: string | null;
+  maintenance: boolean;
+  prompts: { done: number; failed: number; there: number; unseen: number } | null;
   ram: number;
   vram: number;
   cpus: number;
@@ -773,7 +790,41 @@ export interface HostJob {
   report: string | null;
 }
 
-export type JobNeed = { kind: "manager" } | { kind: "review" | "outside"; num: number };
+export type JobNeed =
+  | { kind: "manager" }
+  | { kind: "review" | "outside" | "client" | "allow"; num: number }
+  /** `num` is the stuck state's, not a job's. */
+  | { kind: "stuck"; num: number };
+
+/** What stopping one of the jobs that all wait for memory would do. */
+export interface JobWay {
+  num: number;
+  frees: number;
+  /** The job that goes on then, and the size it can reach. */
+  other: number;
+  other_to: number;
+  /** The one the queue would stop. */
+  picked: boolean;
+  /** What the reserve alone can give it, if that is enough. */
+  reserve: number | null;
+}
+
+/** A program that several sessions send work to, such as ComfyUI. */
+export interface JobService {
+  name: string;
+  unit: string;
+  up: boolean;
+  problem: string | null;
+  held_ram: number;
+  held_vram: number;
+  running: number;
+  waiting: number;
+  /** The job that has it. */
+  job: number | null;
+  /** It has work that no job sent. */
+  outside: boolean;
+  restarting: boolean;
+}
 
 export interface HostJobs {
   host: {
@@ -791,6 +842,10 @@ export interface HostJobs {
   needs: JobNeed[];
   ttl_min_ms: number;
   ttl_max_ms: number;
+  /** Every running job waits for memory that another one holds. */
+  stuck: { n: number; acts_in_ms: number | null; ways: JobWay[] } | null;
+  services: JobService[];
+  services_error: string | null;
   jobs: HostJob[];
   ended: HostJob[];
 }
@@ -807,6 +862,9 @@ export const api = {
       held_all: r.held_all ?? false,
       ttl_min_ms: r.ttl_min_ms ?? 600_000,
       ttl_max_ms: r.ttl_max_ms ?? 43_200_000,
+      stuck: r.stuck ?? null,
+      services: r.services ?? [],
+      services_error: r.services_error ?? null,
       host: { ...r.host, gpus: r.host.gpus.map((g) => ({ ...g, owed: g.owed ?? 0 })) },
     })),
   moveJob: (t: Target, num: number, place: number) => jobPost(t, `${num}/move`, { place }),
@@ -819,8 +877,19 @@ export const api = {
   startJob: (t: Target, num: number) => jobPost(t, `${num}/start`),
   keepJob: (t: Target, num: number, body: { ttl_ms: number; ram?: number }) =>
     jobPost(t, `${num}/keep`, body),
-  /** `now`: killed at once instead of asked to end first. */
-  cancelJob: (t: Target, num: number, now: boolean) => jobPost(t, `${num}/cancel`, { now }),
+  /** `now`: killed at once instead of asked to end first. `requeue`: it runs again later. */
+  cancelJob: (t: Target, num: number, how: { now?: boolean; requeue?: boolean }) =>
+    jobPost(t, `${num}/cancel`, how),
+  pauseJob: (t: Target, num: number, on: boolean) => jobPost(t, `${num}/${on ? "pause" : "resume"}`),
+  /** Raise what it has reserved. `stuck`: as the answer to that stuck state. */
+  extendJob: (t: Target, num: number, more: { ram: number; vram?: number; stuck?: number }) =>
+    jobPost(t, `${num}/extend`, more),
+  /** Stop one of the jobs that all wait, unless it was settled meanwhile. */
+  resolveStuckJobs: (t: Target, n: number, stop: number) => jobPost(t, "stuck/resolve", { n, stop }),
+  /** `anyway`: whatever it is working on. */
+  restartJobService: (t: Target, name: string, anyway: boolean) =>
+    jobPost(t, `services/${name}/restart`, { anyway }),
+  freeJobService: (t: Target, name: string) => jobPost(t, `services/${name}/free`),
   holdAllJobs: (t: Target, held: boolean) => jobPost(t, held ? "hold-all" : "release-all"),
   jobsAutomaticOrder: (t: Target) => jobPost(t, "order/reset"),
   health: (t: Target) => req<Health>(t, "/health"),

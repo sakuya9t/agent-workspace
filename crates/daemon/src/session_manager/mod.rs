@@ -274,7 +274,7 @@ struct AgentAccess {
     env: Vec<(String, String)>,
     forum: Option<workspace_instructions::ForumNote>,
     /// The job CLI's command line, where there is a queue.
-    jobs: Option<String>,
+    jobs: Option<workspace_instructions::JobsNote>,
     /// Launch flags that keep a copilot from editing ([`crate::copilot`]).
     restrict: Vec<String>,
 }
@@ -333,12 +333,7 @@ impl SessionManager {
             }
         };
         let mut access = AgentAccess {
-            jobs: self
-                .jobs
-                .lock()
-                .as_ref()
-                .is_some_and(|q| q.is_reachable())
-                .then(|| job_prompt::jobs_command(&api)),
+            jobs: self.jobs_note(&api),
             env: vec![
                 (ENV_DAEMON_URL.into(), api.url.clone()),
                 (ENV_SESSION_ID.into(), session_id.into()),
@@ -555,7 +550,7 @@ impl SessionManager {
             Path::new(resolved_cwd),
             instance.and_then(|inst| inst.branch.as_deref()),
             access.forum.as_ref(),
-            access.jobs.as_deref(),
+            access.jobs.as_ref(),
             &self
                 .worktree_root
                 .join(".instructions")
@@ -590,7 +585,7 @@ impl SessionManager {
             state_since: now,
         };
         self.db.insert_session(&session)?;
-        self.note_launched_with(&id, access.jobs.is_some());
+        self.note_launched_with(&id, access.jobs.as_ref());
         if let Some(inst) = instance {
             self.db.insert_instance(inst)?;
         }

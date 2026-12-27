@@ -4679,6 +4679,12 @@ body.col-resizing iframe {
 .jobs-review {
   white-space: pre-wrap;
 }
+.jobs-paused {
+  color: #e0af68;
+}
+.jobs-stuck .jobs-job > .jobs-actions {
+  margin-top: 6px;
+}
 .jobs-held-all {
   margin-top: 6px;
   color: #e0af68;

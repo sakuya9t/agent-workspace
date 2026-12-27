@@ -31,9 +31,17 @@ job when what it needs is free, so jobs don't get each other killed.
   keep <N> [--ttl D] [--ram S] [--vram S]
                        job N is still needed: another TTL, and a smaller
                        reservation if you name one
-  cancel <N> [--now]   take a waiting job out, or stop a running one
+  cancel <N> [--now] [--requeue]
+                       take a waiting job out, or stop a running one. With
+                       --requeue it lets others go first and runs again
+  rerun <N>            run an ended job again, as it was submitted
+  history [--name N]   what past runs asked for and took, and what to ask for
   fit --ram <peak> …   whether such a job would start now
   who <pid>            whose a process is
+  service [name]       the shared services jobs can use, and what they do now
+  service restart <name>
+                       restart one, once nobody uses it
+  prompt-id            inside a job: an id for a prompt it is about to send
   help                 this text
 
 Only for the user, from a shell outside every session:
@@ -43,11 +51,17 @@ Only for the user, from a shell outside every session:
   hold all             start nothing by itself until `release all`
   priority <N> <P>     0 is normal, higher goes first
   start <N>            start it out of turn, into the reserve if need be
+  pause <N>            freeze a running job; `resume <N>` lets it go on. It
+                       keeps the memory it holds
+  extend <N> --ram S [--vram S]
+                       raise a running job's reservation by that much
 
 Options of run:
-  --ram S       peak RAM, like 13G. Required. A job that grows past it by more
-                than 10% (at least 512M) is killed
+  --ram S       peak RAM, like 13G. Without it, what the last run of the same
+                job took. A job that asks for less than its last run took gets
+                more, and is told
   --vram S      peak GPU memory. Sets CUDA_VISIBLE_DEVICES
+  --as-declared this run is smaller than the last: don't raise what I ask for
   --gpu exclusive   the GPU to itself; the default is to share it
   --cpus N      CPUs it keeps busy (default 1). A share, not a limit
   --name N      a stable name for jobs of this kind
@@ -59,6 +73,41 @@ Options of run:
   --detach      the command exits on purpose and leaves its work running
   --max-wait D  give up when it hasn't started by then (exit code 75)
 
+Options of run, for work that is done by a shared service such as ComfyUI:
+  --service N   the command sends its work to service N, one job at a time.
+                --ram and --vram are then the service's total size at this
+                job's peak, not the command's
+  --maintenance the command works on the service itself (new nodes, a new
+                version) and needs it unused. The sizes are its own
+
+Options of run, for a job that may have to stop for others:
+  --rerun       running it twice does no harm: it may be started over
+  --resumable   it saves when asked to stop, and goes on from there next time
+  --resume-with C   the command to go on with, if it isn't the same one
+  --stop-by file|signal   how it is asked to stop: by a file (the default with
+                --resumable) or by SIGTERM (the default without)
+  --on-stop C   run C when it is asked to stop, for a program that saves when
+                told through an API. C can create $ASM_JOB_SAVED_FILE itself
+  --on-stop-ram S   what C may take (default 256M)
+  --stop-grace D    time to save before it is killed (default 2m, at most 10m)
+
+A job that outgrows its --ram gets more while there is room. When there is none
+it is paused: it keeps what it holds, stops growing, and goes on by itself when
+another job ends. If every running job waits like that, one is stopped.
+
+Never send work to a shared service outside a job, and never stop or restart one
+directly. In a --service job, send every prompt with $ASM_SERVICE_CLIENT_ID as its
+client_id, and with an id from `asm-daemon job prompt-id` as its prompt_id (ask
+for one before each prompt). The job is over when its command has ended and each
+prompt has: it is done only if all of them succeeded. $ASM_SERVICE_URL is where
+the service answers.
+
+A long job should be able to save. It looks for the file named in
+$ASM_JOB_STOP_FILE once a step. When that is there, it writes its checkpoint
+under another name, renames it into place, creates the file named in
+$ASM_JOB_SAVED_FILE, and exits. Creating that file after every checkpoint is
+fine too. $ASM_JOB_ATTEMPT is above 1 when it was started before.
+
 Declare the peak, not the average. The last line of a job says what it really
 used: correct the figure where it is written down. Start `run` in the
 background if the wait could outlast a tool timeout. Reserve once, around the
@@ -66,7 +115,9 @@ whole script: a `job run` inside a job uses the outer reservation or is refused.
 
 When the TTL runs out, when the command exits but leaves processes behind, or
 when the job does nothing for a while, check it and answer with `keep` or
-`cancel`. Until then its memory stays reserved and others wait for it.
+`cancel`. Until then its memory stays reserved and others wait for it. A
+--resumable job with a priority below 0 isn't asked while another waits for what
+it holds: it saves, lets that one go first, and goes on later.
 
 Exit codes of run: the command's own; 75 when --max-wait ran out; 76 when the
 request can never be granted here; 69 when there is no queue to ask.";
@@ -92,13 +143,24 @@ pub fn run(args: Vec<String>) -> i32 {
         "run" => return report(run_job(&client, &rest)),
         // Inside a job's scope: `start <N> -- <command>`.
         "start" if rest.iter().any(|a| a == "--") => return report(start(&client, &rest)),
-        "start" | "move" | "hold" | "release" | "priority" => arrange(&client, &cmd, &rest),
+        // Beside a job: `on-stop <file> -- <command>`.
+        "on-stop" => return report(on_stop(&rest)),
+        "rerun" => return report(rerun(&client, &rest)),
+        "start" | "move" | "hold" | "release" | "priority" | "pause" | "resume" | "extend" => {
+            arrange(&client, &cmd, &rest)
+        }
+        "history" => history(&client, &rest),
         "list" | "ls" => list(&client, &rest),
         "show" => number(&rest, &[]).and_then(|(n, _)| Ok(job_text(&client.get(&format!("/{n}"))?["job"]))),
         "keep" => keep(&client, &rest),
         "cancel" | "stop" => cancel(&client, &rest),
         "fit" => fit(&client, &rest),
         "who" => who(&client, &rest),
+        "service" | "services" if rest.first().is_some_and(|w| w == "restart") => {
+            return report(restart(&client, &rest[1..]))
+        }
+        "service" | "services" => services(&client, &rest),
+        "prompt-id" => prompt_id(&client, &rest),
         other => Err(Failure::usage(format!("unknown command `{other}`"))),
     };
     match out {
@@ -196,6 +258,7 @@ impl Client {
                     .ok()
                     .and_then(|v| v["error"].as_str().map(str::to_owned));
                 let code = match status {
+                    400 => 2,
                     422 => EX_NEVER,
                     503 => EX_UNAVAILABLE,
                     // A daemon older than the queue.
@@ -303,36 +366,61 @@ impl Flags {
     }
 }
 
-const RUN_VALUES: &[&str] = &["ram", "vram", "gpu", "cpus", "name", "why", "ttl", "priority", "max-wait"];
+const RUN_VALUES: &[&str] = &[
+    "ram", "vram", "gpu", "cpus", "name", "why", "ttl", "priority", "max-wait", "resume-with", "stop-by",
+    "on-stop", "on-stop-ram", "stop-grace", "service",
+];
+const RUN_FLAGS: &[&str] = &["detach", "rerun", "resumable", "as-declared", "maintenance"];
 
 fn request(f: &Flags) -> Result<Value, Failure> {
-    let ram = f
-        .read("ram", parse_size)?
-        .ok_or_else(|| Failure::usage("say what the job needs at its peak: --ram 13G"))?;
     let exclusive = match f.get("gpu") {
         None | Some("shared") => false,
         Some("exclusive") => true,
         Some(v) => return Err(Failure::usage(format!("--gpu is shared or exclusive, not `{v}`"))),
     };
-    let cwd = std::env::current_dir().map_or_else(|_| "?".into(), |d| d.display().to_string());
+    let stop_by = match f.get("stop-by") {
+        None | Some("file" | "signal") => f.get("stop-by"),
+        Some(v) => return Err(Failure::usage(format!("--stop-by is file or signal, not `{v}`"))),
+    };
+    let on = |name: &str| f.on.iter().any(|n| n == name);
+    if f.get("resume-with").is_some() && !on("resumable") {
+        return Err(Failure::usage("--resume-with goes with --resumable"));
+    }
+    if stop_by == Some("signal") && f.get("on-stop").is_some() {
+        return Err(Failure::usage("a job is asked to stop in one way: --stop-by signal or --on-stop"));
+    }
     Ok(json!({
         "name": f.get("name"),
         "why": f.get("why"),
         "command": f.command,
-        "cwd": cwd,
-        "ram": ram,
+        "cwd": here(),
+        "ram": f.read("ram", parse_size)?.unwrap_or(0),
         "vram": f.read("vram", parse_size)?.unwrap_or(0),
         "cpus": f.read("cpus", |v| v.parse::<u32>().ok().filter(|&n| n > 0).ok_or(format!("`{v}` isn't a number of CPUs")))?.unwrap_or(1),
         "exclusive": exclusive,
         "priority": f.read("priority", |v| v.parse::<i32>().map_err(|_| format!("`{v}` isn't a number")))?.unwrap_or(0),
         "ttl_ms": f.read("ttl", parse_duration)?,
-        "detach": f.on.iter().any(|n| n == "detach"),
+        "detach": on("detach"),
+        "rerun": on("rerun"),
+        "resumable": on("resumable"),
+        "resume_with": f.get("resume-with"),
+        "stop_by": stop_by,
+        "on_stop": f.get("on-stop"),
+        "on_stop_ram": f.read("on-stop-ram", parse_size)?,
+        "stop_grace_ms": f.read("stop-grace", parse_duration)?,
+        "as_declared": on("as-declared"),
+        "service": f.get("service"),
+        "maintenance": on("maintenance"),
     }))
+}
+
+fn here() -> String {
+    std::env::current_dir().map_or_else(|_| "?".into(), |d| d.display().to_string())
 }
 
 /// A job number, and the flags that came with it.
 fn number(args: &[String], valued: &[&str]) -> Result<(i64, Flags), Failure> {
-    let f = Flags::parse(args, valued, &["now"])?;
+    let f = Flags::parse(args, valued, &["now", "requeue"])?;
     let n = f
         .words
         .first()
@@ -382,17 +470,62 @@ fn catch_signals(_child: Arc<AtomicI32>) {}
 fn pass_signal(_pid: i32, _n: i32) {}
 
 fn run_job(client: &Client, args: &[String]) -> Result<i32, Failure> {
-    let flags = Flags::parse(args, RUN_VALUES, &["detach"])?;
+    let flags = Flags::parse(args, RUN_VALUES, RUN_FLAGS)?;
     if let Some(w) = flags.words.first() {
         return Err(Failure::usage(format!("`{w}`: put the command after `--`")));
     }
     if flags.command.is_empty() {
         return Err(Failure::usage("there is no command: job run --ram 13G -- <command>"));
     }
-    let body = json!({ "pid": std::process::id(), "request": request(&flags)? });
-    let max_wait = flags.read("max-wait", parse_duration)?;
+    follow_through(client, request(&flags)?, &flags.command, flags.read("max-wait", parse_duration)?)
+}
+
+/// Run an ended job again: the same command and options, from the start.
+fn rerun(client: &Client, args: &[String]) -> Result<i32, Failure> {
+    let (num, _) = number(args, &[])?;
+    let job = &client.get(&format!("/{num}"))?["job"];
+    if job["ended_at"].is_null() {
+        return Err(Failure::new(1, format!("job {num} hasn't ended: it is {}", job["state"].as_str().unwrap_or("there"))));
+    }
+    let request = job["request"].clone();
+    let command: Vec<String> = serde_json::from_value(request["command"].clone())
+        .map_err(|_| Failure::new(1, "this daemon doesn't say how the job was submitted; submit it again"))?;
+    let dir = request["cwd"].as_str().unwrap_or(".").to_string();
+    std::env::set_current_dir(&dir).map_err(|e| Failure::new(1, format!("can't go to {dir}: {e}")))?;
+    follow_through(client, request, &command, None)
+}
+
+/// Restart a service as a job of its own: it waits until nobody uses it, and
+/// holds it until it answers again.
+fn restart(client: &Client, args: &[String]) -> Result<i32, Failure> {
+    let f = Flags::parse(args, &["why", "max-wait"], &[])?;
+    let [name] = &f.words[..] else {
+        return Err(Failure::usage("name the service: job service restart <name>"));
+    };
+    let command = vec!["restart".to_string(), name.clone()];
+    let request = json!({
+        "name": format!("restart-{name}"),
+        "why": f.get("why"),
+        "command": command,
+        "cwd": here(),
+        "ram": 64 << 20,
+        "as_declared": true,
+        "service": name,
+        "restart": true,
+    });
+    follow_through(client, request, &command, f.read("max-wait", parse_duration)?)
+}
+
+/// Submit a job, wait for its turn, run it, and stay until it is over.
+fn follow_through(client: &Client, request: Value, command: &[String], max_wait: Option<i64>) -> Result<i32, Failure> {
+    let body = json!({ "pid": std::process::id(), "request": request });
     let since = Instant::now();
-    let out_of_time = || max_wait.is_some_and(|ms| since.elapsed() >= Duration::from_millis(ms as u64));
+    // Once it has started it is in: a job that lets others go first and runs
+    // again isn't held to it.
+    let started = std::cell::Cell::new(false);
+    let out_of_time = || {
+        !started.get() && max_wait.is_some_and(|ms| since.elapsed() >= Duration::from_millis(ms as u64))
+    };
 
     let child_pid = Arc::new(AtomicI32::new(0));
     catch_signals(child_pid.clone());
@@ -401,7 +534,7 @@ fn run_job(client: &Client, args: &[String]) -> Result<i32, Failure> {
     let sent = client.patiently(|c| c.post("", body.clone()), give_up)?;
     if let Some(outer) = sent["inside"].as_i64() {
         eprintln!("job {outer}: runs inside it, under its reservation");
-        return exec(&flags.command, &[]);
+        return exec(command, &[]);
     }
     let num = sent["num"].as_i64().unwrap_or(0);
     let say = |text: &str| eprintln!("job {num}: {text}");
@@ -409,12 +542,12 @@ fn run_job(client: &Client, args: &[String]) -> Result<i32, Failure> {
     let mut seen = Follower::default();
     loop {
         // Queued: until it is granted or taken out.
-        let grant = loop {
+        let (grant, attempt) = loop {
             let v = client.patiently(|c| c.get(&seen.path(num)), give_up)?;
             seen.tell(&v, &say);
             match v["job"]["state"].as_str() {
                 Some("queued") => {}
-                Some("starting") => break v["job"]["grant"].clone(),
+                Some("starting") => break (v["job"]["grant"].clone(), v["job"]["attempt"].clone()),
                 _ => {
                     say(&ending(&v["job"]));
                     return Ok(1);
@@ -435,7 +568,14 @@ fn run_job(client: &Client, args: &[String]) -> Result<i32, Failure> {
         // was a command to pass it to ends the job instead.
         let mut child = None;
         if SIGNAL.load(Ordering::SeqCst) == 0 {
-            let c = scope(num, &grant, &flags.command)
+            // On from a checkpoint it can be another command.
+            let resumed: Option<Vec<String>> = serde_json::from_value(grant["command"].clone()).ok();
+            if grant["on_stop"].is_object() {
+                if let Err(e) = helper(num, &grant["on_stop"]).spawn() {
+                    say(&format!("its --on-stop command can't be run: {e}"));
+                }
+            }
+            let c = scope(num, &grant, resumed.as_deref().unwrap_or(command))
                 .spawn()
                 .map_err(|e| Failure::new(EX_UNAVAILABLE, format!("can't run systemd-run: {e}")))?;
             child_pid.store(c.id() as i32, Ordering::SeqCst);
@@ -459,10 +599,11 @@ fn run_job(client: &Client, args: &[String]) -> Result<i32, Failure> {
             std::thread::sleep(Duration::from_millis(50));
         };
         child_pid.store(0, Ordering::SeqCst);
+        started.set(true);
         let (exit, code) = how(status);
         let told = Instant::now();
         let tell = client.patiently(
-            |c| c.post(&format!("/{num}/exited"), json!({ "exit": exit })),
+            |c| c.post(&format!("/{num}/exited"), json!({ "exit": exit, "attempt": attempt })),
             // The command is over. Its exit code is owed to the caller soon.
             || told.elapsed() > Duration::from_secs(20),
         );
@@ -473,22 +614,47 @@ fn run_job(client: &Client, args: &[String]) -> Result<i32, Failure> {
 
         // Its last words: the outcome, or that something was left behind.
         let until = Instant::now() + Duration::from_secs(9);
+        let mut waits_for_service = false;
         loop {
-            let Ok(v) = client.get(&seen.path(num)) else { return Ok(code) };
+            // Not held open: a Ctrl-C ends the wait for a service.
+            let path = format!("/{num}/follow?seen={}", seen.notices);
+            let Ok(v) = client.get(&path) else { return Ok(code) };
             seen.tell(&v, &say);
             let job = &v["job"];
+            // What it sent is still being worked on, or its service comes
+            // back up. The outcome of that is this job's.
+            let service = job["service"].as_str().filter(|_| {
+                job["state"] == "running" && job["client_gone"] != true && job["pids"].as_array().is_none_or(Vec::is_empty)
+            });
+            if let Some(service) = service {
+                let signal = SIGNAL.load(Ordering::SeqCst);
+                if signal != 0 {
+                    return Ok(128 + signal);
+                }
+                if !waits_for_service && Instant::now() + Duration::from_secs(7) >= until {
+                    waits_for_service = true;
+                    say(&format!("its command is over; waiting for {service}"));
+                }
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
+            }
             match job["state"].as_str() {
                 // It lost its grant before it could start: once more from the
                 // queue, unless the command did run.
                 Some("queued") => break,
+                Some("starting") if job["attempt"] != attempt => break,
+                // It is to run again once what it left behind is gone.
+                Some("running") if job["stop"]["again"] == true => {}
                 Some("running") | Some("starting") => {
                     if !job["review"].is_null() || job["stopping"] == true || Instant::now() >= until {
                         return Ok(code);
                     }
                 }
-                _ => {
+                state => {
                     say(&ending(job));
-                    return Ok(code);
+                    // The command can't know how its prompts ended.
+                    let failed = code == 0 && job["service"].is_string() && state != Some("done");
+                    return Ok(if failed { 1 } else { code });
                 }
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -551,11 +717,13 @@ impl Follower {
 /// that no longer exists.
 fn scope(num: i64, grant: &Value, command: &[String]) -> Command {
     let me = format!("/proc/{}/exe", std::process::id());
+    let limit = |name: &str| grant[name].as_u64().map_or("infinity".into(), |n| n.to_string());
     let mut c = Command::new("systemd-run");
     c.args(["--user", "--scope", "--quiet", "--slice=asm-jobs.slice"])
         .arg(format!("--unit={}", grant["unit"].as_str().unwrap_or("")))
         .arg(format!("--description=ASM job {num}"))
-        .args(["-p", &format!("MemoryMax={}", grant["memory_max"])])
+        .args(["-p", &format!("MemoryHigh={}", limit("memory_high"))])
+        .args(["-p", &format!("MemoryMax={}", limit("memory_max"))])
         .args(["-p", &format!("CPUWeight={}", grant["cpu_weight"])])
         .arg("--")
         .arg(me)
@@ -564,6 +732,49 @@ fn scope(num: i64, grant: &Value, command: &[String]) -> Command {
         .env(ENV_GRANT, grant["token"].as_str().unwrap_or(""))
         .stdin(Stdio::inherit());
     c
+}
+
+/// What runs a job's `--on-stop` command, in a cgroup beside the job's: it isn't
+/// frozen with the job, and doesn't go with this process.
+fn helper(num: i64, on_stop: &Value) -> Command {
+    let mut c = Command::new("systemd-run");
+    c.args(["--user", "--scope", "--quiet", "--slice=asm-jobs.slice"])
+        .arg(format!("--unit={}", on_stop["unit"].as_str().unwrap_or("")))
+        .arg(format!("--description=ASM job {num}, when it is asked to stop"))
+        .args(["-p", &format!("MemoryMax={}", on_stop["memory_max"])])
+        .arg("--")
+        .arg(format!("/proc/{}/exe", std::process::id()))
+        .args(["job", "on-stop", on_stop["stop_file"].as_str().unwrap_or(""), "--", "sh", "-c"])
+        .arg(on_stop["command"].as_str().unwrap_or(""))
+        .env("ASM_JOB_ID", num.to_string())
+        .env("ASM_JOB_STOP_FILE", on_stop["stop_file"].as_str().unwrap_or(""))
+        .env("ASM_JOB_SAVED_FILE", on_stop["saved_file"].as_str().unwrap_or(""))
+        .stdin(Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut c, 0);
+    c
+}
+
+/// Wait for the job to be asked to stop, then run the command once. The queue
+/// removes the file's directory when the job is over.
+fn on_stop(args: &[String]) -> Result<i32, Failure> {
+    let f = Flags::parse(args, &[], &[])?;
+    let file = f.words.first().map(std::path::PathBuf::from);
+    let file = file.ok_or_else(|| Failure::usage("this is run by `job run --on-stop`"))?;
+    let since = Instant::now();
+    let mut opened = false;
+    loop {
+        if file.exists() {
+            return exec(&f.command, &[]);
+        }
+        let there = file.parent().is_some_and(std::path::Path::exists);
+        opened |= there;
+        // It is made when the job starts, just after this.
+        if !there && (opened || since.elapsed() > Duration::from_secs(60)) {
+            return Ok(0);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 const ENV_GRANT: &str = "ASM_JOB_GRANT";
@@ -585,6 +796,17 @@ fn start(client: &Client, args: &[String]) -> Result<i32, Failure> {
         .flatten()
         .filter_map(|p| Some((p[0].as_str()?.to_string(), p[1].as_str()?.to_string())))
         .collect();
+    if let Some(service) = v["restart"].as_str() {
+        // The daemon does it, from its own settings: what is restarted is what
+        // was reserved.
+        let slow = Client {
+            agent: ureq::AgentBuilder::new().timeout(Duration::from_secs(150)).build(),
+            base: client.base.clone(),
+            token: client.token.clone(),
+        };
+        slow.post(&format!("/services/{service}/restart"), json!({ "job": num }))?;
+        return Ok(0);
+    }
     exec(&flags.command, &env)
 }
 
@@ -670,8 +892,28 @@ fn list(client: &Client, args: &[String]) -> Outcome {
         out += "Note for the user: the systemd manager that every job runs under isn't protected when \
                 memory runs out (docs/job-queue.md, \"Making the manager survive\").\n";
     }
+    for s in v["services"].as_array().into_iter().flatten() {
+        out += &format!("{}\n", service_line(s));
+    }
+    if let Some(e) = v["services_error"].as_str() {
+        out += &format!("jobs.toml can't be read: {}\n", e.trim());
+    }
     if v["held_all"] == true {
         out += "The user holds the whole queue: nothing starts by itself until `job release all`.\n";
+    }
+    if let Some(ways) = v["stuck"]["ways"].as_array() {
+        out += "STUCK: every running job is paused and waits for room, so none will end by itself. \
+                The user decides which one to stop, in the Jobs view or with `job cancel <N>`.\n";
+        for w in ways {
+            out += &format!(
+                "  stopping {} frees {}; job {} can then grow to {}{}\n",
+                w["num"],
+                bytes(&w["frees"]),
+                w["other"],
+                bytes(&w["other_to"]),
+                if w["picked"] == true { " (what the queue would do)" } else { "" }
+            );
+        }
     }
     let me = v["me"].as_str();
     let shown = |j: &&Value| !mine || j["session"].as_str() == me;
@@ -721,7 +963,12 @@ fn asks(j: &Value) -> String {
 }
 
 fn line(j: &Value) -> String {
-    let state = if j["stopping"] == true { "stopping" } else { j["state"].as_str().unwrap_or("") };
+    let state = match (j["stopping"] == true, j["paused"]["by"].as_str()) {
+        (true, _) => "stopping",
+        (_, Some("user")) => "paused by the user",
+        (_, Some(_)) => "paused, waits for room",
+        _ => j["state"].as_str().unwrap_or(""),
+    };
     let mut s = format!("{} · {} · {state}", title(j), j["owner"].as_str().unwrap_or(""));
     match j["ran_for"].as_str() {
         Some(ran) => s += &format!(" for {ran} · holds {} of {}", bytes(&j["held_ram"]), asks(j)),
@@ -739,10 +986,72 @@ fn line(j: &Value) -> String {
         };
         s += &format!("`job keep {0}` or `job cancel {0}`\n", j["num"]);
     }
+    if j["client_gone"] == true {
+        s += &format!(
+            "    CLIENT GONE: {} prompt(s) it was to send never turned up. `job cancel {}` if nothing was sent\n",
+            j["prompts"]["unseen"], j["num"]
+        );
+    }
     if let Some(why) = j["why"].as_str() {
         s += &format!("    {why}\n");
     }
     s
+}
+
+/// `ComfyUI` at a glance: `comfyui: used by job 4 · holds 40 GB of RAM`.
+fn service_line(s: &Value) -> String {
+    let n = |k: &str| s[k].as_u64().unwrap_or(0);
+    let inside = format!("{} running, {} waiting in it", n("running"), n("waiting"));
+    let doing = if s["restarting"] == true {
+        "is being restarted".into()
+    } else if s["up"] == false {
+        format!("isn't running ({})", s["unit"].as_str().unwrap_or(""))
+    } else if let Some(job) = s["job"].as_i64() {
+        format!("used by job {job} ({inside})")
+    } else if let Some(problem) = s["problem"].as_str() {
+        format!("doesn't answer: {problem}")
+    } else if s["outside"] == true {
+        format!("in use from outside the queue ({inside})")
+    } else {
+        "free".into()
+    };
+    let mut out = format!("Service {}: {doing}", s["name"].as_str().unwrap_or(""));
+    if s["up"] == true {
+        out += &format!(", holds {} of RAM", bytes(&s["held_ram"]));
+        if n("held_vram") > 0 {
+            out += &format!(" and {} of GPU memory", bytes(&s["held_vram"]));
+        }
+    }
+    out + "."
+}
+
+fn services(client: &Client, args: &[String]) -> Outcome {
+    let f = Flags::parse(args, &[], &[])?;
+    let v = client.get("/services")?;
+    let all: Vec<&Value> = v["services"].as_array().into_iter().flatten().collect();
+    let wanted = |s: &&&Value| f.words.first().is_none_or(|w| s["name"] == w.as_str());
+    let mut out: String = all.iter().filter(wanted).map(|s| service_line(s) + "\n").collect();
+    if let Some(e) = v["error"].as_str() {
+        out += &format!("jobs.toml can't be read: {}\n", e.trim());
+    }
+    if out.is_empty() {
+        out = match f.words.first() {
+            Some(w) => return Err(Failure::new(1, format!("the queue knows no service `{w}`"))),
+            None => "No service is set up here (docs/setup.md, \"Services\").".into(),
+        };
+    }
+    Ok(out)
+}
+
+/// Prints nothing but the id: a script puts it into its request.
+fn prompt_id(client: &Client, args: &[String]) -> Outcome {
+    let n = match args.first() {
+        Some(w) => w.trim_start_matches('#').parse::<i64>().ok(),
+        None => std::env::var("ASM_JOB_ID").ok().and_then(|v| v.parse().ok()),
+    };
+    let n = n.ok_or_else(|| Failure::usage("this is for the command of a `job run --service` job"))?;
+    let v = client.post(&format!("/{n}/prompt-id"), json!({}))?;
+    Ok(v["prompt_id"].as_str().unwrap_or("").into())
 }
 
 fn job_text(j: &Value) -> String {
@@ -750,7 +1059,20 @@ fn job_text(j: &Value) -> String {
     let words: Vec<&str> = j["command"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     s += &format!("  command:   {}\n", words.join(" "));
     s += &format!("  directory: {}\n", j["cwd"].as_str().unwrap_or(""));
-    s += &format!("  killed at: {} of RAM\n", bytes(&j["ceiling"]));
+    match j["service"].as_str().filter(|_| j["maintenance"] != true) {
+        Some(service) => {
+            let p = &j["prompts"];
+            s += &format!("  service:   {service}");
+            if p.is_object() {
+                s += &format!(
+                    ", prompts: {} done, {} failed, {} in it, {} not seen yet",
+                    p["done"], p["failed"], p["there"], p["unseen"]
+                );
+            }
+            s += "\n";
+        }
+        None => s += &format!("  killed at: {} of RAM\n", bytes(&j["ceiling"])),
+    }
     if let Some(ms) = j["ttl_left_ms"].as_i64() {
         s += &format!(
             "  TTL:       {}, kept {} times\n",
@@ -801,9 +1123,11 @@ fn keep(client: &Client, args: &[String]) -> Outcome {
 
 fn cancel(client: &Client, args: &[String]) -> Outcome {
     let (n, f) = number(args, &[])?;
-    let now = f.on.iter().any(|x| x == "now");
-    let v = client.post(&format!("/{n}/cancel"), json!({ "now": now }))?;
-    Ok(if v["job"]["stopping"] == true {
+    let on = |name: &str| f.on.iter().any(|x| x == name);
+    let v = client.post(&format!("/{n}/cancel"), json!({ "now": on("now"), "requeue": on("requeue") }))?;
+    Ok(if on("requeue") {
+        format!("job {n} is asked to stop. It goes back in line and runs again; its `job run` stays.")
+    } else if v["job"]["stopping"] == true {
         format!("job {n} is being stopped. What it holds is free once its processes are gone.")
     } else {
         format!("job {n} is {}.", v["job"]["state"].as_str().unwrap_or("over"))
@@ -824,6 +1148,20 @@ fn arrange(client: &Client, cmd: &str, args: &[String]) -> Outcome {
     if let Some((path, done)) = whole {
         client.post(path, json!({}))?;
         return Ok(done.into());
+    }
+    if cmd == "extend" {
+        let (n, f) = number(args, &["ram", "vram"])?;
+        let (ram, vram) = (f.read("ram", parse_size)?, f.read("vram", parse_size)?);
+        if ram.is_none() && vram.is_none() {
+            return Err(Failure::usage("say how much more: job extend <N> --ram 4G"));
+        }
+        let v = client.post(&format!("/{n}/extend"), json!({ "ram": ram.unwrap_or(0), "vram": vram.unwrap_or(0) }))?;
+        let taken = v["job"]["from_reserve"].as_str();
+        return Ok(format!(
+            "job {n} has {} reserved now.{}",
+            asks(&v["job"]),
+            taken.map_or(String::new(), |t| format!(" That takes {t} of what is kept back."))
+        ));
     }
     // By hand: a priority may be negative.
     let word = |i: usize, what: &str| -> Result<i64, Failure> {
@@ -846,14 +1184,46 @@ fn arrange(client: &Client, cmd: &str, args: &[String]) -> Outcome {
         },
         "hold" => format!("job {n} is held back until `job release {n}`."),
         "release" => format!("job {n} is back in the line."),
+        "pause" => format!("job {n} is frozen until `job resume {n}`. It keeps what it holds."),
+        "resume" => format!("job {n} goes on."),
         "priority" => format!("job {n} has priority {}.", j["priority"]),
         _ => format!("job {n} is moved. `job list` shows the line."),
     })
 }
 
+/// Past runs of a job by its name, or by its command, in this directory.
+fn history(client: &Client, args: &[String]) -> Outcome {
+    let f = Flags::parse(args, &["name"], &[])?;
+    if f.get("name").is_none() && f.command.is_empty() {
+        return Err(Failure::usage("name the job: job history --name N, or job history -- <command>"));
+    }
+    let request = json!({ "name": f.get("name"), "command": f.command, "cwd": here() });
+    let v = client.post("/history", json!({ "request": request }))?;
+    let mut out = String::new();
+    for j in v["runs"].as_array().into_iter().flatten() {
+        out += &format!("  {} · {}\n", title(j), ending(j));
+    }
+    if out.is_empty() {
+        return Ok("No run of it is known in this directory.".into());
+    }
+    if v["ask"].is_object() {
+        let vram = v["ask"]["vram"].as_u64().filter(|&n| n > 0);
+        out += &format!(
+            "Ask for --ram {}{}\n",
+            bytes(&v["ask"]["ram"]).replace(' ', "").trim_end_matches('B'),
+            vram.map_or(String::new(), |n| format!(" --vram {}", size(n).replace(' ', "").trim_end_matches('B')))
+        );
+    }
+    Ok(out)
+}
+
 fn fit(client: &Client, args: &[String]) -> Outcome {
-    let f = Flags::parse(args, RUN_VALUES, &["detach"])?;
-    let v = client.post("/fit", json!({ "request": request(&f)? }))?;
+    let f = Flags::parse(args, RUN_VALUES, RUN_FLAGS)?;
+    let request = request(&f)?;
+    if request["ram"] == 0 {
+        return Err(Failure::usage("say what the job needs at its peak: --ram 13G"));
+    }
+    let v = client.post("/fit", json!({ "request": request }))?;
     let why = v["why"].as_str().unwrap_or("");
     Ok(match v["fit"].as_str() {
         Some("now") => "It would start now, if nothing else waits.".into(),
@@ -892,7 +1262,7 @@ mod tests {
         let f = Flags::parse(
             &args("--ram 13G --vram=6G --cpus 8 --ttl 6h --priority -1 --detach -- train --ram 5 -- x"),
             RUN_VALUES,
-            &["detach"],
+            RUN_FLAGS,
         )
         .unwrap();
         let r = request(&f).unwrap();
@@ -911,12 +1281,15 @@ mod tests {
     #[test]
     fn a_mistake_is_named() {
         for (a, says) in [
-            ("--vram 1G -- x", "--ram"),
+            ("--ram 1G --stop-by mail -- x", "stop-by"),
+            ("--ram 1G --resume-with y -- x", "--resumable"),
+            ("--ram 1G --stop-by signal --on-stop y -- x", "one way"),
             ("--ram 13 -- x", "--ram"),
+            ("--ram 1G --stop-by=x -- x", "stop-by"),
             ("--ram 1G --gpu both -- x", "both"),
             ("--ram 1G --cpus 0 -- x", "CPUs"),
         ] {
-            let f = Flags::parse(&args(a), RUN_VALUES, &["detach"]).unwrap();
+            let f = Flags::parse(&args(a), RUN_VALUES, RUN_FLAGS).unwrap();
             let e = request(&f).unwrap_err();
             assert!(e.code == 2 && e.message.contains(says), "{a}: {}", e.message);
         }

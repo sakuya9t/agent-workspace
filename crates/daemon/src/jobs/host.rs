@@ -5,6 +5,7 @@
 //! each job is a transient scope under that manager, whose files the user owns.
 
 use anyhow::Result;
+use serde_json::Value;
 
 use super::admit::GpuNow;
 
@@ -27,12 +28,23 @@ pub struct Group {
     pub cpu_us: u64,
     /// Processes the kernel killed for want of memory.
     pub oom_kills: u64,
+    pub frozen: bool,
+}
+
+/// A service that runs under the user's systemd manager.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Unit {
+    pub cgroup: String,
+    /// New at every start.
+    pub run: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct GpuUse {
     pub pid: u32,
     pub bytes: u64,
+    /// The GPU it is on.
+    pub gpu: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -60,7 +72,10 @@ pub trait Host: Send + Sync {
     fn process(&self, pid: u32) -> Option<ProcInfo>;
     fn terminate(&self, pids: &[u32]);
     fn kill_group(&self, cgroup: &str);
-    fn set_ceiling(&self, unit: &str, bytes: u64) -> Result<()>;
+    /// Past `high` the kernel slows the job down, at `max` it kills it.
+    fn set_limits(&self, unit: &str, high: u64, max: u64) -> Result<()>;
+    /// Stop every process of a job where it is, or let them go on.
+    fn freeze(&self, cgroup: &str, on: bool) -> Result<()>;
     /// Whether systemd says the scope was ended by the kernel for want of
     /// memory. Also clears the failed scope away.
     fn ended_by_oom(&self, unit: &str) -> bool;
@@ -68,6 +83,12 @@ pub trait Host: Send + Sync {
     /// while systemd makes the scope, it stays: as failed, or as running with
     /// no process in it, for good.
     fn drop_scope(&self, unit: &str);
+    /// `None`: it doesn't run.
+    fn unit(&self, name: &str) -> Result<Option<Unit>>;
+    /// Returns once it has started again.
+    fn restart_unit(&self, name: &str) -> Result<()>;
+    /// The status and the body of the answer.
+    fn http(&self, method: &str, url: &str, body: Option<&Value>) -> Result<(u16, Vec<u8>)>;
 }
 
 #[cfg(target_os = "linux")]
@@ -94,7 +115,13 @@ mod linux {
     pub struct LinuxHost {
         uid: u32,
         nvidia: bool,
+        web: ureq::Agent,
     }
+
+    /// A service answers from this machine, or is stuck.
+    const ANSWER: Duration = Duration::from_secs(4);
+    /// Its queue lists whole workflows.
+    const MOST_BODY: u64 = 64 << 20;
 
     impl LinuxHost {
         /// Refused where the queue couldn't hold a job to its size.
@@ -106,7 +133,8 @@ mod linux {
             run("systemctl", &["--version"], Duration::from_secs(5))
                 .context("this host has no systemd")?;
             let nvidia = run("nvidia-smi", &["-L"], Duration::from_secs(10)).is_ok();
-            Ok(LinuxHost { uid, nvidia })
+            let web = ureq::AgentBuilder::new().timeout(ANSWER).build();
+            Ok(LinuxHost { uid, nvidia, web })
         }
     }
 
@@ -147,7 +175,7 @@ mod linux {
                 return Vec::new();
             }
             let args = [
-                "--query-compute-apps=pid,used_memory",
+                "--query-compute-apps=pid,used_memory,gpu_uuid",
                 "--format=csv,noheader,nounits",
             ];
             run("nvidia-smi", &args, Duration::from_secs(10))
@@ -183,7 +211,7 @@ mod linux {
         }
 
         fn group(&self, cgroup: &str) -> Option<Group> {
-            let dir = group_dir(cgroup)?;
+            let dir = any_dir(cgroup)?;
             let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap_or_default();
             let mut pids = Vec::new();
             collect_pids(&dir, 0, &mut pids);
@@ -199,6 +227,7 @@ mod linux {
                 held: current.saturating_sub(cache),
                 cpu_us: field(&read("cpu.stat"), "usage_usec").unwrap_or(0),
                 oom_kills: field(&read("memory.events"), "oom_kill").unwrap_or(0),
+                frozen: read("cgroup.freeze").trim() == "1",
             })
         }
 
@@ -250,11 +279,17 @@ mod linux {
             }
         }
 
-        fn set_ceiling(&self, unit: &str, bytes: u64) -> Result<()> {
+        fn set_limits(&self, unit: &str, high: u64, max: u64) -> Result<()> {
             let scope = format!("{unit}.scope");
-            let max = format!("MemoryMax={bytes}");
-            let args = ["--user", "set-property", "--runtime", &scope, &max];
+            let (high, max) = (format!("MemoryHigh={high}"), format!("MemoryMax={max}"));
+            let args = ["--user", "set-property", "--runtime", &scope, &high, &max];
             run("systemctl", &args, Duration::from_secs(5)).map(|_| ())
+        }
+
+        fn freeze(&self, cgroup: &str, on: bool) -> Result<()> {
+            let dir = group_dir(cgroup).ok_or_else(|| anyhow!("{cgroup} isn't a job's"))?;
+            std::fs::write(dir.join("cgroup.freeze"), if on { "1" } else { "0" })
+                .with_context(|| format!("freezing or thawing {cgroup}"))
         }
 
         fn drop_scope(&self, unit: &str) {
@@ -266,6 +301,30 @@ mod linux {
             ] {
                 let _ = run("systemctl", args, Duration::from_secs(5));
             }
+        }
+
+        fn unit(&self, name: &str) -> Result<Option<Unit>> {
+            let args = ["--user", "show", name, "-p", "ActiveState,InvocationID,ControlGroup"];
+            run("systemctl", &args, Duration::from_secs(5)).map(|out| parse_unit(&out))
+        }
+
+        fn restart_unit(&self, name: &str) -> Result<()> {
+            run("systemctl", &["--user", "restart", name], Duration::from_secs(120)).map(|_| ())
+        }
+
+        fn http(&self, method: &str, url: &str, body: Option<&Value>) -> Result<(u16, Vec<u8>)> {
+            let req = self.web.request(method, url);
+            let res = match body {
+                Some(body) => req.send_json(body),
+                None => req.call(),
+            };
+            let res = match res {
+                Ok(res) | Err(ureq::Error::Status(_, res)) => res,
+                Err(e) => bail!("{e}"),
+            };
+            let (status, mut out) = (res.status(), Vec::new());
+            res.into_reader().take(MOST_BODY).read_to_end(&mut out)?;
+            Ok((status, out))
         }
 
         fn ended_by_oom(&self, unit: &str) -> bool {
@@ -286,12 +345,26 @@ mod linux {
 
     /// The directory of one of our own job cgroups. The path comes from the
     /// journal and from `/proc`; anything else is refused, since what is found
-    /// here may be killed.
+    /// here may be killed or frozen.
     fn group_dir(cgroup: &str) -> Option<PathBuf> {
         let name = cgroup.rsplit('/').next()?;
         let ours = name.starts_with("asm-job-") && name.ends_with(".scope");
-        (ours && cgroup.starts_with('/') && !cgroup.contains(".."))
+        any_dir(cgroup).filter(|_| ours)
+    }
+
+    /// Any cgroup's, to read.
+    fn any_dir(cgroup: &str) -> Option<PathBuf> {
+        (cgroup.len() > 1 && cgroup.starts_with('/') && !cgroup.contains(".."))
             .then(|| PathBuf::from(format!("{CGROUPS}{cgroup}")))
+    }
+
+    fn parse_unit(out: &str) -> Option<Unit> {
+        let get = |k: &str| out.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('=')).unwrap_or("");
+        // Not while it starts or stops.
+        (get("ActiveState") == "active" && !get("ControlGroup").is_empty()).then(|| Unit {
+            cgroup: get("ControlGroup").into(),
+            run: get("InvocationID").into(),
+        })
     }
 
     fn collect_pids(dir: &Path, depth: usize, out: &mut Vec<u32>) {
@@ -370,10 +443,12 @@ mod linux {
     }
 
     fn parse_gpu_use(line: &str) -> Option<GpuUse> {
-        let (pid, used) = line.split_once(',')?;
+        let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+        let [pid, used, gpu] = parts[..] else { return None };
         Some(GpuUse {
-            pid: pid.trim().parse().ok()?,
-            bytes: used.trim().parse::<u64>().ok()? << 20,
+            pid: pid.parse().ok()?,
+            bytes: used.parse::<u64>().ok()? << 20,
+            gpu: gpu.into(),
         })
     }
 
@@ -412,13 +487,18 @@ mod linux {
             let g = parse_gpu("GPU-1, NVIDIA GeForce RTX 3060, 12288, 9000").unwrap();
             assert_eq!((g.uuid.as_str(), g.total, g.free), ("GPU-1", 12 << 30, 9000 << 20));
             assert_eq!(
-                parse_gpu_use("77, 512"),
+                parse_gpu_use("77, 512, GPU-1"),
                 Some(GpuUse {
                     pid: 77,
-                    bytes: 512 << 20
+                    bytes: 512 << 20,
+                    gpu: "GPU-1".into()
                 })
             );
-            assert_eq!(parse_gpu_use("77, [N/A]"), None);
+            assert_eq!(parse_gpu_use("77, [N/A], GPU-1"), None);
+            let u = parse_unit("ControlGroup=/a/x.service\nInvocationID=i1\nActiveState=active\n").unwrap();
+            assert_eq!((u.cgroup.as_str(), u.run.as_str()), ("/a/x.service", "i1"));
+            assert_eq!(parse_unit("ControlGroup=/a/x.service\nInvocationID=i1\nActiveState=activating\n"), None);
+            assert_eq!(parse_unit("ControlGroup=\nInvocationID=\nActiveState=inactive\n"), None);
             assert_eq!(field("file 5\nfile_mapped 7\n", "file"), Some(5));
         }
 
@@ -441,6 +521,7 @@ mod linux {
             let h = LinuxHost {
                 uid: 0,
                 nvidia: false,
+                web: ureq::Agent::new(),
             };
             let me = std::process::id();
             assert!(h.started(me).is_some());

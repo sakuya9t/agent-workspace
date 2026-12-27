@@ -14,12 +14,9 @@ import os from "node:os";
 import { join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { createSandbox, checker, sleep, DAEMON_BIN } from "./lib/testenv.mjs";
+import { jobsView, needSystemd, until } from "./lib/jobs.mjs";
 
-const systemd = spawnSync("systemd-run", ["--user", "--scope", "--quiet", "true"], { stdio: "ignore" });
-if (systemd.status !== 0) {
-  console.log("SKIP  no user systemd manager here, and the job queue needs one");
-  process.exit(0);
-}
+needSystemd();
 const shots = process.argv[2];
 const CPUS = os.cpus().length - 1;
 
@@ -41,15 +38,6 @@ function run(name, flags, command) {
   return r;
 }
 
-/** Until `f` gives something. Its last value otherwise. */
-async function until(f, ms = 8000) {
-  const end = Date.now() + ms;
-  for (;;) {
-    const v = await f();
-    if (v || Date.now() > end) return v;
-    await sleep(100);
-  }
-}
 const queue = () => sb.api("/api/jobs");
 const jobNamed = async (name) => {
   const q = await queue();
@@ -76,24 +64,7 @@ async function main() {
     fs.mkdirSync(shots, { recursive: true });
     fs.writeFileSync(join(shots, `${name}.png`), Buffer.from(data, "base64"));
   };
-  // What the page shows, and clicks on it. `card`: the job's box, by name.
-  await evalJs(`window.J = {
-    all: () => [...document.querySelectorAll('.jobs-modal .jobs-job')],
-    card: (n) => J.all().find((e) => e.querySelector('.jobs-title').innerText.split(' ')[1] === n),
-    line: () => [...document.querySelectorAll('.jobs-line .jobs-title')].map((e) => e.innerText.split(' ')[1]).join(),
-    button: (at, label) => [...(at?.querySelectorAll('button') ?? [])].find((b) => (b.getAttribute('aria-label') ?? b.innerText.trim()) === label && !b.disabled),
-    text: () => document.querySelector('.jobs-modal')?.innerText ?? '',
-  }, 1`);
-  const click = async (at, label) => {
-    const b = `J.button(${at}, ${JSON.stringify(label)})`;
-    const there = await waitFor(`!!${b}`);
-    if (there) await evalJs(`${b}.click(), 1`);
-    else check(`there is a "${label}" to click`, false, await evalJs("J.text().slice(0, 400)"));
-  };
-  const card = (n) => `J.card(${JSON.stringify(n)})`;
-  const MODAL = "document.querySelector('.jobs-modal')";
-  const says = (n, text) => waitFor(`${card(n)}?.innerText.includes(${JSON.stringify(text)})`);
-  const order = (want) => waitFor(`J.line() === ${JSON.stringify(want)}`);
+  const { MODAL, card, panel, says, order, click } = await jobsView(page, check);
 
   // ---- the button ----
   check("a host with a queue has a Jobs button", await waitFor("!!document.querySelector('.jobs-btn')"));
@@ -154,7 +125,6 @@ async function main() {
   check("Hold all says so", await waitFor("/You hold the whole queue/.test(J.text())"));
 
   // ---- start now, and stop ----
-  const panel = (n) => `${card(n)}?.querySelector('.jobs-panel')`;
   await click(card("a"), "Start now");
   check("Start now says what is short when it can't", await says("a", "not even into the reserve: it is short of 1 CPU"));
   check("…and offers no way to do it anyway", await evalJs(`!J.button(${panel("a")}, 'Start now')`));
@@ -224,6 +194,8 @@ async function main() {
   check("…where the job says who stopped it", await waitFor("/the user/.test(document.querySelector('.terminal-host')?.innerText ?? '')"));
   await evalJs("document.querySelector('.jobs-btn').click(), 1");
   await waitFor(`!!${MODAL}`);
+  await Promise.all(Array.from({ length: 12 }, (_, i) => run(`quick-${i}`, [], ["true"]).done));
+  check("only the last 10 ended jobs are listed", await waitFor(`(() => { const e = document.querySelectorAll('.jobs-modal .jobs-job.ended'); return e.length === 10 && [...e].every((x) => x.innerText.includes('quick-')); })()`), await evalJs("document.querySelectorAll('.jobs-modal .jobs-job.ended').length"));
   await S("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
   check("Escape closes the view", await waitFor(`!${MODAL}`));
 

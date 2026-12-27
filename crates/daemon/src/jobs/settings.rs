@@ -14,8 +14,25 @@ pub struct Settings {
     pub review_wait_ms: i64,
     pub stop_on_no_answer: bool,
     pub stop_grace_ms: i64,
+    /// The most a job may ask for.
+    pub stop_grace_max_ms: i64,
+    /// The ceiling of the helper that runs a job's `--on-stop` command.
+    pub on_stop_ram: u64,
+    pub on_stuck: OnStuck,
+    /// How long the user has to choose when every job waits for room.
+    pub stuck_wait_ms: i64,
+    /// Free RAM that isn't lent to a job to save with.
+    pub floor: u64,
     /// How long a grant holds before the job's first process shows it.
     pub grant_ms: i64,
+}
+
+/// Every running job waits for room, and none is left to end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnStuck {
+    Ask,
+    Stop,
+    AskThenStop,
 }
 
 const MIN: i64 = 60_000;
@@ -37,6 +54,11 @@ impl Default for Settings {
             review_wait_ms: 30 * MIN,
             stop_on_no_answer: false,
             stop_grace_ms: 2 * MIN,
+            stop_grace_max_ms: 10 * MIN,
+            on_stop_ram: 256 << 20,
+            on_stuck: OnStuck::AskThenStop,
+            stuck_wait_ms: 10 * MIN,
+            floor: 3 << 30,
             grant_ms: MIN / 2,
         }
     }
@@ -63,6 +85,8 @@ impl Settings {
         };
         size("RESERVE_RAM", &mut s.limits.reserve_ram)?;
         size("RESERVE_VRAM", &mut s.limits.reserve_vram)?;
+        size("ON_STOP_RAM", &mut s.on_stop_ram)?;
+        size("FLOOR", &mut s.floor)?;
         let time = |name: &str, to: &mut i64| match value(name) {
             Some((key, v)) => parse_duration(&v).map(|n| *to = n).map_err(|e| format!("{key}: {e}")),
             None => Ok(()),
@@ -74,6 +98,8 @@ impl Settings {
         time("IDLE_REVIEW", &mut s.idle_review_ms)?;
         time("REVIEW_WAIT", &mut s.review_wait_ms)?;
         time("STOP_GRACE", &mut s.stop_grace_ms)?;
+        time("STOP_GRACE_MAX", &mut s.stop_grace_max_ms)?;
+        time("STUCK_WAIT", &mut s.stuck_wait_ms)?;
         if let Some((key, v)) = value("RESERVE_CPUS") {
             s.limits.reserve_cpus = v.trim().parse().map_err(|_| format!("{key}: `{v}` isn't a number"))?;
         }
@@ -92,11 +118,24 @@ impl Settings {
                 _ => return Err(format!("{key}: `{v}` is neither ask-user nor stop")),
             };
         }
+        if let Some((key, v)) = value("ON_STUCK") {
+            s.on_stuck = match v.trim() {
+                "ask" => OnStuck::Ask,
+                "stop" => OnStuck::Stop,
+                "ask-then-stop" => OnStuck::AskThenStop,
+                _ => return Err(format!("{key}: `{v}` is none of ask, stop and ask-then-stop")),
+            };
+        }
         if s.ttl_min_ms > s.ttl_max_ms {
             return Err("ASM_JOBS_TTL_MIN is above ASM_JOBS_TTL_MAX".into());
         }
         s.ttl_ms = s.ttl(None);
         Ok(s)
+    }
+
+    /// The time a job gets to save when it is asked to stop.
+    pub fn grace(&self, asked: Option<i64>) -> i64 {
+        asked.map_or(self.stop_grace_ms, |ms| ms.min(self.stop_grace_max_ms))
     }
 
     /// The TTL a job gets: what it asks for, within bounds.
@@ -130,7 +169,7 @@ mod tests {
 
     #[test]
     fn a_bad_value_is_refused_by_name() {
-        for (k, v) in [("TTL", "soon"), ("RESERVE_RAM", "8"), ("GPU_SHARED_MAX", "0"), ("ON_NO_ANSWER", "x")] {
+        for (k, v) in [("TTL", "soon"), ("RESERVE_RAM", "8"), ("GPU_SHARED_MAX", "0"), ("ON_NO_ANSWER", "x"), ("ON_STUCK", "x")] {
             let key = format!("ASM_JOBS_{k}");
             let e = Settings::read(|q| (q == key).then(|| v.to_string())).unwrap_err();
             assert!(e.contains(&key), "{e}");

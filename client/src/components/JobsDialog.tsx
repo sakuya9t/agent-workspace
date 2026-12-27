@@ -1,7 +1,7 @@
 import { DragEvent, ReactNode, useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import { api, HostJob, HostJobs, JobGpu } from "../api";
+import { api, HostJob, HostJobs, JobGpu, JobService, JobWay } from "../api";
 import { DaemonConn, daemonLabel, Target, targetOf, useConnStore } from "../connectionStore";
 import { formatSize } from "../format";
 import { relTime } from "../i18n/time";
@@ -26,14 +26,15 @@ const RESTART_MANAGER = "sudo systemctl start user@$(id -u).service";
 const SIGN = { up: "↑", down: "↓", front: "⤒", less: "−", more: "+", grip: "⠿" };
 
 /** A panel opened under one job, before something that can't be taken back. */
-type Panel = "start" | "stop" | "keep";
+type Panel = "start" | "stop" | "keep" | "extend" | "way";
 interface Ctx {
   target: Target;
   data: HostJobs;
   busy: boolean;
   act: (run: () => Promise<unknown>) => void;
-  panel: { num: number; kind: Panel } | null;
-  open: (num: number, kind: Panel) => void;
+  /** Whose: a job by its number, a service by its name. */
+  panel: { num: number | string; kind: Panel } | null;
+  open: (num: number | string, kind: Panel) => void;
   close: () => void;
   /** Opens the owning session, when this page can show it. */
   sessionOf: (j: HostJob) => (() => void) | null;
@@ -130,6 +131,7 @@ function Queue({ c }: { c: Ctx }) {
     <>
       <Gauges d={data} />
       <NeedsYou c={c} />
+      <Services c={c} />
       {data.manager.up && !data.manager.protected && (
         <div className="dim jobs-note">{t("jobs.unprotected")}</div>
       )}
@@ -320,8 +322,30 @@ function NeedsYou({ c }: { c: Ctx }) {
             </div>
           );
         }
+        if (n.kind === "stuck") return <StuckJobs key="stuck" c={c} />;
         const j = jobs.find((x) => x.num === n.num);
         if (!j) return null;
+        const service = j.service ?? "";
+        if (n.kind === "allow") {
+          return <div key={`a${j.num}`}>{t("jobs.allow", { job: title(j), service })}</div>;
+        }
+        if (n.kind === "client") {
+          // The other question is about the same thing.
+          if (needs.some((x) => x.kind === "review" && x.num === j.num)) return null;
+          return (
+            <div key={`c${j.num}`}>
+              <div>
+                {t("jobs.clientGone", { job: title(j), service, count: j.prompts?.unseen ?? 0 })}
+              </div>
+              <div className="jobs-actions">
+                <button className="btn tiny danger" disabled={c.busy} onClick={() => c.open(j.num, "stop")}>
+                  {t("jobs.stop")}
+                </button>
+              </div>
+              <JobPanel j={j} c={c} />
+            </div>
+          );
+        }
         if (n.kind === "outside") {
           return <div key={`o${j.num}`}>{t("jobs.outside", { job: title(j) })}</div>;
         }
@@ -342,6 +366,171 @@ function NeedsYou({ c }: { c: Ctx }) {
         );
       })}
     </section>
+  );
+}
+
+/**
+ * Every running job waits for memory that another one holds. What each choice
+ * does was worked out by the daemon, and it holds for this stuck state only.
+ */
+function StuckJobs({ c }: { c: Ctx }) {
+  const { t } = useTranslation();
+  const { stuck, jobs } = c.data;
+  if (!stuck) return null;
+  return (
+    <div className="jobs-stuck">
+      <div>
+        {t("jobs.stuck")}{" "}
+        {stuck.acts_in_ms != null && t("jobs.stuckActs", { time: span(stuck.acts_in_ms) })}
+      </div>
+      {stuck.ways.map((w) => {
+        const j = jobs.find((x) => x.num === w.num);
+        const other = jobs.find((x) => x.num === w.other);
+        return j && other && <WayOut key={w.num} w={w} j={j} other={other} n={stuck.n} c={c} />;
+      })}
+    </div>
+  );
+}
+
+function WayOut(p: { w: JobWay; j: HostJob; other: HostJob; n: number; c: Ctx }) {
+  const { t } = useTranslation();
+  const { w, j, other, n, c } = p;
+  const cost = t(j.resumable ? "jobs.costResumes" : j.rerun ? "jobs.costReruns" : "jobs.costLost", {
+    time: j.ran_for,
+  });
+  return (
+    <div className="jobs-job" data-way={j.num}>
+      <JobHead j={j} c={c}>
+        {t("jobs.runningFor", { time: j.ran_for })}
+      </JobHead>
+      <div className="dim">
+        {t("jobs.heldAndAsked", { held: formatSize(j.held_ram ?? 0), asked: formatSize(j.ram) })}
+        {w.picked && ` · ${t("jobs.picked")}`}
+      </div>
+      {c.panel?.num === j.num && c.panel.kind === "way" ? (
+        <div className="jobs-panel">
+          <div>
+            {t(w.other_to > (other.held_ram ?? 0) ? "jobs.stopFrees" : "jobs.stopFreesTooLittle", {
+              size: formatSize(w.frees),
+              other: title(other),
+              to: formatSize(w.other_to),
+            })}{" "}
+            {cost}
+          </div>
+          <div className="jobs-actions">
+            <button
+              className="btn tiny danger"
+              disabled={c.busy}
+              onClick={() => c.act(() => api.resolveStuckJobs(c.target, n, j.num))}
+            >
+              {t("jobs.stop")}
+            </button>
+            <Back c={c} />
+          </div>
+        </div>
+      ) : (
+        <div className="jobs-actions">
+          <button className="btn tiny danger" disabled={c.busy} onClick={() => c.open(j.num, "way")}>
+            {t("jobs.stopThis", { size: formatSize(w.frees) })}
+          </button>
+          {w.reserve != null && (
+            <button
+              className="btn tiny"
+              disabled={c.busy}
+              title={t("jobs.giveReserveTitle")}
+              onClick={() => c.act(() => api.extendJob(c.target, j.num, { ram: w.reserve!, stuck: n }))}
+            >
+              {t("jobs.giveReserve", { size: formatSize(w.reserve) })}
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---------- shared services ----------
+
+function Services({ c }: { c: Ctx }) {
+  const { t } = useTranslation();
+  const { services, services_error } = c.data;
+  if (!services.length && !services_error) return null;
+  return (
+    <Section title={t("jobs.services")}>
+      {services_error && <div className="error">{t("jobs.servicesError", { error: services_error })}</div>}
+      {services.map((s) => (
+        <Service key={s.name} s={s} c={c} />
+      ))}
+    </Section>
+  );
+}
+
+const FREE_LEAST = 1 << 30;
+
+function Service({ s, c }: { s: JobService; c: Ctx }) {
+  const { t } = useTranslation();
+  const inside = t("jobs.inService", { running: s.running, waiting: s.waiting });
+  const holder = c.data.jobs.find((j) => j.num === s.job);
+  const busy = s.job != null || s.outside;
+  const doing = s.restarting
+    ? t("jobs.serviceRestarting")
+    : !s.up
+      ? t("jobs.serviceDown", { unit: s.unit })
+      : holder
+        ? t("jobs.serviceJob", { job: title(holder), inside })
+        : s.problem
+          ? t("jobs.serviceSilent", { problem: s.problem })
+          : s.outside
+            ? t("jobs.serviceOutside", { inside })
+            : t("jobs.serviceFree");
+  const holds = [`${formatSize(s.held_ram)} ${t("jobs.ram")}`];
+  if (s.held_vram) holds.push(`${formatSize(s.held_vram)} ${t("jobs.gpuMemory")}`);
+  return (
+    <div className="jobs-job" data-service={s.name}>
+      <div className="jobs-head">
+        <span className="jobs-title">{s.name}</span>
+        <span className="dim">{doing}</span>
+      </div>
+      {s.up && (
+        <div className="jobs-foot">
+          <span className="dim">{t("jobs.serviceHolds", { what: holds.join(", ") })}</span>
+          <div className="jobs-actions">
+            {!busy && !s.restarting && s.held_ram + s.held_vram >= FREE_LEAST && (
+              <button
+                className="btn tiny"
+                disabled={c.busy}
+                title={t("jobs.freeServiceTitle")}
+                onClick={() => c.act(() => api.freeJobService(c.target, s.name))}
+              >
+                {t("jobs.freeService")}
+              </button>
+            )}
+            <button
+              className="btn tiny danger"
+              disabled={c.busy || s.restarting}
+              onClick={() => c.open(s.name, "stop")}
+            >
+              {t("jobs.restart")}
+            </button>
+          </div>
+        </div>
+      )}
+      {c.panel?.num === s.name && (
+        <div className="jobs-panel">
+          <div>{busy ? t("jobs.restartBusy", { inside }) : t("jobs.restartIdle")}</div>
+          <div className="jobs-actions">
+            <button
+              className="btn tiny danger"
+              disabled={c.busy}
+              onClick={() => c.act(() => api.restartJobService(c.target, s.name, busy))}
+            >
+              {t(busy ? "jobs.restartAnyway" : "jobs.restart")}
+            </button>
+            <Back c={c} />
+          </div>
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -377,20 +566,40 @@ function RunningJob({ j, c }: { j: HostJob; c: Ctx }) {
   const { t } = useTranslation();
   const starting = j.state === "starting";
   // Then its buttons are under "Needs you".
-  const asked = c.data.needs.some((n) => n.kind === "review" && n.num === j.num);
+  const asked = c.data.needs.some((n) => (n.kind === "review" || n.kind === "client") && n.num === j.num);
+  const steady = !starting && !j.stopping;
+  const inService = !!j.service && !j.maintenance;
+  const byUser = j.paused?.by === "user";
   return (
     <div className="jobs-job" data-job={j.num}>
       <JobHead j={j} c={c}>
         {j.stopping
-          ? t("jobs.stopping")
+          ? t(j.stop?.again ? "jobs.stoppingAgain" : "jobs.stopping")
           : starting
             ? t("jobs.starting")
             : t("jobs.runningFor", { time: j.ran_for })}
       </JobHead>
       {j.why && <div className="dim">{j.why}</div>}
-      <Uses what={t("jobs.ram")} held={j.held_ram ?? 0} asked={j.ram} most={j.ceiling} />
+      {j.paused && !j.stopping && (
+        <div className="jobs-paused">
+          {t(byUser ? "jobs.pausedByYou" : "jobs.pausedForRoom", { time: j.paused.for })}
+        </div>
+      )}
+      <Uses
+        what={t("jobs.ram")}
+        held={j.held_ram ?? 0}
+        asked={j.ram}
+        most={j.ceiling}
+        service={inService ? j.service : null}
+      />
       {(j.vram > 0 || j.exclusive) && (
-        <Uses what={t("jobs.gpuMemory")} held={j.held_vram ?? 0} asked={j.vram} most={j.vram} />
+        <Uses
+          what={t("jobs.gpuMemory")}
+          held={j.held_vram ?? 0}
+          asked={j.vram}
+          most={j.vram}
+          service={inService ? j.service : null}
+        />
       )}
       <div className="jobs-foot">
         <span className="dim">
@@ -400,10 +609,30 @@ function RunningJob({ j, c }: { j: HostJob; c: Ctx }) {
             ? ` · ${t(j.review.for_user ? "jobs.reviewUnanswered" : "jobs.reviewOpen")}`
             : j.ttl_left_ms != null && ` · ${t(j.session ? "jobs.askedIn" : "jobs.youAskedIn", { time: span(j.ttl_left_ms) })}`}
           {j.kept > 0 && ` · ${t("jobs.kept", { count: j.kept })}`}
+          <History j={j} />
+          {j.prompts &&
+            ` · ${t("jobs.prompts", { service: j.service, done: j.prompts.done, there: j.prompts.there })}`}
+          {!!j.prompts?.failed && ` · ${t("jobs.promptsFailed", { count: j.prompts.failed })}`}
+          {j.service && j.maintenance && ` · ${t("jobs.maintains", { service: j.service })}`}
         </span>
         {!asked && (
           <div className="jobs-actions">
-            {!starting && !j.stopping && (
+            {steady && !inService && (byUser || !j.paused) && (
+              <button
+                className="btn tiny"
+                disabled={c.busy}
+                title={t(byUser ? "jobs.resumeTitle" : "jobs.pauseTitle")}
+                onClick={() => c.act(() => api.pauseJob(c.target, j.num, !byUser))}
+              >
+                {t(byUser ? "jobs.resume" : "jobs.pause")}
+              </button>
+            )}
+            {steady && (
+              <button className="btn tiny" disabled={c.busy} onClick={() => c.open(j.num, "extend")}>
+                {t("jobs.extend")}
+              </button>
+            )}
+            {steady && (
               <button className="btn tiny" disabled={c.busy} onClick={() => c.open(j.num, "keep")}>
                 {t("jobs.keep")}
               </button>
@@ -419,13 +648,32 @@ function RunningJob({ j, c }: { j: HostJob; c: Ctx }) {
   );
 }
 
-/** What a job holds, against what it reserved (the mark) and may reach. */
-function Uses(p: { what: string; held: number; asked: number; most: number }) {
+/** What a job went through before: other starts, and what it saved. */
+function History({ j }: { j: HostJob }) {
+  const { t } = useTranslation();
+  // The one it is in, or waits for.
+  const start = j.attempt + (j.state === "queued" ? 1 : 0);
+  return (
+    <>
+      {start > 1 && ` · ${t("jobs.attempt", { n: start })}`}
+      {j.saved_ago_ms != null && ` · ${t("jobs.saved", { time: span(j.saved_ago_ms) })}`}
+    </>
+  );
+}
+
+/**
+ * What a job holds, against what it reserved (the mark) and may reach. With a
+ * `service`, all of it is held there and nothing is killed for it.
+ */
+function Uses(p: { what: string; held: number; asked: number; most: number; service: string | null }) {
   const { t } = useTranslation();
   const pct = (n: number) => `${Math.min(100, (n / (p.most || 1)) * 100)}%`;
   const text = t("jobs.holds", { held: formatSize(p.held), asked: formatSize(p.asked), what: p.what });
+  const hint = p.service
+    ? t("jobs.heldByService", { service: p.service })
+    : t("jobs.killedPast", { size: formatSize(p.most) });
   return (
-    <div className="jobs-uses" title={t("jobs.killedPast", { size: formatSize(p.most) })}>
+    <div className="jobs-uses" title={hint}>
       <div className="jobs-uses-bar" aria-hidden="true">
         <span style={{ width: pct(p.held) }} />
         {p.most > p.asked && <i style={{ left: pct(p.asked) }} />}
@@ -517,7 +765,9 @@ function WaitingJob(p: {
       {j.why && <div className="dim">{j.why}</div>}
       <div className="dim">
         {t("jobs.asks", { what: asks.join(", ") })}
+        {j.service && ` · ${t(j.maintenance ? "jobs.maintains" : "jobs.uses", { service: j.service })}`}
         {j.placed && ` · ${t("jobs.placed")}`}
+        <History j={j} />
       </div>
       {j.waits && <div className="jobs-waits">{t("jobs.waitsFor", { place, why: j.waits.text })}</div>}
       <div className="jobs-foot">
@@ -569,7 +819,7 @@ function WaitingJob(p: {
 
 function EndedJob({ j, c }: { j: HostJob; c: Ctx }) {
   const { t } = useTranslation();
-  const state = j.state as "done" | "failed" | "cancelled" | "killed";
+  const state = j.state as "done" | "failed" | "cancelled" | "killed" | "stopped";
   return (
     <div className="jobs-job ended" data-job={j.num}>
       <JobHead j={j} c={c}>
@@ -591,6 +841,9 @@ function JobPanel({ j, c }: { j: HostJob; c: Ctx }) {
   if (c.panel?.num !== j.num) return null;
   if (c.panel.kind === "start") return <StartPanel j={j} c={c} />;
   if (c.panel.kind === "keep") return <KeepPanel j={j} c={c} />;
+  if (c.panel.kind === "extend") return <ExtendPanel j={j} c={c} />;
+  // Shown where the choice is, among the jobs that all wait.
+  if (c.panel.kind === "way") return null;
   return <StopPanel j={j} c={c} />;
 }
 
@@ -644,13 +897,26 @@ function StartPanel({ j, c }: { j: HostJob; c: Ctx }) {
 function StopPanel({ j, c }: { j: HostJob; c: Ctx }) {
   const { t } = useTranslation();
   const runs = j.state === "running";
-  const stop = (now: boolean) => c.act(() => api.cancelJob(c.target, j.num, now));
+  const stop = (how: { now?: boolean; requeue?: boolean }) =>
+    c.act(() => api.cancelJob(c.target, j.num, how));
+  // Once the command has ended, there is nothing left to run again.
+  const again = runs && !j.stopping && j.main_exited_at == null;
   return (
     <div className="jobs-panel">
-      <div>{runs ? t("jobs.stopAsk", { time: j.ran_for }) : t("jobs.cancelAsk")}</div>
+      <div>
+        {!runs ? t("jobs.cancelAsk") : t(j.saves ? "jobs.stopAskSaves" : "jobs.stopAsk", { time: j.ran_for })}
+      </div>
+      {again && (
+        <div className="dim">{t(j.resumable ? "jobs.stopAgainResumes" : "jobs.stopAgainStartsOver")}</div>
+      )}
       <div className="jobs-actions">
+        {again && (
+          <button className="btn tiny" disabled={c.busy} onClick={() => stop({ requeue: true })}>
+            {t("jobs.stopAgain")}
+          </button>
+        )}
         {!j.stopping && (
-          <button className="btn tiny danger" disabled={c.busy} onClick={() => stop(false)}>
+          <button className="btn tiny danger" disabled={c.busy} onClick={() => stop({})}>
             {t(runs ? "jobs.stop" : "jobs.takeOut")}
           </button>
         )}
@@ -659,7 +925,7 @@ function StopPanel({ j, c }: { j: HostJob; c: Ctx }) {
             className="btn tiny danger"
             disabled={c.busy}
             title={t("jobs.stopNowTitle")}
-            onClick={() => stop(true)}
+            onClick={() => stop({ now: true })}
           >
             {t("jobs.stopNow")}
           </button>
@@ -718,6 +984,44 @@ function KeepPanel({ j, c }: { j: HostJob; c: Ctx }) {
       <div className="jobs-actions">
         <button className="btn tiny primary" type="submit" disabled={c.busy || bad}>
           {t("jobs.keep")}
+        </button>
+        <Back c={c} />
+      </div>
+    </form>
+  );
+}
+
+/** More than it asked for, up to what is kept back. */
+function ExtendPanel({ j, c }: { j: HostJob; c: Ctx }) {
+  const { t } = useTranslation();
+  const [ram, setRam] = useState("2");
+  const [vram, setVram] = useState("");
+  const [moreRam, moreVram] = [Number(ram), Number(vram)];
+  const ok = moreRam >= 0 && moreVram >= 0 && moreRam + moreVram > 0;
+  const field = (label: string, value: string, set: (v: string) => void) => (
+    <label>
+      {label}
+      <input className="input" inputMode="decimal" value={value} onChange={(e) => set(e.target.value)} />
+    </label>
+  );
+  return (
+    <form
+      className="jobs-panel"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (!ok) return;
+        const more = { ram: Math.round(moreRam * GB), vram: Math.round(moreVram * GB) };
+        c.act(() => api.extendJob(c.target, j.num, more));
+      }}
+    >
+      <div>{t("jobs.extendAsk")}</div>
+      <div className="jobs-fields">
+        {field(t("jobs.moreRam"), ram, setRam)}
+        {j.gpu && field(t("jobs.moreVram"), vram, setVram)}
+      </div>
+      <div className="jobs-actions">
+        <button className="btn tiny primary" type="submit" disabled={c.busy || !ok}>
+          {t("jobs.extendDo")}
         </button>
         <Back c={c} />
       </div>

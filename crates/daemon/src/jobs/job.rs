@@ -2,13 +2,15 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::admit::ceiling;
+use super::services::Fate;
 use super::units::{duration, size};
 
 /// Jobs are measured once a second, so what a shorter one used isn't known.
 pub(super) const MEASURED_MS: i64 = 5_000;
 
 /// What a job asks for when it is submitted.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Request {
     #[serde(default)]
     pub name: Option<String>,
@@ -16,7 +18,9 @@ pub struct Request {
     pub why: Option<String>,
     pub command: Vec<String>,
     pub cwd: String,
-    /// Peak RAM, in bytes. The hard ceiling is a margin above it.
+    /// Peak RAM, in bytes. The hard ceiling is a margin above it. 0: what the
+    /// last run of this job took.
+    #[serde(default)]
     pub ram: u64,
     #[serde(default)]
     pub vram: u64,
@@ -33,6 +37,75 @@ pub struct Request {
     /// The command is meant to exit and leave its work running.
     #[serde(default)]
     pub detach: bool,
+    /// Running it twice does no harm, so the queue may start it over.
+    #[serde(default)]
+    pub rerun: bool,
+    /// It saves when asked to stop, and goes on from there.
+    #[serde(default)]
+    pub resumable: bool,
+    /// What to run in place of the command once a checkpoint exists.
+    #[serde(default)]
+    pub resume_with: Option<String>,
+    /// `None`: by file if it is resumable, by signal otherwise.
+    #[serde(default)]
+    pub stop_by: Option<StopBy>,
+    /// Run by a helper beside the job when it is asked to stop.
+    #[serde(default)]
+    pub on_stop: Option<String>,
+    #[serde(default)]
+    pub on_stop_ram: Option<u64>,
+    #[serde(default)]
+    pub stop_grace_ms: Option<i64>,
+    /// The size is right although the last run took more.
+    #[serde(default)]
+    pub as_declared: bool,
+    /// The shared service it sends its work to. The sizes are then the
+    /// service's, at this job's peak.
+    #[serde(default)]
+    pub service: Option<String>,
+    /// It needs the service kept free while it works on it. The sizes are its
+    /// own.
+    #[serde(default)]
+    pub maintenance: bool,
+    /// All it does is to start the service anew.
+    #[serde(default)]
+    pub restart: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum StopBy {
+    File,
+    Signal,
+}
+
+impl Request {
+    /// The service whose memory this job uses in place of its own.
+    pub fn in_service(&self) -> Option<&str> {
+        self.service.as_deref().filter(|_| !self.maintenance)
+    }
+
+    /// The most RAM a reservation of `ram` may come to. A service is never
+    /// capped, so nothing is kept for it to overshoot into.
+    pub fn most(&self, ram: u64) -> u64 {
+        if self.in_service().is_some() {
+            ram
+        } else {
+            ceiling(ram)
+        }
+    }
+
+    /// How the job is asked to stop. The ways are never combined: a signal
+    /// would end a job that watches for the file before it looked.
+    pub fn asked_by(&self) -> StopBy {
+        let file = self.resumable || self.on_stop.is_some();
+        self.stop_by.unwrap_or(if file { StopBy::File } else { StopBy::Signal })
+    }
+
+    /// Whether the job has said that it does something when asked to stop.
+    pub fn can_save(&self) -> bool {
+        self.resumable || self.on_stop.is_some() || self.stop_by == Some(StopBy::File)
+    }
 }
 
 fn one() -> u32 {
@@ -50,6 +123,8 @@ pub enum State {
     Failed,
     Cancelled,
     Killed,
+    /// By the queue, to free memory for another.
+    Stopped,
 }
 
 impl State {
@@ -65,6 +140,7 @@ impl State {
             State::Failed => "failed",
             State::Cancelled => "cancelled",
             State::Killed => "killed",
+            State::Stopped => "stopped",
         }
     }
 }
@@ -122,9 +198,68 @@ pub struct Stop {
     pub swept: bool,
     #[serde(default)]
     pub killed: bool,
-    /// The user stopped another's job.
     #[serde(default)]
-    pub by_user: bool,
+    pub why: StopWhy,
+    /// The hard ceiling while it saves: it may need more memory for that.
+    #[serde(default)]
+    pub lent: Option<u64>,
+    /// It is to run again afterwards.
+    #[serde(default)]
+    pub again: bool,
+    /// The signal was sent, where it is asked by one.
+    #[serde(default)]
+    pub asked: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StopWhy {
+    /// Its owner cancelled it.
+    #[default]
+    Owner,
+    /// The user stopped another's job.
+    User,
+    /// Nobody answered its review.
+    NoAnswer,
+    /// Every job waited for room. This one makes way for that one.
+    Stuck(i64),
+    /// Its priority is low, its TTL is over, and that job waits.
+    GiveWay(i64),
+    /// It needs more than this host has.
+    TooBig,
+    /// It outgrew its size in a service, which can't be paused, and the machine
+    /// was about to run out.
+    Floor,
+}
+
+impl StopWhy {
+    /// Whether the queue chose to, and not a person or a session.
+    pub fn by_queue(self) -> bool {
+        matches!(self, StopWhy::Stuck(_) | StopWhy::GiveWay(_) | StopWhy::TooBig | StopWhy::Floor)
+    }
+}
+
+/// A running job that is frozen. It keeps what it holds.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Pause {
+    pub at: i64,
+    pub why: PauseWhy,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PauseWhy {
+    /// Only the user lets it go on.
+    User,
+    /// It outgrew its reservation and there is no room. It goes on by itself.
+    Room { ram: bool, vram: bool },
+}
+
+/// A job that made way stays out until the other has started, or ended.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct After {
+    pub num: i64,
+    pub ended: bool,
 }
 
 /// How many CPUs an ended job kept busy.
@@ -142,6 +277,40 @@ pub struct Grant {
     /// What the job's first process shows to be let through.
     pub token: String,
     pub expires: i64,
+    /// The user started it by hand, whatever its service is doing.
+    #[serde(default)]
+    pub forced: bool,
+}
+
+/// What a running job has to do with its service.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct AtService {
+    /// The start of the service it was given. `None`: it didn't run.
+    pub run: Option<String>,
+    /// What the service held then. Up to that, nothing is this job's doing.
+    pub base_ram: u64,
+    pub base_vram: u64,
+    /// Prompts that got done. The others are in `sent`.
+    #[serde(default)]
+    pub done: u32,
+    pub sent: Vec<Sent>,
+    /// There is no room for how far it grew, since when.
+    pub short_since: Option<i64>,
+    /// Its session was told that its client went before its prompts were seen.
+    pub told_gone: bool,
+}
+
+/// A piece of work it sent, or said it would send.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Sent {
+    pub id: String,
+    pub fate: Fate,
+}
+
+impl AtService {
+    pub fn count(&self, is: impl Fn(Fate) -> bool) -> usize {
+        self.sent.iter().filter(|s| is(s.fate)).count()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -213,6 +382,37 @@ pub struct Job {
     pub left_asked: bool,
     #[serde(default)]
     pub stop: Option<Stop>,
+    #[serde(default)]
+    pub pause: Option<Pause>,
+    /// Time spent paused in this attempt, before the pause it is in.
+    #[serde(default)]
+    pub paused_ms: i64,
+    /// Its session was told that it is paused for want of room, and in which
+    /// stuck state.
+    #[serde(default)]
+    pub pause_told: Option<i64>,
+    /// The reservation `job run` last printed.
+    #[serde(default)]
+    pub ram_told: u64,
+    /// The latest checkpoint it confirmed, in any attempt.
+    #[serde(default)]
+    pub saved_at: Option<i64>,
+    /// The next attempt goes on from a checkpoint.
+    #[serde(default)]
+    pub resuming: bool,
+    #[serde(default)]
+    pub after: Option<After>,
+    #[serde(default)]
+    pub at_service: Option<AtService>,
+    /// It was lost with the systemd manager once. Not started over twice.
+    #[serde(default)]
+    pub lost_before: bool,
+    /// It gave way and didn't confirm that it saved. It isn't asked to again.
+    #[serde(default)]
+    pub gave_way_unsaved: bool,
+    /// It was stopped or killed while it still grew: its peak isn't known.
+    #[serde(default)]
+    pub outgrew: bool,
 
     #[serde(default)]
     pub peak_ram: u64,
@@ -260,13 +460,17 @@ impl Job {
             ("RAM", self.request.ram, self.peak_ram),
             ("GPU memory", self.request.vram, self.peak_vram),
         ] {
-            let too_much = peak > asked || (self.state == State::Killed && what == "RAM");
+            let too_much = peak > asked || (self.outgrew && what == "RAM");
+            // It takes what is free there, whatever the job needs.
+            if what != "RAM" && too_much && self.request.in_service().is_some() {
+                continue;
+            }
             if peak == 0 || (brief && !too_much) {
                 continue;
             }
             let mut s = format!("declared {} of {what}, peaked at {}", size(asked), size(peak));
             let suggest = suggested(peak);
-            if self.state == State::Killed && what == "RAM" {
+            if self.outgrew && what == "RAM" {
                 s += &format!(
                     ". It was still growing, so its true peak isn't known: ask for at least {}",
                     size(suggested(peak + peak / 4))
@@ -296,6 +500,18 @@ impl Job {
         (!parts.is_empty()).then(|| parts.join("; "))
     }
 
+    /// The most RAM the kernel lets it hold now.
+    pub fn most_ram(&self) -> u64 {
+        let lent = self.stop.as_ref().and_then(|s| s.lent);
+        lent.unwrap_or(self.request.most(self.ram))
+    }
+
+    /// How long it has run in this attempt, not counting pauses.
+    pub fn worked_ms(&self, now: i64) -> i64 {
+        let pause = self.pause.as_ref().map_or(0, |p| now - p.at);
+        self.started_at.map_or(0, |s| now - s - self.paused_ms - pause)
+    }
+
     /// How long it ran, or has run.
     pub fn ran_for(&self, now: i64) -> Option<String> {
         Some(duration(self.ended_at.unwrap_or(now) - self.started_at?))
@@ -303,7 +519,7 @@ impl Job {
 }
 
 /// A peak plus 10%, rounded up to a figure one would type.
-fn suggested(peak: u64) -> u64 {
+pub(super) fn suggested(peak: u64) -> u64 {
     let want = peak + peak / 10;
     let step = if want > 2 << 30 { 1 << 30 } else { 128 << 20 };
     want.div_ceil(step) * step
@@ -328,7 +544,7 @@ pub(super) fn sample(num: i64, ram: u64) -> Job {
             exclusive: false,
             priority: 0,
             ttl_ms: None,
-            detach: false,
+            ..Request::default()
         },
         state: State::Queued,
         queued_at: 0,
@@ -355,6 +571,17 @@ pub(super) fn sample(num: i64, ram: u64) -> Job {
         idle_asked: false,
         left_asked: false,
         stop: None,
+        pause: None,
+        paused_ms: 0,
+        pause_told: None,
+        ram_told: 0,
+        saved_at: None,
+        resuming: false,
+        after: None,
+        at_service: None,
+        lost_before: false,
+        gave_way_unsaved: false,
+        outgrew: false,
         peak_ram: 0,
         peak_vram: 0,
         cpu: None,
@@ -420,7 +647,7 @@ mod tests {
         assert_eq!(j.report(), None, "it may have grown between two measurements");
         j.request.ram = 11 * GB;
         assert!(j.report().unwrap().contains("Ask for 14 GB"), "that much is certain");
-        j.state = State::Killed;
+        (j.state, j.outgrew) = (State::Killed, true);
         assert!(j.report().unwrap().contains("true peak isn't known"));
     }
 }

@@ -9,9 +9,10 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 
-use super::job::Job;
+use super::job::{Job, Request};
 
-const VERSION: i64 = 1;
+/// 2: jobs can be frozen. A daemon that doesn't know would leave them so.
+const VERSION: i64 = 2;
 
 pub struct Journal {
     conn: Connection,
@@ -51,6 +52,7 @@ impl Journal {
              );
              CREATE INDEX IF NOT EXISTS jobs_ended ON jobs (ended_at);
              CREATE TABLE IF NOT EXISTS flags (name TEXT PRIMARY KEY);
+             CREATE TABLE IF NOT EXISTS notes (name TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS letters (
                 id      INTEGER PRIMARY KEY AUTOINCREMENT,
                 node    TEXT NOT NULL,
@@ -93,6 +95,29 @@ impl Journal {
         )
     }
 
+    /// The last `n` runs of the job `like` is one of, newest first: those with
+    /// its name, or its command if it has none, in its directory.
+    pub fn runs(&self, like: &Request, n: usize) -> Result<Vec<Job>> {
+        let (field, value) = match &like.name {
+            Some(name) => ("name", name.clone()),
+            None => ("command", serde_json::to_string(&like.command)?),
+        };
+        let unnamed = if like.name.is_none() {
+            "AND json_extract(data, '$.request.name') IS NULL"
+        } else {
+            ""
+        };
+        self.read(
+            &format!(
+                "SELECT data FROM jobs WHERE ended_at IS NOT NULL AND data <> ''
+                   AND json_extract(data, '$.request.{field}') = ?1
+                   AND json_extract(data, '$.request.cwd') = ?2 {unnamed}
+                 ORDER BY ended_at DESC, num DESC LIMIT ?3"
+            ),
+            params![value, like.cwd, n as i64],
+        )
+    }
+
     pub fn get(&self, num: i64) -> Result<Option<Job>> {
         let data: Option<String> = self
             .conn
@@ -122,6 +147,26 @@ impl Journal {
             "DELETE FROM flags WHERE name = ?1"
         };
         self.conn.execute(sql, [name])?;
+        Ok(())
+    }
+
+    /// Something the queue remembers beside its jobs.
+    pub fn note(&self, name: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM notes WHERE name = ?1", [name], |r| r.get(0))
+            .optional()?)
+    }
+
+    pub fn set_note(&self, name: &str, value: Option<&str>) -> Result<()> {
+        match value {
+            Some(v) => self.conn.execute(
+                "INSERT INTO notes (name, value) VALUES (?1, ?2)
+                 ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+                params![name, v],
+            )?,
+            None => self.conn.execute("DELETE FROM notes WHERE name = ?1", [name])?,
+        };
         Ok(())
     }
 
@@ -194,8 +239,20 @@ mod tests {
         assert_eq!(j.letters("n2").unwrap().len(), 1);
         let mut c = sample(0, 3);
         c.id = "third".into();
+        c.request.name = Some("render".into());
+        c.ended_at = Some(9);
         j.add(&mut c).unwrap();
         assert_eq!(c.num, 3);
+        let nums = |r: &Request| -> Vec<i64> { j.runs(r, 5).unwrap().iter().map(|x| x.num).collect() };
+        assert_eq!(nums(&c.request), [3], "by its name");
+        assert_eq!(nums(&sample(0, 1).request), [2], "by its command, and only without a name");
+        c.request.cwd = "/elsewhere".into();
+        assert_eq!(nums(&c.request), [0; 0], "another place, another job");
+        j.set_note("x", Some("1")).unwrap();
+        j.set_note("x", Some("2")).unwrap();
+        assert_eq!(j.note("x").unwrap().as_deref(), Some("2"));
+        j.set_note("x", None).unwrap();
+        assert_eq!(j.note("x").unwrap(), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

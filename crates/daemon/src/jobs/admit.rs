@@ -27,6 +27,18 @@ pub struct Limits {
     pub head_wait_ms: i64,
 }
 
+impl Limits {
+    /// Without what is kept back.
+    pub fn bare(&self) -> Limits {
+        Limits {
+            reserve_ram: 0,
+            reserve_vram: 0,
+            reserve_cpus: 0,
+            ..self.clone()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct HostNow {
     pub ram_total: u64,
@@ -51,9 +63,15 @@ pub struct Need {
     pub vram: u64,
     pub cpus: u32,
     pub exclusive: bool,
+    /// Only this GPU will do: the one the job's service is on.
+    pub on: Option<String>,
 }
 
 impl Need {
+    fn takes(&self, g: &GpuNow) -> bool {
+        self.on.as_ref().is_none_or(|uuid| *uuid == g.uuid)
+    }
+
     pub fn gpu(&self) -> bool {
         self.vram > 0 || self.exclusive
     }
@@ -61,6 +79,7 @@ impl Need {
 
 #[derive(Debug, Clone)]
 pub struct Running {
+    pub num: i64,
     pub session: String,
     pub need: Need,
     pub held_ram: u64,
@@ -124,6 +143,7 @@ impl HostNow {
             let Some(most) = self
                 .gpus
                 .iter()
+                .filter(|g| need.takes(g))
                 .map(|g| g.total.saturating_sub(limits.reserve_vram))
                 .max()
             else {
@@ -145,7 +165,8 @@ impl HostNow {
         self.cpus.saturating_sub(limits.reserve_cpus).max(1)
     }
 
-    fn ram_room(&self, running: &[Running], limits: &Limits) -> u64 {
+    /// RAM that is free, owed to nobody and not kept back.
+    pub fn ram_room(&self, running: &[Running], limits: &Limits) -> u64 {
         let owed: u64 = running
             .iter()
             .map(|r| r.need.ram.saturating_sub(r.held_ram))
@@ -155,7 +176,7 @@ impl HostNow {
             .saturating_sub(limits.reserve_ram)
     }
 
-    fn vram_room(&self, gpu: &GpuNow, running: &[Running], limits: &Limits) -> u64 {
+    pub fn vram_room(&self, gpu: &GpuNow, running: &[Running], limits: &Limits) -> u64 {
         gpu.free
             .saturating_sub(self.vram_owed(&gpu.uuid, running))
             .saturating_sub(limits.reserve_vram)
@@ -191,7 +212,7 @@ impl HostNow {
             // one that lacks least says what the job waits for.
             let mut best: Option<(bool, u64, &GpuNow)> = None;
             let mut nearest: Option<(u64, u64)> = None;
-            for g in &self.gpus {
+            for g in self.gpus.iter().filter(|g| need.takes(g)) {
                 let sharers = on_gpu(running, &g.uuid).count();
                 let taken = on_gpu(running, &g.uuid).any(|r| r.need.exclusive)
                     || (need.exclusive && sharers > 0)
@@ -326,6 +347,7 @@ pub fn grants(
                 continue;
             }
             let started = Running {
+                num: w.num,
                 session: w.session.clone(),
                 need: w.need.clone(),
                 held_ram: 0,
@@ -419,6 +441,7 @@ mod tests {
     fn running(session: &str, need: Need, held: u64) -> Running {
         let gpu = need.gpu().then(|| "gpu0".to_string());
         Running {
+            num: 0,
             session: session.into(),
             need,
             held_ram: held * GB,
@@ -522,6 +545,7 @@ mod tests {
             vram: 8 * GB,
             cpus: 1,
             exclusive: false,
+            on: None,
         };
         let mut h = host(60);
         h.gpus[0].free = 4 * GB;
@@ -553,6 +577,7 @@ mod tests {
             vram: 2 * GB,
             cpus: 1,
             exclusive: false,
+            on: None,
         };
         let alone = Need {
             exclusive: true,

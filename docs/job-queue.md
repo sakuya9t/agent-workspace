@@ -1,8 +1,8 @@
 # Job queue
 
-Status: **JOBS-1 and JOBS-UI are live** (since 2026-12-27), see
-[As built](#as-built); the rest is designed, not implemented (2026-12-05; the
-TTL review added 2026-12-25).
+Status: **JOBS-1 and JOBS-UI are live** (since 2026-12-27) and **JOBS-2 is
+built**, see [As built](#as-built); JOBS-3 is designed, not implemented
+(2026-12-05; the TTL review added 2026-12-25).
 Backlog rows **JOBS-1**, **JOBS-UI**, **JOBS-2**, **JOBS-3**. Set-up:
 [`setup.md`](setup.md#the-job-queue).
 
@@ -951,45 +951,18 @@ for the user's confirmation in the Jobs view.
 
 ### Configuration
 
-A sketch (`<data_dir>/jobs.toml`). The format is settled when services are
-built.
+Services are set up in `jobs.toml`, in the user's configuration directory
+([`setup.md`](setup.md#services)). Everything else about the queue is an
+environment variable of the daemon.
 
 ```toml
-[reserve]
-ram = "8G"
-vram = "1G"                 # on a GPU that has no entry of its own
-cpus = 4
-
-[gpu.big]                   # optional: a name and a reserve per GPU
-uuid = "GPU-…"
-reserve = "0"
-
-[queue]
-head_wait_max = "10m"
-on_stuck = "ask-then-stop"  # or "ask", or "stop"
-stuck_wait = "10m"
-stop_grace = "2m"           # time a job gets to save before it is killed
-stop_grace_max = "10m"
-on_stop_ram = "256M"        # ceiling of the helper that runs a job's --on-stop command
-floor = "3G"
-gpu_shared_max = 2
-job_ttl = "2h"              # a job's TTL when it doesn't give one
-ttl_min = "10m"
-ttl_max = "12h"
-idle_review = "20m"         # a job that does nothing for this long is reviewed early
-review_wait = "30m"         # with no answer for this long, the user is asked
-on_no_answer = "ask-user"   # or "stop"
-# unknown_release = "10m"  # off by default: release an unconfirmed prompt's reservation after this long
-
 [service.comfyui]
-unit = "comfyui-headless.service"
-gpu = "big"                 # only needed on a host with several GPUs
-slots = 1
-maintenance = "agents"      # or "user": every restart waits for the user
-idle = { get = "http://127.0.0.1:8188/queue", empty = ["queue_running", "queue_pending"] }
-reclaim = { post = "http://127.0.0.1:8188/free", json = { unload_models = true, free_memory = true } }
-owner = { field = "client_id" }   # how a prompt in /queue names who sent it
-cancel = { post = "http://127.0.0.1:8188/interrupt", json = { prompt_id = "{prompt_id}" } }
+kind = "comfyui"                     # how it is spoken to; the only kind so far
+unit = "comfyui-headless.service"    # its systemd user unit
+url = "http://127.0.0.1:8188"
+gpu = "GPU-…"                        # only on a host with several GPUs
+maintenance = "agents"               # or "user": taking it out of use waits for the user
+# unknown_release = "10m"            # give up a prompt that never turned up after this long
 ```
 
 ## Whose work it is
@@ -1215,12 +1188,11 @@ admitted by the queue and a render that only takes the lock would no longer
 exclude each other, and the queue would know nothing of how far the render
 will take ComfyUI.
 
-- **Until services are built,** every script that takes the lock keeps
-  taking it, and may run its command through `job run` inside the lock. The
-  queue then adds the job's cgroup, its ceiling, its measured peak and its
+- **Until ComfyUI is set up as a service,** every script that takes the lock
+  keeps taking it, and may run its command through `job run` inside the lock.
+  The queue then adds the job's cgroup, its ceiling, its measured peak and its
   owner, and it orders the work the lock never covered, such as builds.
-- **When services are built,** the lock is retired for all of its users in
-  one step. `gpu_turn.sh` turns into `asm-daemon job run`, and
+- **When it is,** the lock is retired for all of its users in one step. `gpu_turn.sh` turns into `asm-daemon job run`, and
   `render_queue.py` drops its lock and its memory arithmetic. A script that
   restarts a shared service calls `job service restart`. Those changes
   belong to their own repositories.
@@ -1857,6 +1829,21 @@ has the `cpu`, `memory` and `pids` controllers delegated.
 - The scope's `memory.oom.group` is 0 and its `OOMPolicy` is `stop`.
 - `-p CPUWeight=800` set the scope's `cpu.weight` to 800.
 
+**A job in ComfyUI** (2026-12-27, a second instance on a port and in a transient
+unit of its own, SDXL at 768 × 768, through a queue of its own).
+
+- A render was followed to its end by its prompt id: 12 steps took 8 s, and the
+  service peaked at 1.6 GB of RAM and 6.9 GB of GPU memory. The RAM figure
+  leaves out the model file in the page cache, which the kernel can take back.
+- After it, idle, ComfyUI kept 6.7 GB of GPU memory. `POST /free` brought that
+  to 0.3 GB within a second. Its RAM stayed at 1.9 GB.
+- Cancelling a job during a 400-step render ended the job 1.3 s later. A prompt
+  from another client, waiting behind it, then ran to its end.
+- A job that declared 3 GB of GPU memory ran beside those kept models without a
+  complaint.
+- `systemctl --user restart` works on a transient unit made with `--collect`:
+  same settings, a new invocation id. ComfyUI answered again after about 5 s.
+
 **The soft limit.**
 
 - A process that reached `MemoryHigh=100M` slowed to a near stop at 107 MB.
@@ -2036,7 +2023,8 @@ image had no systemd.
 - Unanswered reviews under "Needs you", with Keep and Stop.
 - The owning session is told of each action.
 
-**3. JOBS-2: overruns and services.**
+**3. JOBS-2: overruns and services.** Built, without swapping out, and with the
+lock still to be retired in its own repositories ([As built](#as-built)).
 
 - **Overruns:** the soft limit as a tripwire, with extend, pause, resume and
   the stuck queue. GPU memory sampling.
@@ -2072,13 +2060,14 @@ image had no systemd.
 
 ## As built
 
-What JOBS-1 and JOBS-UI do differently from the text above, or leave out. The
+What was built differently from the text above, or left out, stage by stage. The
 code is `crates/daemon/src/jobs/` and `client/src/components/JobsDialog.tsx`.
 
+**The queue** (JOBS-1):
+
 - **Settings are environment variables**, `ASM_JOBS_*`
-  ([`setup.md`](setup.md#the-job-queue)). The file under
-  [Configuration](#configuration) comes with services. The proposed defaults
-  of the open decisions are the ones in use.
+  ([`setup.md`](setup.md#the-job-queue)). The proposed defaults of the open
+  decisions are the ones in use.
 - **Which daemon may own the queue.** Only one on the default data directory.
   A daemon with its own (`ASM_DATA_DIR`: a dev stack, a test) never takes the
   host's queue, not even while nobody keeps it: it only passes its sessions'
@@ -2089,7 +2078,6 @@ code is `crates/daemon/src/jobs/` and `client/src/components/JobsDialog.tsx`.
 - **One version of the note per session**, not two: the newest its agent was
   given, at launch or typed. Running agents are told one at a time, 30 s
   apart, and copilots aren't told.
-- **`--ram` is required.** There is no history to suggest a size from yet.
 - **`job start`** has both meanings: with `-- <command>` it is the internal
   step, without it the user starts a job out of turn.
 - **The user's actions** are printed by the job's CLI and not kept in an
@@ -2145,12 +2133,90 @@ runs real scopes, stand-in agents and a second daemon.
   that come later as well. `start` still starts one: that is the user's choice
   too. `job hold all`, `job release all` and `job move auto` are the shell's
   form of the three queue-wide actions.
-- **Left to JOBS-2** with what they act on: pause, resume, give room, swap out,
-  "Stop and queue again", services, the stuck panel. Left to JOBS-3: the badge
-  on a session's row.
+- **Ended lately shows the last 10 jobs.** The journal keeps the rest, and
+  `job show N` and `job history` read them.
+- **Left to JOBS-3:** the badge on a session's row.
 
 Test: `scripts/jobs-view-test.mjs`, a real page on a real queue, desktop and
 phone width.
+
+**Overruns** (JOBS-2):
+
+- **A job is over its reservation when it holds more than it declared**, as
+  measured once a second. The count of `memory.high` events isn't used: it also
+  rises when only the page cache is large.
+- **No swapping out.** The host has no swap, so it couldn't be tried, and the
+  Jobs view doesn't offer it. Open decision 5 stands.
+- **GPU memory over the reservation pauses a job only when it came out of the
+  reserve** or of what another job was promised. It is taken already, and a
+  pause doesn't give it back.
+- **One that started earlier is served first.** Room an earlier job still grows
+  into isn't given to a later one, or both would stand still.
+- **A job that is alone and needs more than the host has** is stopped at once and
+  says so: waiting would never end.
+- **Choices for a stuck queue carry its number**, giving a job the reserve as
+  well as stopping one.
+
+**Stopping so that a job can save** (JOBS-2):
+
+- **Room to save is lent only to jobs that said they can save**, down to
+  `floor` and never further.
+- **Queued again means the same `job run` goes on waiting**, so it must still be
+  alive. If it isn't, the job is over, and `job rerun N` starts it from its
+  record.
+- **A report of how a command ended names its start.** The queue can see a job's
+  cgroup empty, and start the job again, before `job run` has reported the
+  first end.
+- **A session gets one letter for a stop by the queue**, when its outcome is
+  known. That it began is printed by `job run` only.
+
+**Sizes** (JOBS-2):
+
+- **The last telling run counts**, not the highest: one that got done and ran
+  5 s or more, or one that was stopped while it still grew. Kinds of jobs are
+  told apart by name, or by command without one, and by directory.
+- **`--ram` may be left out** once such a run is known.
+
+**Services** (JOBS-2):
+
+- **`kind = "comfyui"` replaces the sketched probes.** What the queue does with a
+  service (its list of prompts, the outcome of one, cancel, free) doesn't fit
+  into a few configured requests. Another service needs another kind in
+  `jobs/services.rs`. There is one job at a time, with no `slots`.
+- **Services are asked on a thread of their own**, once a second and only while
+  some job could care. A service that hangs doesn't hold up the queue.
+- **Nothing starts on an answer older than 10 s**, and a service that doesn't
+  answer takes no job. The user can still start a maintenance job on it.
+- **Work that came from outside** keeps the service taken like a job does. Only the
+  user's Start now goes past it, and nothing goes past another job.
+- **What a job in a service still needs** is what it declared less what the
+  service holds. Its growth counts while its own prompt runs, and only above
+  what the service held at the start.
+- **GPU memory a service takes is never an overrun**, and no later run is asked
+  to reserve it. ComfyUI fills what is free and makes do with less: a render
+  at 768 × 768 that asked for 7 GB peaked at 6.9 GB
+  ([checked](#checked-on-the-development-host)).
+- **A job is over when its command and all its prompts are.** `job run` waits for
+  that, and exits with 1 when the command succeeded and a prompt didn't.
+  A client that gives its prompts no id is followed by its client id, as far as
+  the service's queue shows them.
+- **A prompt that never turned up** holds the job, and after 15 s its session and
+  the user are told. If the job is cancelled, the queue goes on looking, and
+  takes the prompt out if it appears after all.
+- **`job service restart` is a maintenance job** whose command is the restart. The
+  daemon does it, by the unit in `jobs.toml`, and the job ends when the service
+  answers again. The user can restart from the Jobs view at once.
+- **The gap before a maintenance job starts** is as short as it can be made: the
+  service's queue is read again when the job asks to be let through. A prompt
+  sent straight to the service after that is lost with the restart.
+- **The note names services only where one is set up.** Running agents are then
+  told that part, once.
+- **Not enforced, and not done here:** the sessions' `gpu-turn` lock lives in
+  other repositories, and is retired there.
+
+Tests: `scripts/job-overrun-test.mjs` (jobs that grow, stop, save and go on),
+`scripts/job-service-test.mjs` (a stand-in for ComfyUI in a unit of its own) and
+`scripts/jobs-trouble-view-test.mjs` (the Jobs view for both).
 
 ## Open decisions
 

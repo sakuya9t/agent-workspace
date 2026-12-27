@@ -460,11 +460,45 @@ unkillable too.
 | `ASM_JOBS_REVIEW_WAIT` | `30m` | an unanswered review passes to the user after this |
 | `ASM_JOBS_ON_NO_ANSWER` | `ask-user` | or `stop` |
 | `ASM_JOBS_STOP_GRACE` | `2m` | from asking a job to end to killing it |
+| `ASM_JOBS_STOP_GRACE_MAX` | `10m` | the most a job may ask for with `--stop-grace` |
+| `ASM_JOBS_ON_STOP_RAM` | `256M` | for the command that asks a job to save, if it says nothing else |
+| `ASM_JOBS_ON_STUCK` | `ask-then-stop` | when every job waits for memory another holds: `ask`, `stop`, or first the one and then the other |
+| `ASM_JOBS_STUCK_WAIT` | `10m` | how long it asks before it stops one |
+| `ASM_JOBS_FLOOR` | `3G` | free RAM below which nothing more is lent, and a service's job that outgrew its size is stopped |
 | `ASM_JOBS_DIR` | — | keep a private queue in this directory, apart from the host's |
 
 A value that can't be read turns the queue off, and `job list` says which.
 `job list` and `job show N` tell what happened to a job. The daemon's log has a
 line for each step of one, without its command.
+
+### Services
+
+A service is a program that several sessions send work to, such as ComfyUI. The
+queue can give it to one job at a time, count its memory, follow each prompt to
+its end, and restart it when nobody's work is in it. Set it up in
+`~/.config/asm/jobs.toml` (`jobs.toml` in `ASM_JOBS_DIR`, for a private queue):
+
+```toml
+[service.comfyui]
+kind = "comfyui"
+unit = "comfyui-headless.service"    # the systemd user unit it runs in
+url = "http://127.0.0.1:8188"
+```
+
+The file is read again when it changes, and `asm-daemon job service` shows what
+came of it. Optional:
+
+| Key | |
+| --- | --- |
+| `gpu` | the UUID of the GPU it uses, on a host with several |
+| `maintenance` | `"user"`: a session's restart waits until you start it from the Jobs view. Default `"agents"` |
+| `unknown_release` | after this long, stop waiting for a prompt that was announced and never seen. Off by default: its job keeps what it reserved until someone cancels it |
+
+It has to run in a systemd user unit, or its memory can't be measured; a transient
+one from `systemd-run --user --unit=…` will do. A job for it is
+`asm-daemon job run --service comfyui --ram <total> --vram <peak> -- <command>`, and
+`asm-daemon job help` says how the command sends its prompts. Once the file is
+there, each running agent is told of the service, one at a time and once.
 
 ## Connectivity & auth
 

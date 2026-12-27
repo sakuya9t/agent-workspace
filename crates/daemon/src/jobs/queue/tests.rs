@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
-use super::super::host::ProcInfo;
+use super::super::host::{ProcInfo, Unit};
 use super::*;
 
 const GB: u64 = 1 << 30;
@@ -29,10 +29,30 @@ struct Machine {
     oom: bool,
     terminated: Vec<u32>,
     killed: Vec<String>,
-    ceilings: Vec<u64>,
+    limits: Vec<(u64, u64)>,
+    frozen: Vec<String>,
+    /// GPU memory by pid, and what is free.
+    vram: HashMap<u32, u64>,
+    vram_free: u64,
     /// Units whose failed state was cleared away.
     cleared: Vec<String>,
     dropped: Vec<String>,
+    /// The ComfyUI at `c.service`, if it runs.
+    comfy: Option<Comfy>,
+    restarts: u32,
+}
+
+#[derive(Default)]
+struct Comfy {
+    run: String,
+    /// Id and client of each prompt.
+    running: Vec<(String, String)>,
+    pending: Vec<(String, String)>,
+    history: HashMap<String, bool>,
+    silent: bool,
+    freed: u32,
+    /// Prompts it was told to interrupt.
+    interrupted: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -50,11 +70,15 @@ impl Host for Fake {
             uuid: "GPU-0".into(),
             name: "fake".into(),
             total: 12 * GB,
-            free: 12 * GB,
+            free: self.0.lock().vram_free,
         }]
     }
     fn gpu_use(&self) -> Vec<GpuUse> {
-        Vec::new()
+        let m = self.0.lock();
+        m.vram
+            .iter()
+            .map(|(&pid, &bytes)| GpuUse { pid, bytes, gpu: "GPU-0".into() })
+            .collect()
     }
     fn manager(&self) -> Manager {
         self.0.lock().manager.clone()
@@ -70,6 +94,7 @@ impl Host for Fake {
             held: m.held.get(cgroup).copied().unwrap_or(0),
             cpu_us: m.cpu_us.get(cgroup).copied().unwrap_or(0),
             oom_kills: 0,
+            frozen: m.frozen.iter().any(|c| c == cgroup),
         })
     }
     fn started(&self, pid: u32) -> Option<u64> {
@@ -91,8 +116,16 @@ impl Host for Fake {
         m.killed.push(cgroup.into());
         m.procs.retain(|_, c| c != cgroup);
     }
-    fn set_ceiling(&self, _unit: &str, bytes: u64) -> Result<()> {
-        self.0.lock().ceilings.push(bytes);
+    fn set_limits(&self, _unit: &str, high: u64, max: u64) -> Result<()> {
+        self.0.lock().limits.push((high, max));
+        Ok(())
+    }
+    fn freeze(&self, cgroup: &str, on: bool) -> Result<()> {
+        let mut m = self.0.lock();
+        m.frozen.retain(|c| c != cgroup);
+        if on {
+            m.frozen.push(cgroup.into());
+        }
         Ok(())
     }
     fn ended_by_oom(&self, unit: &str) -> bool {
@@ -102,6 +135,54 @@ impl Host for Fake {
     }
     fn drop_scope(&self, unit: &str) {
         self.0.lock().dropped.push(unit.into());
+    }
+    fn unit(&self, _name: &str) -> Result<Option<Unit>> {
+        let m = self.0.lock();
+        Ok(m.comfy.as_ref().map(|c| Unit { cgroup: "/comfy".into(), run: c.run.clone() }))
+    }
+    fn restart_unit(&self, _name: &str) -> Result<()> {
+        let mut m = self.0.lock();
+        m.restarts += 1;
+        m.comfy = Some(Comfy { run: format!("again{}", m.restarts), silent: true, ..Default::default() });
+        Ok(())
+    }
+    fn http(&self, method: &str, url: &str, body: Option<&Value>) -> Result<(u16, Vec<u8>)> {
+        let mut m = self.0.lock();
+        let c = m.comfy.as_mut().filter(|c| !c.silent).context("connection refused")?;
+        let path = url.strip_prefix("http://comfy").unwrap();
+        let ids = |v: &Value| -> Vec<String> { serde_json::from_value(v.clone()).unwrap_or_default() };
+        let items = |l: &[(String, String)]| -> Vec<Value> {
+            l.iter().map(|(id, client)| json!([1, id, {}, { "client_id": client }, []])).collect()
+        };
+        let answer = match (method, path) {
+            ("GET", "/queue") => json!({ "queue_running": items(&c.running), "queue_pending": items(&c.pending) }),
+            ("POST", "/queue") => {
+                let out = ids(&body.unwrap()["delete"]);
+                c.pending.retain(|(id, _)| !out.contains(id));
+                json!({})
+            }
+            ("POST", "/interrupt") => {
+                let id = body.unwrap()["prompt_id"].as_str().expect("never without an id").to_string();
+                if c.running.iter().any(|(r, _)| *r == id) {
+                    c.running.clear();
+                    c.history.insert(id.clone(), false);
+                    c.interrupted.push(id);
+                }
+                json!({})
+            }
+            ("POST", "/free") => {
+                c.freed += 1;
+                json!({})
+            }
+            _ => {
+                let id = path.strip_prefix("/history/").unwrap();
+                match c.history.get(id) {
+                    Some(ok) => json!({ id: { "status": { "status_str": if *ok { "success" } else { "error" } } } }),
+                    None => json!({}),
+                }
+            }
+        };
+        Ok((200, serde_json::to_vec(&answer)?))
     }
 }
 
@@ -121,6 +202,7 @@ impl Rig {
         CLOCK.with(|c| c.set(1_000_000));
         let host = Fake(Arc::new(Mutex::new(Machine {
             free: 60 * GB,
+            vram_free: 12 * GB,
             manager: Manager {
                 up: true,
                 id: "m1".into(),
@@ -193,6 +275,12 @@ impl Rig {
         (n, cgroup, pid)
     }
 
+    /// The queue's thread acts on a change at once.
+    fn cancel(&self, who: &Caller, n: i64, now: bool) {
+        self.q.cancel(who, n, now, false).unwrap();
+        self.q.tick();
+    }
+
     fn gone(&self, pid: u32) {
         self.host.0.lock().procs.remove(&pid);
     }
@@ -221,6 +309,7 @@ fn open(host: &Fake, dir: &std::path::Path, settings: Settings) -> Arc<JobQueue>
     let paths = Paths {
         owner: dir.join("jobs.owner"),
         journal: dir.join("jobs.sqlite3"),
+        services: dir.join("jobs.toml"),
         may_own: true,
     };
     let mut q = JobQueue::new(Ok(Box::new(host.clone())), Some(paths), settings, "node".into());
@@ -256,13 +345,13 @@ fn ask(ram_gb: u64) -> Request {
         exclusive: false,
         priority: 0,
         ttl_ms: None,
-        detach: false,
+        ..Request::default()
     }
 }
 
 fn refused<T>(r: Answer<T>) -> String {
     match r {
-        Err(JobError::Refused(s) | JobError::Conflict(s)) => s,
+        Err(JobError::Refused(s) | JobError::Conflict(s) | JobError::Incomplete(s)) => s,
         Err(e) => panic!("{e:?}"),
         Ok(_) => panic!("it was allowed"),
     }
@@ -280,7 +369,7 @@ fn a_job_runs_and_what_it_held_is_free_for_the_next() {
     assert_eq!(r.state(next), "queued", "a new job queues again");
     assert!(r.q.show(next).unwrap()["waits"]["text"].as_str().unwrap().contains("running: job 1"));
 
-    r.q.exited(&a, n, Exit::Code(0)).unwrap();
+    r.q.exited(&a, n, None, Exit::Code(0)).unwrap();
     r.gone(pid);
     r.host.0.lock().free = 60 * GB;
     r.pass(1000);
@@ -402,7 +491,7 @@ fn what_a_command_leaves_behind_is_reviewed_and_keeps_its_reservation() {
     let a = session("a");
     let (n, cgroup, pid) = r.running(&a, ask(20));
     let left = r.pid(&cgroup);
-    r.q.exited(&a, n, Exit::Code(3)).unwrap();
+    r.q.exited(&a, n, None, Exit::Code(3)).unwrap();
     r.gone(pid);
     r.pass(1000);
     assert!(r.q.to_type().is_empty(), "processes may take a moment to go");
@@ -412,7 +501,7 @@ fn what_a_command_leaves_behind_is_reviewed_and_keeps_its_reservation() {
     assert_eq!(r.q.list().unwrap()["host"]["ram_owed"], 22 * GB);
 
     // Clearing up: the job ends as its command did.
-    r.q.cancel(&a, n, false).unwrap();
+    r.cancel(&a, n, false);
     assert_eq!(r.host.0.lock().terminated, [left]);
     r.pass(1000);
     assert_eq!(r.state(n), "running");
@@ -434,7 +523,7 @@ fn what_is_left_can_live_on_with_less_but_not_with_less_than_it_holds() {
     assert!(refused(r.q.keep(&a, n, None, Some(21 * GB), None)).contains("only lowers"));
     r.q.keep(&a, n, None, Some(3 * GB), None).unwrap();
     let max = 3 * GB + (512 << 20);
-    assert_eq!(r.host.0.lock().ceilings, [max]);
+    assert_eq!(r.host.0.lock().limits.last().unwrap().1, max);
     assert_eq!(r.q.list().unwrap()["host"]["ram_owed"], max - 2 * GB);
 }
 
@@ -451,7 +540,7 @@ fn a_job_that_ends_says_how_many_cpus_it_kept_busy() {
         (n, pid)
     };
     let finish = |r: &Rig, n, pid| {
-        r.q.exited(&a, n, Exit::Code(0)).unwrap();
+        r.q.exited(&a, n, None, Exit::Code(0)).unwrap();
         r.gone(pid);
         r.pass(1000);
         r.q.show(n).unwrap()
@@ -482,7 +571,7 @@ fn a_detached_job_is_not_asked_about_its_command_leaving() {
     j.detach = true;
     let (n, cgroup, pid) = r.running(&a, j);
     r.pid(&cgroup);
-    r.q.exited(&a, n, Exit::Code(0)).unwrap();
+    r.q.exited(&a, n, None, Exit::Code(0)).unwrap();
     r.gone(pid);
     r.pass(MIN);
     assert!(r.q.to_type().is_empty());
@@ -512,6 +601,7 @@ fn an_unanswered_review_can_be_set_to_stop_the_job() {
     let (n, cgroup, pid) = r.running(&session("a"), ask(1));
     r.pass(20 * MIN);
     r.pass(30 * MIN);
+    r.q.tick();
     assert_eq!(r.host.0.lock().terminated, [pid]);
     r.gone(pid);
     r.pass(1000);
@@ -535,8 +625,8 @@ fn a_running_job_is_asked_to_end_and_killed_after_the_grace() {
     let (n, cgroup, pid) = r.running(&a, ask(1));
     let worker = r.pid(&cgroup);
     r.pass(1000);
-    r.q.cancel(&a, n, false).unwrap();
-    r.q.cancel(&a, n, false).unwrap();
+    r.cancel(&a, n, false);
+    r.cancel(&a, n, false);
     assert_eq!(r.host.0.lock().terminated, [pid], "the command, once");
     r.gone(pid);
     r.pass(1000);
@@ -545,10 +635,10 @@ fn a_running_job_is_asked_to_end_and_killed_after_the_grace() {
     assert_eq!(r.host.0.lock().killed.len(), 1);
     r.pass(1000);
     assert_eq!(r.state(n), "cancelled");
-    assert!(matches!(r.q.cancel(&a, n, false), Err(JobError::Conflict(_))));
+    assert!(matches!(r.q.cancel(&a, n, false, false), Err(JobError::Conflict(_))));
 
     let (m, _, _) = r.running(&a, ask(1));
-    r.q.cancel(&a, m, true).unwrap();
+    r.cancel(&a, m, true);
     r.pass(1000);
     assert_eq!(r.state(m), "cancelled");
 }
@@ -560,10 +650,10 @@ fn no_job_leaves_a_failed_scope_behind() {
     // A child of each was killed for want of memory; the job itself went on.
     r.host.0.lock().oom = true;
     let (done, _, pid) = r.running(&a, ask(1));
-    r.q.exited(&a, done, Exit::Code(0)).unwrap();
+    r.q.exited(&a, done, None, Exit::Code(0)).unwrap();
     r.gone(pid);
     let (stopped, _, _) = r.running(&a, ask(1));
-    r.q.cancel(&a, stopped, true).unwrap();
+    r.cancel(&a, stopped, true);
     r.pass(1000);
     assert_eq!((r.state(done), r.state(stopped)), ("done".into(), "cancelled".into()));
     assert_eq!(r.host.0.lock().cleared.len(), 2);
@@ -582,7 +672,7 @@ fn a_grant_that_is_not_taken_up_is_cleared_away_and_the_next_has_its_own_scope()
     // The first one's process, if it wakes up now, gets nowhere.
     let late = r.pid(&first);
     refused(r.q.redeem(&a, n, &token, late));
-    r.q.cancel(&a, n, false).unwrap();
+    r.cancel(&a, n, false);
     r.pass(4000);
     assert_eq!(r.host.0.lock().dropped.len(), 0, "systemd may still be making it");
     r.pass(1000);
@@ -596,11 +686,11 @@ fn a_session_changes_only_its_own_jobs() {
     let r = Rig::new();
     let (a, b) = (session("a"), session("b"));
     let (n, _, _) = r.running(&a, ask(1));
-    assert!(matches!(r.q.cancel(&b, n, false), Err(JobError::NotYours(_))));
+    assert!(matches!(r.q.cancel(&b, n, false, false), Err(JobError::NotYours(_))));
     assert!(matches!(r.q.keep(&b, n, None, None, None), Err(JobError::NotYours(_))));
     assert!(matches!(r.q.follow(&b, n, 0), Err(JobError::NotYours(_))));
-    assert!(matches!(r.q.cancel(&b, 99, false), Err(JobError::NoSuchJob(99))));
-    r.q.cancel(&user(), n, false).unwrap();
+    assert!(matches!(r.q.cancel(&b, 99, false, false), Err(JobError::NoSuchJob(99))));
+    r.cancel(&user(), n, false);
     // Nor does it move itself to the front.
     let mut j = ask(1);
     j.priority = 5;
@@ -625,7 +715,7 @@ fn jobs_that_died_with_the_systemd_manager_are_lost_and_never_done() {
             m.procs.remove(pid);
         }
     }
-    r.q.exited(&a, jobs[0].0, Exit::Signal(9)).unwrap();
+    r.q.exited(&a, jobs[0].0, None, Exit::Signal(9)).unwrap();
     r.pass(1000);
     assert_eq!(r.state(jobs[0].0), "running", "not settled on a guess");
     // The daemon was restarted in between, too.
@@ -659,7 +749,7 @@ fn a_new_start_of_the_manager_gives_the_loss_away_too() {
     let a = session("a");
     let (n, _, pid) = r.running(&a, ask(1));
     let (ok, _, pid_ok) = r.running(&a, ask(1));
-    r.q.exited(&a, ok, Exit::Code(0)).unwrap();
+    r.q.exited(&a, ok, None, Exit::Code(0)).unwrap();
     r.gone(pid);
     r.gone(pid_ok);
     r.host.0.lock().manager.id = "m2".into();
@@ -678,7 +768,7 @@ fn a_job_past_its_ceiling_is_killed_and_told_what_to_ask_for() {
     r.host.0.lock().held.insert(cgroup, GB);
     r.pass(1000);
     r.host.0.lock().oom = true;
-    r.q.exited(&a, n, Exit::Signal(9)).unwrap();
+    r.q.exited(&a, n, None, Exit::Signal(9)).unwrap();
     r.gone(pid);
     r.pass(1000);
     r.pass(3000);
@@ -710,12 +800,12 @@ fn a_scope_that_could_not_be_made_fails_the_job_or_puts_it_back() {
     let n = r.submit(&a, ask(1));
     r.q.tick();
     r.host.0.lock().manager.up = false;
-    r.q.exited(&a, n, Exit::Code(1)).unwrap();
+    r.q.exited(&a, n, None, Exit::Code(1)).unwrap();
     assert_eq!(r.state(n), "queued", "the manager is down: it keeps its place");
     r.host.0.lock().manager.up = true;
     r.pass(1000);
     assert_eq!(r.state(n), "starting");
-    r.q.exited(&a, n, Exit::Code(1)).unwrap();
+    r.q.exited(&a, n, None, Exit::Code(1)).unwrap();
     assert_eq!(r.state(n), "failed");
 }
 
@@ -734,7 +824,7 @@ fn one_daemon_keeps_the_queue_and_the_next_takes_over_what_runs() {
     r.restart();
     assert_eq!(r.state(n), "running");
     assert_eq!(r.q.list().unwrap()["host"]["ram_owed"], 22 * GB);
-    r.q.exited(&a, n, Exit::Code(0)).unwrap();
+    r.q.exited(&a, n, None, Exit::Code(0)).unwrap();
     r.gone(pid);
     r.pass(1000);
     assert_eq!(r.state(n), "done");
@@ -777,7 +867,7 @@ fn the_user_arranges_the_line_and_a_session_does_not() {
     r.q.hold(&user(), x, true).unwrap();
     r.q.tick();
     assert_eq!(r.q.show(x).unwrap()["waits"]["key"], "held");
-    r.q.cancel(&user(), big, true).unwrap();
+    r.cancel(&user(), big, true);
     r.pass(1000);
     assert_eq!((r.state(x), r.state(z)), ("queued".into(), "starting".into()));
     assert!(refused(r.q.place(&user(), z, 1)).contains("isn't waiting"));
@@ -900,6 +990,7 @@ fn a_daemon_that_may_not_keep_the_queue_finds_the_one_that_does() {
     let paths = Paths {
         owner: r.dir.join("jobs.owner"),
         journal: r.dir.join("never.sqlite3"),
+        services: r.dir.join("jobs.toml"),
         may_own: false,
     };
     let host = Box::new(r.host.clone());
@@ -919,6 +1010,7 @@ fn a_daemon_that_may_not_keep_the_queue_never_takes_it() {
     let paths = Paths {
         owner: r.dir.join("free.owner"),
         journal: r.dir.join("free.sqlite3"),
+        services: r.dir.join("jobs.toml"),
         may_own: false,
     };
     let host = Box::new(r.host.clone());
@@ -943,4 +1035,1062 @@ fn a_process_is_told_by_its_job_or_its_service() {
     let loose = r.pid("/user.slice/user@1000.service/init.scope");
     let (job, unit) = r.q.who(loose).unwrap();
     assert!(job.is_none() && unit.is_none());
+}
+
+// ---------- jobs that outgrow what they declared ----------
+
+/// A fake job, and what a test does to it.
+struct Runs {
+    n: i64,
+    cgroup: String,
+    pid: u32,
+}
+
+impl Rig {
+    fn runs(&self, who: &Caller, r: Request) -> Runs {
+        let (n, cgroup, pid) = self.running(who, r);
+        CLOCK.with(|c| c.set(c.get() + 1000));
+        Runs { n, cgroup, pid }
+    }
+
+    /// What the job holds, and what is free beside it.
+    fn holds(&self, j: &Runs, held: u64, free: u64) {
+        let mut m = self.host.0.lock();
+        m.held.insert(j.cgroup.clone(), held);
+        m.free = free;
+    }
+
+    fn frozen(&self, j: &Runs) -> bool {
+        self.host.0.lock().frozen.contains(&j.cgroup)
+    }
+
+    fn ends(&self, who: &Caller, j: &Runs, code: i32) {
+        self.q.exited(who, j.n, None, Exit::Code(code)).unwrap();
+        self.gone(j.pid);
+    }
+
+    /// The job writes a checkpoint and says so.
+    fn saves(&self, who: &Caller, j: &Runs) {
+        let _ = who;
+        let unit = j.cgroup.rsplit('/').next().unwrap().trim_end_matches(".scope");
+        std::thread::sleep(Duration::from_millis(15));
+        std::fs::write(self.dir.join("jobs.d").join(unit).join("saved"), "").unwrap();
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    fn asked_by_file(&self, j: &Runs) -> bool {
+        let unit = j.cgroup.rsplit('/').next().unwrap().trim_end_matches(".scope");
+        self.dir.join("jobs.d").join(unit).join("stop").exists()
+    }
+
+    fn view(&self, n: i64) -> Value {
+        self.q.show(n).unwrap()
+    }
+
+    fn notices(&self, who: &Caller, n: i64) -> String {
+        self.q.follow(who, n, 0).unwrap()["notices"].to_string()
+    }
+}
+
+fn resumable(ram_gb: u64) -> Request {
+    Request {
+        resumable: true,
+        ..ask(ram_gb)
+    }
+}
+
+#[test]
+fn a_job_past_its_reservation_gets_more_while_there_is_room() {
+    let r = Rig::new();
+    let a = session("a");
+    let j = r.runs(&a, ask(10));
+    r.holds(&j, 10 * GB, 50 * GB);
+    r.pass(1000);
+    assert_eq!(r.view(j.n)["ram"], 10 * GB, "exactly what it declared");
+    r.holds(&j, 10 * GB + 1, 50 * GB);
+    r.pass(1000);
+    assert_eq!(r.view(j.n)["ram"], 11 * GB + 1);
+    let (high, max) = *r.host.0.lock().limits.last().unwrap();
+    assert_eq!((high, max), (11 * GB + 1, ceiling(11 * GB + 1)));
+    assert!(r.notices(&a, j.n).contains("grew past 10 GB"));
+    assert!(!r.frozen(&j));
+}
+
+#[test]
+fn without_room_it_is_paused_and_goes_on_before_anything_new_starts() {
+    let r = Rig::new();
+    let a = session("a");
+    let first = r.runs(&a, ask(30));
+    let grows = r.runs(&a, ask(10));
+    r.holds(&first, 30 * GB, 12 * GB);
+    r.holds(&grows, 10 * GB + 5, 12 * GB);
+    r.pass(1000);
+    assert!(r.frozen(&grows), "3 GB are owed to the first, 1 GB to this one, 8 GB kept back");
+    let v = r.view(grows.n);
+    assert_eq!((v["paused"]["by"].as_str(), v["state"].as_str()), (Some("room"), Some("running")));
+    assert!(r.typed_texts().is_empty(), "it may pass");
+    let small = r.submit(&a, ask(1));
+    r.pass(15_000);
+    assert_eq!(r.state(small), "queued");
+    assert!(r.view(small)["waits"]["text"].as_str().unwrap().contains("outgrew its reservation"));
+    let told = r.typed_texts();
+    assert!(told.len() == 1 && told[0].contains("is paused"), "{told:?}");
+    r.work(&first.cgroup);
+    r.pass(60 * MIN);
+    assert!(r.typed_texts().is_empty(), "once");
+
+    let due = r.view(grows.n)["ttl_left_ms"].as_i64().unwrap();
+    r.ends(&a, &first, 0);
+    r.host.0.lock().free = 42 * GB;
+    r.pass(1000);
+    assert!(!r.frozen(&grows));
+    let v = r.view(grows.n);
+    assert!(v["paused"].is_null() && v["ram"].as_u64().unwrap() > 11 * GB, "{v}");
+    assert!(v["ttl_left_ms"].as_i64().unwrap() - due > 59 * MIN, "standing still takes no time");
+    assert_eq!(r.state(small), "starting");
+}
+
+#[test]
+fn the_room_goes_to_the_job_that_started_first() {
+    let r = Rig::new();
+    let a = session("a");
+    let (one, two) = (r.runs(&a, ask(20)), r.runs(&a, ask(20)));
+    let rest = r.runs(&a, ask(1));
+    // A step takes 2.2 GB, and there are 3.
+    r.holds(&two, 20 * GB + 1, 0);
+    r.holds(&rest, GB, 0);
+    r.holds(&one, 20 * GB + 1, 8 * GB + 512 * (1 << 20) + 4 * GB + 3 * GB);
+    r.pass(1000);
+    assert!(!r.frozen(&one) && r.frozen(&two));
+    assert!(r.q.list().unwrap()["stuck"].is_null(), "one of them can still end");
+}
+
+#[test]
+fn gpu_memory_over_its_reservation_is_counted_or_the_job_is_paused() {
+    let r = Rig::new();
+    let a = session("a");
+    let gpu = |gb: u64| Request { vram: gb * GB, ..ask(1) };
+    let (one, two) = (r.runs(&a, gpu(4)), r.runs(&a, gpu(4)));
+    r.host.0.lock().vram.insert(one.pid, 5 * GB);
+    r.host.0.lock().vram_free = 7 * GB;
+    r.pass(3000);
+    let v = r.view(one.n);
+    assert!(v["vram"].as_u64().unwrap() > 5 * GB, "{v}");
+    assert!(!r.frozen(&one));
+    // Now it takes what the other was promised.
+    r.host.0.lock().vram.insert(one.pid, 8 * GB);
+    r.host.0.lock().vram_free = 4 * GB;
+    r.pass(3000);
+    assert!(r.frozen(&one) && !r.frozen(&two));
+    r.ends(&a, &two, 0);
+    r.pass(3000);
+    assert!(!r.frozen(&one), "4 GB free, 1 kept back, and nobody is owed any");
+}
+
+/// Two jobs that both need more than there is, and nothing else runs.
+fn both_wait(r: &Rig, first: Request, second: Request) -> (Runs, Runs) {
+    let a = session("a");
+    let (one, two) = (r.runs(&a, first), r.runs(&a, second));
+    r.holds(&one, 21 * GB, 8 * GB);
+    r.holds(&two, 21 * GB, 8 * GB);
+    r.pass(1000);
+    assert!(r.frozen(&one) && r.frozen(&two));
+    (one, two)
+}
+
+#[test]
+fn when_every_job_waits_one_makes_way_and_stays_out_until_the_other_is_done() {
+    let r = Rig::new();
+    let a = session("a");
+    let (one, two) = both_wait(&r, ask(20), Request { rerun: true, ..ask(20) });
+    let v = r.q.list().unwrap();
+    assert_eq!(v["needs"], json!([{ "kind": "stuck", "num": 1 }]));
+    let ways = v["stuck"]["ways"].as_array().unwrap();
+    assert_eq!((ways[0]["picked"].as_bool(), ways[1]["picked"].as_bool()), (Some(false), Some(true)));
+    assert_eq!(ways[1]["frees"], 21 * GB);
+    assert_eq!(r.typed_texts().len(), 2, "both sessions, at once");
+    r.pass(9 * MIN);
+    assert!(r.frozen(&two), "the user has ten minutes");
+    r.pass(MIN + 1000);
+    r.q.tick();
+    assert!(!r.frozen(&two), "it can't even take a signal while it is frozen");
+    assert_eq!(r.host.0.lock().terminated, [two.pid]);
+    assert!(r.frozen(&one));
+    r.ends(&a, &two, 143);
+    r.host.0.lock().free = 29 * GB;
+    r.pass(1000);
+    assert!(!r.frozen(&one), "room again");
+    assert_eq!(r.state(two.n), "queued");
+    let v = r.view(two.n);
+    assert!(v["waits"]["text"].as_str().unwrap().contains("made way for job 1"), "{v}");
+    assert_eq!(v["ram"], 29 * GB, "21 and a quarter more, and a tenth");
+    assert_eq!(r.typed_texts().len(), 1);
+
+    r.ends(&a, &one, 0);
+    r.host.0.lock().free = 60 * GB;
+    r.pass(1000);
+    r.pass(1000);
+    assert_eq!(r.state(two.n), "starting");
+    assert_ne!(r.cgroup(&a, two.n).0, two.cgroup, "a scope of its own");
+}
+
+#[test]
+fn a_job_that_can_not_run_again_is_stopped_and_a_new_one_waits_as_it_would() {
+    let r = Rig::with(Settings {
+        on_stuck: OnStuck::Stop,
+        ..Default::default()
+    });
+    let a = session("a");
+    let named = |n: &str| Request { name: Some(n.into()), ..ask(20) };
+    let (one, two) = both_wait(&r, named("one"), named("two"));
+    r.q.tick();
+    r.ends(&a, &two, 143);
+    r.host.0.lock().free = 29 * GB;
+    r.pass(1000);
+    assert_eq!(r.state(two.n), "stopped");
+    let v = r.view(two.n);
+    assert!(v["reason"].as_str().unwrap().contains("made way for job 1"), "{v}");
+    assert!(v["report"].as_str().unwrap().contains("ask for at least 29 GB"), "{v}");
+    assert!(r.typed_texts().iter().any(|t| t.contains("job rerun 2")));
+
+    let again = r.submit(&a, named("two"));
+    assert!(r.notices(&a, again).contains("reserving 29 GB"), "{}", r.notices(&a, again));
+    r.ends(&a, &one, 0);
+    r.pass(1000);
+    assert_eq!(r.state(again), "queued", "29 GB don't fit into 29 less 8");
+    r.host.0.lock().free = 60 * GB;
+    r.pass(1000);
+    assert_eq!(r.state(again), "starting");
+}
+
+#[test]
+fn a_job_that_can_resume_is_the_one_to_stop() {
+    let r = Rig::new();
+    let a = session("a");
+    let one = r.runs(&a, resumable(20));
+    r.saves(&a, &one);
+    let two = r.runs(&a, ask(20));
+    r.holds(&one, 21 * GB, 8 * GB);
+    r.holds(&two, 21 * GB, 8 * GB);
+    r.pass(1000);
+    let ways = r.q.list().unwrap()["stuck"]["ways"].clone();
+    assert_eq!((ways[0]["picked"].as_bool(), ways[0]["num"].as_i64()), (Some(true), Some(one.n)));
+
+    // The user decides otherwise; and only once.
+    let n = r.q.list().unwrap()["stuck"]["n"].as_i64().unwrap();
+    refused(r.q.resolve(&a, n, two.n));
+    refused(r.q.resolve(&user(), n + 1, two.n));
+    r.q.resolve(&user(), n, two.n).unwrap();
+    refused(r.q.resolve(&user(), n, one.n));
+    r.q.tick();
+    assert!(r.frozen(&one) && !r.frozen(&two));
+    r.ends(&a, &two, 0);
+    r.pass(1000);
+    assert_eq!(r.state(two.n), "stopped", "it didn't say that it may run twice");
+}
+
+#[test]
+fn a_job_the_user_paused_is_neither_stuck_nor_let_go_by_the_queue() {
+    let r = Rig::new();
+    let a = session("a");
+    let (one, two) = (r.runs(&a, ask(20)), r.runs(&a, ask(20)));
+    refused(r.q.pause(&a, one.n, true));
+    r.q.pause(&user(), one.n, true).unwrap();
+    r.holds(&one, 5 * GB, 8 * GB);
+    r.holds(&two, 21 * GB, 8 * GB);
+    r.pass(60 * MIN);
+    r.pass(60 * MIN);
+    assert!(r.frozen(&one) && r.frozen(&two));
+    assert!(r.q.list().unwrap()["stuck"].is_null());
+    r.host.0.lock().free = 60 * GB;
+    r.pass(1000);
+    assert!(r.frozen(&one) && !r.frozen(&two));
+    assert!(r.view(one.n)["review"].is_null(), "it isn't asked why it does nothing");
+    r.q.pause(&user(), one.n, false).unwrap();
+    assert!(!r.frozen(&one));
+}
+
+#[test]
+fn a_job_that_waits_alone_ends_only_when_this_host_can_never_give_it_more() {
+    let r = Rig::new();
+    let a = session("a");
+    let j = r.runs(&a, ask(20));
+    r.holds(&j, 21 * GB, 8 * GB);
+    r.pass(1000);
+    r.pass(MIN);
+    assert!(r.frozen(&j), "something outside the queue may end");
+    assert_eq!(r.q.list().unwrap()["needs"], json!([{ "kind": "outside", "num": j.n }]));
+    r.cancel(&a, j.n, true);
+    r.pass(1000);
+
+    let big = {
+        r.host.0.lock().free = 92 * GB;
+        // Up to 83.8 GB of the 84 there are to hand out.
+        r.runs(&a, Request { ram: 76 * GB + (200 << 20), name: Some("big".into()), ..ask(0) })
+    };
+    r.holds(&big, 77 * GB, 8 * GB);
+    r.pass(1000);
+    r.pass(1000);
+    r.ends(&a, &big, 143);
+    r.pass(1000);
+    assert_eq!(r.state(big.n), "failed");
+    assert!(r.view(big.n)["reason"].as_str().unwrap().contains("more memory than this host"));
+}
+
+#[test]
+fn the_user_gives_a_job_room_from_the_reserve_but_not_from_another_job() {
+    let r = Rig::new();
+    let a = session("a");
+    let (one, two) = (r.runs(&a, ask(20)), r.runs(&a, ask(20)));
+    r.holds(&one, 21 * GB, 10 * GB);
+    r.holds(&two, 20 * GB, 10 * GB);
+    r.pass(1000);
+    assert!(r.frozen(&one));
+    refused(r.q.extend(&a, one.n, GB, 0, None));
+    // 10 GB free, less the 1 and 2 that the two may still take.
+    assert!(refused(r.q.extend(&user(), one.n, 8 * GB, 0, None)).contains("not even in the reserve"));
+    let v = r.q.extend(&user(), one.n, 5 * GB, 0, None).unwrap();
+    assert!(v["from_reserve"].as_str().unwrap().contains("GB of RAM"), "{v}");
+    assert_eq!(v["ram"], 25 * GB);
+    assert!(!r.frozen(&one));
+}
+
+#[test]
+fn room_given_to_settle_a_stuck_queue_settles_only_that_one() {
+    let r = Rig::new();
+    let a = session("a");
+    let (one, two) = (r.runs(&a, ask(20)), r.runs(&a, ask(20)));
+    r.holds(&one, 21 * GB, 10 * GB);
+    r.holds(&two, 21 * GB, 10 * GB);
+    r.pass(1000);
+    r.pass(1000);
+    let stuck = || r.q.list().unwrap()["stuck"].clone();
+    let n = stuck()["n"].as_i64().unwrap();
+    assert!(refused(r.q.extend(&user(), one.n, GB, 0, Some(n - 1))).contains("settled already"));
+    assert!(r.frozen(&one));
+    let gives = stuck()["ways"][0]["reserve"].as_u64().unwrap();
+    r.q.extend(&user(), one.n, gives, 0, Some(n)).unwrap();
+    assert!(!r.frozen(&one) && r.frozen(&two));
+    // Someone else had the same question open.
+    refused(r.q.resolve(&user(), n, two.n));
+    refused(r.q.extend(&user(), two.n, gives, 0, Some(n)));
+    r.pass(1000);
+    assert!(stuck().is_null());
+}
+
+// ---------- stopping a job so that it can save ----------
+
+#[test]
+fn a_job_is_asked_in_the_one_way_it_chose_with_room_to_save() {
+    let r = Rig::new();
+    let a = session("a");
+    let j = r.runs(&a, resumable(10));
+    r.holds(&j, 10 * GB, 20 * GB);
+    r.pass(1000);
+    r.cancel(&a, j.n, false);
+    assert!(r.asked_by_file(&j));
+    assert!(r.host.0.lock().terminated.is_empty(), "a signal would end it before it looked");
+    let (high, max) = *r.host.0.lock().limits.last().unwrap();
+    assert_eq!((high, max), (27 * GB, 27 * GB), "20 free, 1 owed to itself, 3 for the host");
+    // That is counted: nothing starts into it.
+    let small = r.submit(&a, ask(1));
+    r.pass(1000);
+    assert_eq!(r.state(small), "queued");
+    r.saves(&a, &j);
+    r.ends(&a, &j, 0);
+    r.pass(1000);
+    assert_eq!(r.state(j.n), "cancelled", "whoever cancels a run wants it to end");
+    assert!(r.view(j.n)["reason"].as_str().unwrap().contains("it saved, confirmed"));
+    assert!(!r.asked_by_file(&j), "its files go with it");
+}
+
+#[test]
+fn a_stop_says_what_is_lost() {
+    let r = Rig::with(Settings {
+        stop_grace_ms: 10_000,
+        ..Default::default()
+    });
+    let a = session("a");
+    let reason = |confirm: bool, exits: bool| {
+        let j = r.runs(&a, resumable(1));
+        if confirm {
+            r.saves(&a, &j);
+            r.pass(1000);
+        }
+        r.cancel(&a, j.n, false);
+        if exits {
+            r.ends(&a, &j, 0);
+        } else {
+            r.pass(9_000);
+            assert!(r.host.0.lock().killed.is_empty());
+            r.pass(1_000);
+        }
+        r.pass(1000);
+        r.host.0.lock().killed.clear();
+        r.view(j.n)["reason"].as_str().unwrap().to_string()
+    };
+    assert!(reason(false, true).contains("without confirming"));
+    assert!(reason(false, false).contains("no checkpoint was ever confirmed"));
+    assert!(reason(true, false).contains("last confirmed checkpoint is from"));
+}
+
+#[test]
+fn a_cancelled_job_can_go_back_in_line_and_go_on_from_its_checkpoint() {
+    let r = Rig::new();
+    let a = session("a");
+    let j = r.runs(&a, Request { resume_with: Some("train --resume".into()), ..resumable(10) });
+    r.q.cancel(&a, j.n, false, true).unwrap();
+    r.q.tick();
+    r.saves(&a, &j);
+    r.ends(&a, &j, 0);
+    r.host.0.lock().free = 9 * GB;
+    r.pass(1000);
+    assert_eq!(r.state(j.n), "queued");
+    assert!(r.notices(&a, j.n).contains("from its checkpoint"));
+    assert!(r.typed_texts().is_empty(), "it asked for this itself");
+    refused(r.q.cancel(&a, j.n, false, true));
+    r.host.0.lock().free = 60 * GB;
+    r.pass(1000);
+    let v = r.q.follow(&a, j.n, 0).unwrap();
+    assert_eq!(v["grant"]["command"], json!(["sh", "-c", "train --resume"]));
+    assert_eq!(v["attempt"], 2);
+
+    // Cancelled while it was going to run again: then it doesn't.
+    let k = r.runs(&a, Request { rerun: true, name: Some("k".into()), ..ask(1) });
+    r.q.cancel(&a, k.n, false, true).unwrap();
+    r.cancel(&a, k.n, false);
+    r.ends(&a, &k, 0);
+    r.pass(1000);
+    assert_eq!(r.state(k.n), "cancelled");
+}
+
+#[test]
+fn the_end_of_one_start_told_late_is_not_the_end_of_the_next() {
+    let r = Rig::new();
+    let a = session("a");
+    let j = r.runs(&a, resumable(1));
+    r.q.cancel(&a, j.n, false, true).unwrap();
+    r.q.tick();
+    r.saves(&a, &j);
+    // The queue sees the cgroup empty before `job run` has said anything.
+    r.gone(j.pid);
+    r.pass(1000);
+    r.pass(1000);
+    assert_eq!((r.state(j.n).as_str(), r.view(j.n)["attempt"].as_i64()), ("starting", Some(2)));
+    r.q.exited(&a, j.n, Some(1), Exit::Code(0)).unwrap();
+    assert_eq!(r.state(j.n), "starting");
+    let (cgroup, token) = r.cgroup(&a, j.n);
+    let pid = r.pid(&cgroup);
+    r.q.redeem(&a, j.n, &token, pid).unwrap();
+    r.q.exited(&a, j.n, Some(2), Exit::Code(0)).unwrap();
+    r.gone(pid);
+    r.pass(1000);
+    assert_eq!(r.state(j.n), "done");
+}
+
+#[test]
+fn a_daemon_that_takes_over_in_the_middle_of_a_stop_carries_it_on() {
+    let mut r = Rig::new();
+    let a = session("a");
+    let (one, two) = both_wait(&r, ask(20), resumable(20));
+    let n = r.q.list().unwrap()["stuck"]["n"].as_i64().unwrap();
+    r.q.resolve(&user(), n, two.n).unwrap();
+    // Written down, and nothing done yet.
+    assert!(r.frozen(&two) && !r.asked_by_file(&two));
+    r.restart();
+    assert!(!r.frozen(&two) && r.asked_by_file(&two));
+    assert!(r.frozen(&one), "that one stays as it was");
+    // A freeze or a thaw that wasn't written down is put right as well.
+    r.host.0.lock().frozen.clear();
+    r.restart();
+    assert!(r.frozen(&one));
+    r.saves(&a, &two);
+    r.ends(&a, &two, 0);
+    r.pass(1000);
+    assert_eq!(r.state(two.n), "queued", "it can resume");
+}
+
+// ---------- a low-priority job at its TTL ----------
+
+#[test]
+fn a_low_priority_job_gives_way_at_its_ttl_to_one_that_waits_for_its_room() {
+    let r = Rig::new();
+    let a = session("a");
+    let low = |ram| Request { priority: -1, ttl_ms: Some(20 * MIN), ..resumable(ram) };
+    let j = r.runs(&a, low(40));
+    r.holds(&j, 40 * GB, 20 * GB);
+    r.work(&j.cgroup);
+    r.pass(20 * MIN);
+    assert_eq!(r.typed_texts().len(), 1, "nobody waits, so its owner is asked as ever");
+    r.q.keep(&a, j.n, None, None, None).unwrap();
+    r.saves(&a, &j);
+    let next = r.submit(&session("b"), ask(30));
+    r.pass(1000);
+    r.work(&j.cgroup);
+    r.pass(20 * MIN);
+    r.q.tick();
+    assert!(r.asked_by_file(&j));
+    assert!(r.view(j.n)["review"].is_null());
+    r.saves(&a, &j);
+    r.ends(&a, &j, 0);
+    r.host.0.lock().free = 60 * GB;
+    r.pass(1000);
+    assert_eq!(r.state(next), "starting");
+    assert_eq!(r.state(j.n), "queued", "not before the other");
+    assert!(r.view(j.n)["waits"]["text"].as_str().unwrap().contains("has started"));
+    assert_eq!(r.view(j.n)["ram"], 40 * GB, "it wasn't stopped for its size");
+    let told = r.typed_texts();
+    assert!(told.len() == 1 && told[0].contains("made way for job 2"), "{told:?}");
+}
+
+#[test]
+fn a_job_that_would_lose_its_work_is_not_made_to_give_way() {
+    let r = Rig::new();
+    let a = session("a");
+    let j = r.runs(&a, Request { priority: -1, ttl_ms: Some(20 * MIN), ..ask(40) });
+    r.holds(&j, 40 * GB, 20 * GB);
+    r.submit(&session("b"), ask(30));
+    r.work(&j.cgroup);
+    r.pass(20 * MIN);
+    r.q.tick();
+    assert!(r.host.0.lock().terminated.is_empty());
+    let told = r.typed_texts();
+    assert!(told.len() == 1 && told[0].contains("--requeue` lets others go first"), "{told:?}");
+    assert!(told[0].contains("from the start"));
+}
+
+// ---------- the right size next time ----------
+
+#[test]
+fn a_request_below_what_the_last_run_took_is_raised_and_one_without_a_size_gets_that() {
+    let r = Rig::new();
+    let a = session("a");
+    let named = |gb: u64| Request { name: Some("train".into()), ..ask(gb) };
+    assert!(refused(r.q.submit(&a, named(0), r.pid("/session"))).contains("--ram 13G"));
+    let j = r.runs(&a, named(10));
+    r.holds(&j, 13 * GB, 40 * GB);
+    r.pass(6000);
+    r.ends(&a, &j, 0);
+    r.pass(1000);
+    assert_eq!(r.state(j.n), "done");
+    let ram = |req: Request| {
+        let n = r.submit(&a, req);
+        let v = (r.view(n)["ram"].as_u64().unwrap() / GB, r.notices(&a, n));
+        r.cancel(&a, n, false);
+        v
+    };
+    assert_eq!(ram(named(0)).0, 15);
+    let (gb, said) = ram(named(10));
+    assert!(gb == 15 && said.contains("you asked for 10 GB") && said.contains("took 13 GB"), "{said}");
+    assert_eq!(ram(named(13)).0, 13, "enough, if only just");
+    assert_eq!(ram(Request { as_declared: true, ..named(10) }).0, 10);
+    assert_eq!(ram(Request { cwd: "/elsewhere".into(), ..named(10) }).0, 10);
+    r.host.0.lock().free = 30 * GB;
+    assert!(ram(named(40)).1.contains("with 15 GB of RAM it would start now"));
+    let v = r.q.history(&named(0)).unwrap();
+    assert_eq!(v["ask"]["ram"], 15 * GB);
+}
+
+#[test]
+fn a_job_lost_with_the_manager_runs_again_once_if_it_may() {
+    let r = Rig::new();
+    let a = session("a");
+    let lose = |j: &Runs, id: &str| {
+        r.gone(j.pid);
+        r.host.0.lock().manager.id = id.into();
+        r.q.exited(&a, j.n, None, Exit::Signal(9)).unwrap();
+        r.pass(1000);
+        r.pass(3000);
+    };
+    let j = r.runs(&a, Request { rerun: true, ..ask(1) });
+    lose(&j, "m2");
+    assert_eq!(r.state(j.n), "starting", "back in line, and it fits");
+    assert!(r.typed_texts()[0].contains("runs again"));
+    let (cgroup, token) = r.cgroup(&a, j.n);
+    let pid = r.pid(&cgroup);
+    r.q.redeem(&a, j.n, &token, pid).unwrap();
+    r.q.tick();
+    lose(&Runs { n: j.n, cgroup, pid }, "m3");
+    assert_eq!(r.state(j.n), "failed", "it may be what brings the machine down");
+}
+
+#[test]
+fn a_list_shows_the_last_ten_jobs_that_ended() {
+    let r = Rig::new();
+    let a = session("a");
+    for _ in 0..12 {
+        let j = r.runs(&a, ask(1));
+        r.ends(&a, &j, 0);
+        r.pass(1000);
+    }
+    let list = r.q.list().unwrap();
+    let shown: Vec<i64> = list["ended"].as_array().unwrap().iter().map(|j| j["num"].as_i64().unwrap()).collect();
+    assert_eq!(shown, (3..=12).rev().collect::<Vec<_>>());
+}
+
+// ---------- shared services ----------
+
+/// A request for a job whose work is done in ComfyUI.
+fn render(ram_gb: u64) -> Request {
+    Request { service: Some("comfyui".into()), vram: 6 * GB, ..ask(ram_gb) }
+}
+
+fn upkeep() -> Request {
+    Request { service: Some("comfyui".into()), maintenance: true, ..ask(1) }
+}
+
+impl Rig {
+    /// With a ComfyUI that holds `held` GB and does nothing.
+    fn with_comfy(held: u64) -> Rig {
+        Rig::with_comfy_and(held, "", Settings::default())
+    }
+
+    fn with_comfy_and(held: u64, more: &str, settings: Settings) -> Rig {
+        let r = Rig::with(settings);
+        let toml = "[service.comfyui]\nkind = \"comfyui\"\nunit = \"c.service\"\nurl = \"http://comfy\"\n";
+        std::fs::write(r.dir.join("jobs.toml"), format!("{toml}{more}")).unwrap();
+        let pid = r.pid("/comfy");
+        {
+            let mut m = r.host.0.lock();
+            m.comfy = Some(Comfy { run: "c1".into(), ..Default::default() });
+            m.held.insert("/comfy".into(), held * GB);
+            m.vram.insert(pid, 0);
+        }
+        r.look(0);
+        r
+    }
+
+    /// Time passes, and the service is looked at and then the machine.
+    fn look(&self, ms: i64) {
+        CLOCK.with(|c| c.set(c.get() + ms));
+        self.q.look_at_services(true);
+        self.q.tick();
+    }
+
+    fn comfy<T>(&self, f: impl FnOnce(&mut Comfy) -> T) -> T {
+        f(self.host.0.lock().comfy.as_mut().unwrap())
+    }
+
+    /// The job's client asks for an id and sends a prompt with it.
+    fn sends(&self, who: &Caller, j: &Runs) -> String {
+        let v = self.q.prompt_id(who, j.n).unwrap();
+        let id = v["prompt_id"].as_str().unwrap().to_string();
+        let one = (id.clone(), v["client_id"].as_str().unwrap().to_string());
+        self.comfy(|c| if c.running.is_empty() { c.running.push(one) } else { c.pending.push(one) });
+        id
+    }
+
+    /// The prompt that runs ends, and the next one is taken.
+    fn renders(&self, ok: bool) {
+        self.comfy(|c| {
+            let (id, _) = c.running.remove(0);
+            c.history.insert(id, ok);
+            if !c.pending.is_empty() {
+                let next = c.pending.remove(0);
+                c.running.push(next);
+            }
+        });
+    }
+
+    fn waits(&self, n: i64) -> String {
+        self.view(n)["waits"]["text"].as_str().unwrap_or("").to_string()
+    }
+}
+
+#[test]
+fn a_service_job_reserves_what_its_service_has_yet_to_take_and_has_it_alone() {
+    let r = Rig::with_comfy(30);
+    let (a, b) = (session("a"), session("b"));
+    // 60 GB are free and 8 kept back. ComfyUI holds 30 of the 70 already.
+    let one = r.runs(&a, render(70));
+    let v = r.q.follow(&a, one.n, 0).unwrap();
+    assert_eq!((v["held_ram"].as_u64(), v["ceiling"].as_u64()), (Some(30 * GB), Some(70 * GB)));
+    assert!(r.host.0.lock().limits.is_empty(), "nobody caps a service");
+
+    let two = r.submit(&b, render(20));
+    r.look(1000);
+    assert_eq!(r.waits(two), format!("comfyui is in use by job {}", one.n));
+    let small = r.submit(&b, ask(10));
+    r.look(1000);
+    assert_eq!(r.state(small), "starting", "12 GB are left beside it, and the other holds nothing back");
+
+    r.ends(&a, &one, 0);
+    r.look(1000);
+    r.look(1000);
+    assert_eq!(r.state(one.n), "done");
+    assert_eq!(r.state(two), "starting");
+    assert_eq!(r.view(one.n)["peak_ram"], 0, "none of its prompts ran, so nothing was its doing");
+}
+
+#[test]
+fn a_service_that_is_down_silent_or_busy_with_other_work_takes_no_job() {
+    let r = Rig::with_comfy(1);
+    let a = session("a");
+    r.comfy(|c| c.running.push(("p".into(), "browser".into())));
+    let n = r.submit(&a, render(10));
+    r.look(1000);
+    assert!(r.waits(n).contains("from outside the queue: 1 running, 0 waiting"), "{}", r.waits(n));
+    r.comfy(|c| (c.running.clear(), c.silent = true));
+    r.look(1000);
+    assert!(r.waits(n).contains("doesn't answer: connection refused"), "{}", r.waits(n));
+    let was = r.host.0.lock().comfy.take();
+    r.look(1000);
+    assert!(r.waits(n).contains("isn't running (c.service)"), "{}", r.waits(n));
+    refused(r.q.start_now(&user(), n));
+    // Looked at too long ago.
+    r.host.0.lock().comfy = was;
+    r.comfy(|c| c.silent = false);
+    r.look(1000);
+    assert_eq!(r.state(n), "starting");
+
+    let why = refused(r.q.submit(&a, Request { service: Some("other".into()), ..ask(1) }, r.pid("/session")));
+    assert!(why.contains("There is comfyui"), "{why}");
+    refused(r.q.submit(&a, Request { maintenance: true, ..ask(1) }, r.pid("/session")));
+}
+
+#[test]
+fn a_service_job_is_over_when_its_prompts_are() {
+    let r = Rig::with_comfy(1);
+    let a = session("a");
+    let j = r.runs(&a, render(10));
+    assert!(matches!(r.q.prompt_id(&session("b"), j.n), Err(JobError::NotYours(_))));
+    r.sends(&a, &j);
+    r.sends(&a, &j);
+    r.ends(&a, &j, 0);
+    r.look(1000);
+    r.look(20_000);
+    assert_eq!(r.state(j.n), "running", "the client is only a client");
+    assert!(r.typed_texts().is_empty(), "nothing to ask: they are in its queue");
+    r.renders(true);
+    r.look(1000);
+    assert_eq!(r.view(j.n)["prompts"], json!({ "done": 1, "failed": 0, "there": 1, "unseen": 0 }));
+    r.renders(true);
+    r.look(1000);
+    assert_eq!(r.state(j.n), "done");
+
+    // One of two fails, whatever the client says.
+    let j = r.runs(&a, render(10));
+    r.sends(&a, &j);
+    r.sends(&a, &j);
+    r.renders(false);
+    r.look(1000);
+    r.renders(true);
+    r.ends(&a, &j, 0);
+    r.look(1000);
+    assert_eq!(r.state(j.n), "failed");
+    assert_eq!(r.view(j.n)["reason"], "of 2 prompts for comfyui, 1 failed");
+
+    // One that only gave its name is followed as well as that allows.
+    let j = r.runs(&a, render(10));
+    let unit = j.cgroup.rsplit('/').next().unwrap().trim_end_matches(".scope").to_string();
+    r.comfy(|c| c.running.push(("own-id".into(), unit)));
+    r.look(1000);
+    r.ends(&a, &j, 0);
+    r.look(1000);
+    assert_eq!(r.state(j.n), "running");
+    r.renders(true);
+    r.look(1000);
+    assert_eq!(r.state(j.n), "done");
+}
+
+#[test]
+fn a_prompt_nobody_has_seen_keeps_the_job_until_someone_settles_it() {
+    let mut r = Rig::with_comfy(1);
+    let a = session("a");
+    let j = r.runs(&a, render(40));
+    let id = r.q.prompt_id(&a, j.n).unwrap()["prompt_id"].as_str().unwrap().to_string();
+    r.ends(&a, &j, 1);
+    r.look(1000);
+    r.look(13_000);
+    assert!(r.typed_texts().is_empty(), "it may be on its way");
+    r.look(2_000);
+    let told = r.typed_texts();
+    assert!(told.len() == 1 && told[0].contains("1 prompt it was to send never turned up"), "{told:?}");
+    assert_eq!(r.q.list().unwrap()["needs"], json!([{ "kind": "client", "num": j.n }]));
+    // What it may still take isn't given away: 60 free, 8 kept back, 39 owed.
+    let n = r.submit(&a, ask(20));
+    r.look(1000);
+    assert_eq!(r.state(n), "queued");
+    r.restart();
+    r.look(1000);
+    assert_eq!(r.state(j.n), "running", "nor by a daemon that takes over");
+    assert!(r.typed_texts().is_empty());
+
+    r.cancel(&a, j.n, false);
+    r.look(1000);
+    assert_eq!(r.state(j.n), "cancelled");
+    r.look(1000);
+    assert_eq!(r.state(n), "starting");
+    // And then it does turn up.
+    r.comfy(|c| c.running.push((id.clone(), "x".into())));
+    r.look(1000);
+    assert_eq!(r.comfy(|c| c.interrupted.clone()), [id]);
+    let told = r.typed_texts();
+    assert!(told.len() == 1 && told[0].contains("turned up in comfyui after all"), "{told:?}");
+    r.look(1000);
+    assert!(r.typed_texts().is_empty());
+}
+
+#[test]
+fn an_unseen_prompt_is_given_up_by_time_only_where_that_is_set() {
+    let r = Rig::with_comfy_and(1, "unknown_release = \"10m\"\n", Settings::default());
+    let a = session("a");
+    let j = r.runs(&a, render(10));
+    r.q.prompt_id(&a, j.n).unwrap();
+    r.ends(&a, &j, 0);
+    r.look(9 * MIN);
+    assert_eq!(r.state(j.n), "running");
+    r.look(2 * MIN);
+    assert_eq!(r.state(j.n), "failed");
+    assert_eq!(r.view(j.n)["reason"], "of 1 prompt for comfyui, 1 never seen there");
+}
+
+#[test]
+fn only_its_own_prompt_counts_as_a_jobs_growth_and_a_service_is_never_frozen() {
+    let r = Rig::with_comfy(30);
+    let a = session("a");
+    let j = r.runs(&a, render(20));
+    r.sends(&a, &j);
+    let holds = |held: u64, free: u64| {
+        let mut m = r.host.0.lock();
+        m.held.insert("/comfy".into(), held * GB);
+        m.free = free * GB;
+    };
+    r.look(1000);
+    assert_eq!(r.view(j.n)["ram"], 20 * GB, "the other 10 were there before");
+    // Someone's own render grows it.
+    let mine = r.comfy(|c| std::mem::replace(&mut c.running, vec![("p".into(), "browser".into())]));
+    holds(40, 50);
+    r.look(1000);
+    assert_eq!((r.view(j.n)["ram"].as_u64(), r.view(j.n)["peak_ram"].as_u64()), (Some(20 * GB), Some(0)));
+    r.comfy(|c| c.running = mine);
+    r.look(1000);
+    assert_eq!(r.view(j.n)["ram"], 44 * GB);
+    assert_eq!(r.view(j.n)["peak_ram"], 40 * GB);
+
+    holds(45, 8);
+    r.look(1000);
+    let small = r.submit(&a, ask(1));
+    r.look(1000);
+    r.look(1000);
+    assert!(r.host.0.lock().frozen.is_empty());
+    assert_eq!(r.state(small), "queued");
+    let told = r.typed_texts();
+    assert!(told.len() == 1 && told[0].contains("comfyui has outgrown the 44 GB"), "{told:?}");
+    refused(r.q.pause(&user(), j.n, true));
+
+    holds(52, 2);
+    r.look(1000);
+    r.look(0);
+    assert_eq!(r.comfy(|c| c.interrupted.len()), 1, "before the machine runs out");
+    r.gone(j.pid);
+    r.look(1000);
+    assert_eq!(r.state(j.n), "killed");
+    assert!(r.view(j.n)["report"].as_str().unwrap().contains("true peak isn't known"));
+}
+
+#[test]
+fn gpu_memory_a_service_takes_because_it_is_free_is_no_overrun() {
+    let r = Rig::with_comfy(1);
+    let a = session("a");
+    let again = || Request { name: Some("frame".into()), ..render(10) };
+    let j = r.runs(&a, again());
+    r.sends(&a, &j);
+    {
+        let mut m = r.host.0.lock();
+        for v in m.vram.values_mut() {
+            *v = 11 * GB;
+        }
+    }
+    r.look(1000);
+    r.look(1000);
+    r.look(5000);
+    assert_eq!(r.view(j.n)["vram"], 6 * GB);
+    assert_eq!(r.view(j.n)["held_vram"], 11 * GB, "it is taken all the same");
+    let small = r.submit(&a, ask(1));
+    r.look(1000);
+    assert_eq!(r.state(small), "starting", "nothing waits for it to get more");
+    r.renders(true);
+    r.ends(&a, &j, 0);
+    r.look(1000);
+    assert_eq!(r.state(j.n), "done");
+    assert!(!r.view(j.n)["report"].to_string().contains("GPU"), "{}", r.view(j.n)["report"]);
+    let next = r.submit(&a, again());
+    assert_eq!(r.view(next)["vram"], 6 * GB);
+}
+
+#[test]
+fn cancelling_takes_out_only_the_jobs_own_prompts() {
+    let r = Rig::with_comfy(1);
+    let a = session("a");
+    let j = r.runs(&a, render(10));
+    let first = r.sends(&a, &j);
+    r.sends(&a, &j);
+    r.comfy(|c| c.pending.push(("theirs".into(), "browser".into())));
+    r.look(1000);
+    r.cancel(&a, j.n, false);
+    refused(r.q.prompt_id(&a, j.n));
+    r.look(0);
+    assert_eq!(r.comfy(|c| (c.interrupted.clone(), c.pending.len(), c.pending[0].0.clone())), (vec![first], 1, "theirs".into()));
+    r.gone(j.pid);
+    r.look(1000);
+    assert_eq!(r.state(j.n), "cancelled");
+
+    // One that saves is asked first: its last frame may be nearly there.
+    r.comfy(|c| c.pending.clear());
+    let j = r.runs(&a, Request { resumable: true, ..render(10) });
+    r.sends(&a, &j);
+    r.look(1000);
+    r.cancel(&a, j.n, false);
+    r.look(1000);
+    assert_eq!(r.comfy(|c| c.interrupted.len()), 1);
+    r.renders(true);
+    r.saves(&a, &j);
+    r.ends(&a, &j, 0);
+    r.look(1000);
+    assert_eq!(r.state(j.n), "cancelled");
+}
+
+#[test]
+fn what_a_service_that_was_restarted_had_is_lost() {
+    let r = Rig::with_comfy(1);
+    let a = session("a");
+    let j = r.runs(&a, render(10));
+    r.sends(&a, &j);
+    r.q.prompt_id(&a, j.n).unwrap();
+    r.look(1000);
+    r.host.0.lock().comfy = Some(Comfy { run: "c2".into(), ..Default::default() });
+    r.look(1000);
+    let told = r.typed_texts();
+    assert!(told.len() == 1 && told[0].contains("restarted or died") && told[0].contains("2 of its prompts"), "{told:?}");
+    // The client may go on with the new one.
+    r.sends(&a, &j);
+    r.renders(true);
+    r.ends(&a, &j, 0);
+    r.look(1000);
+    assert_eq!(r.state(j.n), "failed");
+    assert_eq!(r.view(j.n)["reason"], "of 3 prompts for comfyui, 2 lost when it was restarted or died");
+}
+
+#[test]
+fn an_idle_service_drops_its_models_for_the_first_in_line_only() {
+    let r = Rig::with_comfy(40);
+    let a = session("a");
+    r.host.0.lock().free = 30 * GB;
+    r.comfy(|c| c.running.push(("p".into(), "browser".into())));
+    let n = r.submit(&a, ask(40));
+    r.look(1000);
+    r.look(1000);
+    assert_eq!(r.comfy(|c| c.freed), 0, "it is at work");
+    r.comfy(|c| c.running.clear());
+    r.look(1000);
+    r.look(1000);
+    assert_eq!(r.comfy(|c| c.freed), 1);
+    r.look(30_000);
+    r.look(1000);
+    assert_eq!(r.comfy(|c| c.freed), 1, "not again and again");
+    r.host.0.lock().held.insert("/comfy".into(), GB / 2);
+    r.look(60_000);
+    r.look(1000);
+    assert_eq!(r.comfy(|c| c.freed), 1, "there is nothing left to drop");
+    r.cancel(&a, n, false);
+
+    // Its own job counts what it holds as there already.
+    r.host.0.lock().held.insert("/comfy".into(), 40 * GB);
+    r.submit(&a, render(80));
+    r.look(60_000);
+    r.look(1000);
+    assert_eq!(r.comfy(|c| c.freed), 1);
+}
+
+#[test]
+fn a_restart_waits_for_everyones_work_and_holds_the_service_until_it_answers() {
+    let r = Rig::with_comfy(1);
+    let (a, b) = (session("a"), session("b"));
+    r.comfy(|c| c.running.push(("p".into(), "browser".into())));
+    let n = r.submit(&a, Request { restart: true, ..upkeep() });
+    let next = r.submit(&b, render(10));
+    r.look(1000);
+    assert_eq!(r.state(n), "queued");
+    r.comfy(|c| c.running.clear());
+    r.look(1000);
+    assert_eq!(r.state(n), "starting");
+
+    // Someone was quicker.
+    r.comfy(|c| c.running.push(("q".into(), "browser".into())));
+    let (cgroup, token) = r.cgroup(&a, n);
+    let pid = r.pid(&cgroup);
+    assert!(refused(r.q.redeem(&a, n, &token, pid)).contains("given other work"));
+    assert_eq!(r.state(n), "queued");
+    r.gone(pid);
+    r.comfy(|c| c.running.clear());
+    r.look(1000);
+    let (cgroup, token) = r.cgroup(&a, n);
+    let pid = r.pid(&cgroup);
+    assert_eq!(r.q.redeem(&a, n, &token, pid).unwrap()["restart"], "comfyui");
+
+    assert!(matches!(r.q.restart_service(&b, "comfyui", Some(n), false), Err(JobError::NotYours(_))));
+    refused(r.q.restart_service(&a, "comfyui", None, true));
+    assert!(refused(r.q.restart_service(&user(), "comfyui", None, false)).contains(&format!("job {n}")));
+    r.q.restart_service(&a, "comfyui", Some(n), false).unwrap();
+    assert_eq!(r.host.0.lock().restarts, 1);
+    r.ends(&a, &Runs { n, cgroup, pid }, 0);
+    r.look(1000);
+    r.look(20_000);
+    assert_eq!((r.state(n).as_str(), r.state(next).as_str()), ("running", "queued"), "it doesn't answer yet");
+    assert!(r.typed_texts().is_empty());
+    r.comfy(|c| c.silent = false);
+    r.look(1000);
+    r.look(1000);
+    assert_eq!((r.state(n).as_str(), r.state(next).as_str()), ("done", "starting"));
+}
+
+#[test]
+fn where_the_user_keeps_maintenance_to_themselves_it_waits_for_them() {
+    let r = Rig::with_comfy_and(1, "maintenance = \"user\"\n", Settings::default());
+    let a = session("a");
+    let n = r.submit(&a, upkeep());
+    r.look(60 * MIN);
+    assert_eq!(r.state(n), "queued");
+    assert_eq!(r.q.list().unwrap()["needs"], json!([{ "kind": "allow", "num": n }]));
+    refused(r.q.start_now(&a, n));
+    r.comfy(|c| c.running.push(("p".into(), "browser".into())));
+    r.look(1000);
+    r.q.start_now(&user(), n).unwrap();
+    let (cgroup, token) = r.cgroup(&a, n);
+    let pid = r.pid(&cgroup);
+    r.q.redeem(&a, n, &token, pid).unwrap();
+}
+
+#[test]
+fn a_low_priority_job_lets_go_of_its_service_at_its_ttl() {
+    let r = Rig::with_comfy(1);
+    let a = session("a");
+    let j = r.runs(&a, Request { priority: -1, ttl_ms: Some(20 * MIN), resumable: true, ..render(10) });
+    let next = r.submit(&session("b"), render(10));
+    r.look(1000);
+    r.work(&j.cgroup);
+    r.look(20 * MIN);
+    r.q.tick();
+    assert!(r.asked_by_file(&j));
+    r.saves(&a, &j);
+    r.ends(&a, &j, 0);
+    r.look(1000);
+    r.look(1000);
+    assert_eq!((r.state(j.n).as_str(), r.state(next).as_str()), ("queued", "starting"));
+}
+
+#[test]
+fn a_broken_jobs_toml_leaves_the_services_as_they_were() {
+    let r = Rig::with_comfy(1);
+    std::fs::write(r.dir.join("jobs.toml"), "[service.comfyui]\nunit = 5\n").unwrap();
+    r.look(1000);
+    let v = r.q.list().unwrap();
+    assert_eq!(v["services"][0]["name"], "comfyui");
+    assert!(v["services_error"].as_str().unwrap().contains("unit"));
+    r.submit(&session("a"), render(1));
+    std::fs::write(r.dir.join("jobs.toml"), "").unwrap();
+    r.look(1000);
+    assert_eq!(r.q.list().unwrap()["services"], json!([]));
+    assert!(r.waits(1).contains("isn't in jobs.toml any more"));
 }

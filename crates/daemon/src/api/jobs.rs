@@ -39,6 +39,11 @@ pub fn user_routes(state: &AppState) -> Router<AppState> {
         .route("/api/jobs/:num/release", post(release))
         .route("/api/jobs/:num/priority", post(priority))
         .route("/api/jobs/:num/start", get(could_start).post(start))
+        .route("/api/jobs/:num/pause", post(pause))
+        .route("/api/jobs/:num/resume", post(resume))
+        .route("/api/jobs/:num/extend", post(extend))
+        .route("/api/jobs/stuck/resolve", post(resolve))
+        .route("/api/jobs/services/:name/free", post(free_service))
         .route("/api/jobs/hold-all", post(hold_all))
         .route("/api/jobs/release-all", post(release_all))
         .route("/api/jobs/order/reset", post(automatic_order))
@@ -52,12 +57,16 @@ fn routes(prefix: &str) -> Router<AppState> {
         .route(prefix, get(list).post(submit))
         .route(&format!("{prefix}/fit"), post(fit))
         .route(&format!("{prefix}/who"), get(who_is))
+        .route(&format!("{prefix}/history"), post(history))
+        .route(&format!("{prefix}/services"), get(services))
+        .route(&format!("{prefix}/services/:name/restart"), post(restart_service))
         .route(&format!("{prefix}/:num"), get(show))
         .route(&format!("{prefix}/:num/follow"), get(follow))
         .route(&format!("{prefix}/:num/redeem"), post(redeem))
         .route(&format!("{prefix}/:num/exited"), post(exited))
         .route(&format!("{prefix}/:num/keep"), post(keep))
         .route(&format!("{prefix}/:num/cancel"), post(cancel))
+        .route(&format!("{prefix}/:num/prompt-id"), post(prompt_id))
 }
 
 impl From<JobError> for AppError {
@@ -69,6 +78,7 @@ impl From<JobError> for AppError {
                 StatusCode::FORBIDDEN,
                 format!("job {n} belongs to another session"),
             ),
+            JobError::Incomplete(why) => (StatusCode::BAD_REQUEST, why),
             JobError::Refused(why) => (StatusCode::UNPROCESSABLE_ENTITY, why),
             JobError::Conflict(why) => (StatusCode::CONFLICT, why),
             JobError::Failed(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
@@ -220,6 +230,13 @@ async fn fit(State(state): State<AppState>, Json(body): Json<Fit>) -> Result<Jso
     Ok(Json(off(move || jobs.fit(&body.request)).await?))
 }
 
+/// The last runs of the job a request describes: only its name, command and
+/// directory count.
+async fn history(State(state): State<AppState>, Json(body): Json<Fit>) -> Result<Json<Value>, AppError> {
+    let jobs = state.jobs.clone();
+    Ok(Json(off(move || jobs.history(&body.request)).await?))
+}
+
 async fn show(State(state): State<AppState>, Path(num): Path<i64>) -> Result<Json<Value>, AppError> {
     let jobs = state.jobs.clone();
     Ok(Json(json!({ "job": off(move || jobs.show(num)).await? })))
@@ -276,6 +293,7 @@ async fn redeem(
 #[derive(Deserialize)]
 struct Exited {
     exit: Exit,
+    attempt: Option<u32>,
 }
 
 async fn exited(
@@ -285,7 +303,7 @@ async fn exited(
     Json(body): Json<Exited>,
 ) -> Result<Json<Value>, AppError> {
     let jobs = state.jobs.clone();
-    off(move || jobs.exited(&who, num, body.exit)).await?;
+    off(move || jobs.exited(&who, num, body.attempt, body.exit)).await?;
     Ok(Json(json!({})))
 }
 
@@ -311,6 +329,9 @@ async fn keep(
 struct Cancel {
     #[serde(default)]
     now: bool,
+    /// Back in line once it has saved and stopped.
+    #[serde(default)]
+    requeue: bool,
 }
 
 async fn cancel(
@@ -320,8 +341,53 @@ async fn cancel(
     Json(body): Json<Cancel>,
 ) -> Result<Json<Value>, AppError> {
     let jobs = state.jobs.clone();
-    let job = off(move || jobs.cancel(&who, num, body.now)).await?;
+    let job = off(move || jobs.cancel(&who, num, body.now, body.requeue)).await?;
     Ok(Json(json!({ "job": job })))
+}
+
+/// An id for something the job is about to send to its service.
+async fn prompt_id(
+    State(state): State<AppState>,
+    Asking(who): Asking,
+    Path(num): Path<i64>,
+) -> Result<Json<Value>, AppError> {
+    let jobs = state.jobs.clone();
+    Ok(Json(off(move || jobs.prompt_id(&who, num)).await?))
+}
+
+async fn services(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
+    let jobs = state.jobs.clone();
+    Ok(Json(off(move || jobs.services()).await?))
+}
+
+#[derive(Deserialize)]
+struct Restart {
+    /// The maintenance job that holds the service. Only the user can do
+    /// without.
+    job: Option<i64>,
+    /// Whatever the service is working on.
+    #[serde(default)]
+    anyway: bool,
+}
+
+async fn restart_service(
+    State(state): State<AppState>,
+    Asking(who): Asking,
+    Path(name): Path<String>,
+    Json(body): Json<Restart>,
+) -> Result<Json<Value>, AppError> {
+    let jobs = state.jobs.clone();
+    Ok(Json(off(move || jobs.restart_service(&who, &name, body.job, body.anyway)).await?))
+}
+
+async fn free_service(
+    State(state): State<AppState>,
+    Asking(who): Asking,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, AppError> {
+    let jobs = state.jobs.clone();
+    off(move || jobs.free_service(&who, &name)).await?;
+    Ok(Json(json!({})))
 }
 
 #[derive(Deserialize)]
@@ -425,6 +491,63 @@ async fn could_start(
 ) -> Result<Json<Value>, AppError> {
     let jobs = state.jobs.clone();
     Ok(Json(off(move || jobs.could_start(num)).await?))
+}
+
+async fn pause(
+    State(state): State<AppState>,
+    Asking(who): Asking,
+    Path(num): Path<i64>,
+) -> Result<Json<Value>, AppError> {
+    let jobs = state.jobs.clone();
+    Ok(Json(json!({ "job": off(move || jobs.pause(&who, num, true)).await? })))
+}
+
+async fn resume(
+    State(state): State<AppState>,
+    Asking(who): Asking,
+    Path(num): Path<i64>,
+) -> Result<Json<Value>, AppError> {
+    let jobs = state.jobs.clone();
+    Ok(Json(json!({ "job": off(move || jobs.pause(&who, num, false)).await? })))
+}
+
+#[derive(Deserialize)]
+struct Extend {
+    #[serde(default)]
+    ram: u64,
+    #[serde(default)]
+    vram: u64,
+    /// The stuck state this settles, if it is meant to.
+    stuck: Option<i64>,
+}
+
+async fn extend(
+    State(state): State<AppState>,
+    Asking(who): Asking,
+    Path(num): Path<i64>,
+    Json(body): Json<Extend>,
+) -> Result<Json<Value>, AppError> {
+    let jobs = state.jobs.clone();
+    let job = off(move || jobs.extend(&who, num, body.ram, body.vram, body.stuck)).await?;
+    Ok(Json(json!({ "job": job })))
+}
+
+#[derive(Deserialize)]
+struct Resolve {
+    /// The stuck state the choice was made for.
+    n: i64,
+    /// The job to stop.
+    stop: i64,
+}
+
+async fn resolve(
+    State(state): State<AppState>,
+    Asking(who): Asking,
+    Json(body): Json<Resolve>,
+) -> Result<Json<Value>, AppError> {
+    let jobs = state.jobs.clone();
+    let job = off(move || jobs.resolve(&who, body.n, body.stop)).await?;
+    Ok(Json(json!({ "job": job })))
 }
 
 async fn hold_all(State(state): State<AppState>, Asking(who): Asking) -> Result<Json<Value>, AppError> {

@@ -20,11 +20,21 @@ use super::admit::{self, ceiling, HostNow, Limits, Need, Running, Short, Waiting
 use super::forward::Owner;
 use super::host::{GpuUse, Group, Host, Manager};
 use super::job::{
-    Cause, CpuUse, Exit, Grant, Job, Proc, Request, Review, State, Stop, MEASURED_MS,
+    suggested, After, AtService, Cause, CpuUse, Exit, Grant, Job, Pause, PauseWhy, Proc, Request, Review,
+    Sent, State, Stop, StopBy, StopWhy, MEASURED_MS,
 };
 use super::journal::Journal;
-use super::settings::Settings;
+use super::papers::Papers;
+use super::services::{Fate, Maintenance};
+use super::settings::{OnStuck, Settings};
 use super::units::{duration, size};
+use room::{Starving, Stuck};
+use shared::Shared;
+use stops::{begin_stop, carry_on, helper_of, requeue, runs_again, thaw};
+
+mod room;
+mod shared;
+mod stops;
 
 const TICK: Duration = Duration::from_secs(1);
 /// How long a command's own processes may take to follow it.
@@ -48,12 +58,18 @@ const MANAGER_EVERY_MS: i64 = 2_000;
 const GPU_EVERY_MS: i64 = 3_000;
 /// How often to ask the daemon that keeps the queue for notices.
 const NOTICES_EVERY_MS: i64 = 5_000;
+/// Ended jobs a list shows, the latest first. The journal keeps them all.
+const ENDED_SHOWN: usize = 10;
+/// How old what a list says of a service may be.
+const SERVICE_LIST_MS: i64 = 5_000;
 const NOTICES_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone)]
 pub struct Paths {
     pub owner: PathBuf,
     pub journal: PathBuf,
+    /// The services jobs may use, as the user set them up.
+    pub services: PathBuf,
     /// Whether this daemon may keep the queue, or only passes requests on to
     /// the one that does.
     pub may_own: bool,
@@ -74,6 +90,8 @@ pub enum JobError {
     Off(String),
     NoSuchJob(i64),
     NotYours(i64),
+    /// The request leaves out something it must say.
+    Incomplete(String),
     /// The request is one the queue will never grant.
     Refused(String),
     /// Not in the job's present state.
@@ -109,6 +127,8 @@ pub struct ToType {
 pub enum What {
     Review(i64),
     Letter(i64),
+    /// The job is paused; and the stuck state it is in, or 0.
+    Paused(i64, i64),
 }
 
 pub struct JobQueue {
@@ -123,6 +143,9 @@ pub struct JobQueue {
     off: Mutex<String>,
     changed: watch::Sender<u64>,
     poke: (Mutex<bool>, Condvar),
+    poke_services: (Mutex<bool>, Condvar),
+    /// Held by whoever looks at the services.
+    looking: Mutex<()>,
     /// When the queue's owner was last asked for notices.
     asked_at: Mutex<i64>,
     /// Wall clock, in ms. Tests set their own.
@@ -149,6 +172,12 @@ struct Owned {
     /// Scopes of grants that weren't taken up, and since when. One whose
     /// `job run` was killed while systemd made it stays, empty or failed.
     untaken: Vec<(String, i64)>,
+    papers: Papers,
+    starving: Starving,
+    stuck: Option<Stuck>,
+    shared: Shared,
+    /// When something was last looked at.
+    at: i64,
 }
 
 /// Something that waits for the user.
@@ -161,6 +190,13 @@ pub enum Needs {
     Review(i64),
     /// This job is short of memory that no job holds.
     Outside(i64),
+    /// Every running job waits for room: the number of this stuck state.
+    Stuck(i64),
+    /// This job's command is over, and what it was to send to its service
+    /// never turned up.
+    Client(i64),
+    /// This job takes a service out of use, which only the user may allow.
+    Allow(i64),
 }
 
 /// The queue at a glance.
@@ -180,6 +216,15 @@ struct Live {
     /// When that was.
     measured_at: i64,
     pids: Vec<u32>,
+    /// The GPU it was last seen on.
+    gpu: Option<String>,
+    frozen: bool,
+    /// Its command, not only something it left behind.
+    main_runs: bool,
+    /// The room and the request of its stop are in place.
+    stop_ready: bool,
+    /// Its service works for it now.
+    mine: bool,
     idle_since: Option<i64>,
     idle_from_us: u64,
     oom: bool,
@@ -194,6 +239,8 @@ struct Live {
 #[derive(Default)]
 struct Look {
     groups: HashMap<i64, Option<Group>>,
+    services: HashMap<String, Option<Group>>,
+    cgroups: HashMap<i64, String>,
     memory: Option<(u64, u64)>,
     gpus: Option<(Vec<GpuUse>, Vec<admit::GpuNow>)>,
     manager: Option<Manager>,
@@ -227,6 +274,8 @@ impl JobQueue {
             off: Mutex::new(off),
             changed: watch::channel(0).0,
             poke: (Mutex::new(false), Condvar::new()),
+            poke_services: (Mutex::new(false), Condvar::new()),
+            looking: Mutex::new(()),
             asked_at: Mutex::new(0),
             clock: crate::util::now_millis,
         }
@@ -241,17 +290,27 @@ impl JobQueue {
         }
         // Once here, so the first sessions launched are told of the queue.
         self.tick();
+        self.every_second("jobs", |q| q.tick(), |q| &q.poke);
+        self.every_second("job-services", |q| q.look_at_services(false), |q| &q.poke_services);
+    }
+
+    /// Do `work` once a second, and sooner when poked.
+    fn every_second(
+        self: &Arc<Self>,
+        name: &str,
+        work: impl Fn(&JobQueue) + Send + 'static,
+        poke: impl Fn(&JobQueue) -> &(Mutex<bool>, Condvar) + Send + 'static,
+    ) {
         let this = self.clone();
-        let spawned = std::thread::Builder::new()
-            .name("jobs".into())
-            .spawn(move || loop {
-                this.tick();
-                let mut poked = this.poke.0.lock();
-                if !*poked {
-                    this.poke.1.wait_for(&mut poked, TICK);
-                }
-                *poked = false;
-            });
+        let spawned = std::thread::Builder::new().name(name.into()).spawn(move || loop {
+            work(&this);
+            let (flag, bell) = poke(&this);
+            let mut poked = flag.lock();
+            if !*poked {
+                bell.wait_for(&mut poked, TICK);
+            }
+            *poked = false;
+        });
         if let Err(e) = spawned {
             tracing::error!("the job queue has no thread to run on: {e}");
         }
@@ -286,6 +345,12 @@ impl JobQueue {
     }
 
     fn wake(&self) {
+        self.poke_tick();
+        *self.poke_services.0.lock() = true;
+        self.poke_services.1.notify_one();
+    }
+
+    fn poke_tick(&self) {
         *self.poke.0.lock() = true;
         self.poke.1.notify_one();
     }
@@ -324,13 +389,15 @@ impl JobQueue {
             }
             return;
         }
-        let Some((cgroups, wants_gpu, wants_manager)) = self.owned.lock().as_ref().and_then(|o| {
+        let Some((cgroups, services, wants_gpu, wants_manager)) = self.owned.lock().as_ref().and_then(|o| {
             let active = !o.jobs.is_empty() || !o.untaken.is_empty();
             if !active && !look_anyway {
                 return None;
             }
             let gpu_jobs = o.jobs.iter().any(|j| need_of(j).gpu());
             let waiting = o.jobs.iter().any(|j| j.state == State::Queued);
+            // Also of a job that declared no GPU memory and takes some.
+            let running = o.jobs.iter().any(|j| j.state == State::Running);
             let settling = o.live.values().any(|l| l.gone_at.is_some());
             Some((
                 o.jobs
@@ -338,7 +405,12 @@ impl JobQueue {
                     .filter(|j| j.state == State::Running)
                     .filter_map(|j| Some((j.num, j.cgroup.clone()?)))
                     .collect::<Vec<_>>(),
-                look_anyway || (gpu_jobs && (waiting || now - o.gpus_at >= GPU_EVERY_MS)),
+                o.shared
+                    .known
+                    .iter()
+                    .filter_map(|(name, s)| Some((name.clone(), s.unit.as_ref()?.cgroup.clone())))
+                    .collect::<Vec<_>>(),
+                look_anyway || ((gpu_jobs || running) && ((gpu_jobs && waiting) || now - o.gpus_at >= GPU_EVERY_MS)),
                 look_anyway || waiting || settling || now - o.manager_at >= MANAGER_EVERY_MS,
             ))
         }) else {
@@ -350,6 +422,10 @@ impl JobQueue {
         let mut look = Look::default();
         for (num, cgroup) in cgroups {
             look.groups.insert(num, host.group(&cgroup));
+            look.cgroups.insert(num, cgroup);
+        }
+        for (name, cgroup) in services {
+            look.services.insert(name, host.group(&cgroup));
         }
         if wants_gpu {
             let used = host.gpu_use();
@@ -366,12 +442,25 @@ impl JobQueue {
         let mut owned = self.owned.lock();
         let Some(o) = owned.as_mut() else { return };
         let waits_changed = o.step(look, host, &self.settings, now);
+        // A stop that was decided just now is carried out by the next look,
+        // once it is written down.
+        let more = o.jobs.iter().any(|j| j.stop.as_ref().is_some_and(|s| !s.asked));
         let needs = o.needs(now);
         let needs_changed = needs != o.needs;
         o.needs = needs;
+        self.write_down(o, waits_changed || needs_changed);
+        drop(owned);
+        if more {
+            self.wake();
+        }
+    }
+
+    /// Write down what changed, and tell those who follow the queue. `news`:
+    /// something changed that isn't written down.
+    fn write_down(&self, o: &mut Owned, news: bool) {
         match o.flush() {
             Ok(changed) => {
-                if changed || waits_changed || needs_changed {
+                if changed || news {
                     self.changed.send_modify(|v| *v += 1);
                 }
             }
@@ -414,7 +503,13 @@ impl JobQueue {
 
         let journal = Journal::open(&paths.journal)?;
         let jobs = journal.active()?;
+        let papers = Papers::new(paths.owner.with_file_name("jobs.d"));
+        papers.keep_only(&jobs.iter().map(Job::unit).collect());
         let (total, free) = host.memory()?;
+        // Before a job is looked at: one whose service isn't known has nothing
+        // left to wait for.
+        let mut shared = Shared::remember(&journal);
+        shared.reread(std::fs::read_to_string(&paths.services).unwrap_or_default());
         tracing::info!(
             active = jobs.len(),
             journal = %paths.journal.display(),
@@ -423,6 +518,11 @@ impl JobQueue {
         *owned = Some(Owned {
             _lock: file,
             held_all: journal.flag(HELD_ALL)?,
+            stuck: Owned::stuck_as_noted(&journal),
+            shared,
+            at: 0,
+            papers,
+            starving: Starving::default(),
             journal,
             jobs,
             live: HashMap::new(),
@@ -480,8 +580,12 @@ impl JobQueue {
         if request.command.is_empty() {
             return Err(JobError::Refused("there is no command to run".into()));
         }
-        if request.ram == 0 {
-            return Err(JobError::Refused("say what the job needs at its peak: --ram 13G".into()));
+        if request.service.is_none() && (request.maintenance || request.restart) {
+            return Err(JobError::Refused("maintenance of what? Name it: --service <name>".into()));
+        }
+        if request.service.is_some() {
+            // It may have been set up, or have become free, a moment ago.
+            self.look_at_services(true);
         }
         // Agents may only lower a job's priority: with more, sessions would
         // move themselves to the front.
@@ -494,10 +598,23 @@ impl JobQueue {
             let start = host.started(cli_pid).ok_or_else(|| {
                 JobError::Refused(format!("process {cli_pid} isn't running on this host"))
             })?;
-            let need = need_for(&request);
+            request.on_stop_ram = request.on_stop.as_ref().map(|_| request.on_stop_ram.unwrap_or(set.on_stop_ram));
             if let Some(outer) = o.enclosing(host, cli_pid) {
-                return covers(outer, &request, &need).map(|()| Submitted::Inside(outer.num));
+                return covers(outer, &request, &need_for(&request)).map(|()| Submitted::Inside(outer.num));
             }
+            if let Some(name) = &request.service {
+                request.service = Some(o.shared.pick(name)?);
+                request.maintenance |= request.restart;
+            }
+            let known = o.known(&request)?;
+            let (ram, vram, mut notices) = sized(&request, known.as_ref(), &set.limits, &o.now)?;
+            // Left to the queue, that is what it declared.
+            request.ram = if request.ram == 0 { ram } else { request.ram };
+            let mut need = Need {
+                vram,
+                ..need_for(&Request { ram, ..request.clone() })
+            };
+            need.on = o.beside(&request, need.clone()).on;
             if let Some(why) = o.now.never(&need, &set.limits) {
                 return Err(JobError::Refused(format!("this job can never run here: {why}")));
             }
@@ -508,8 +625,8 @@ impl JobQueue {
                 node: caller.node.clone(),
                 session: caller.session.clone(),
                 owner: caller.label.clone(),
-                ram: request.ram,
-                vram: request.vram,
+                ram,
+                vram,
                 state: State::Queued,
                 queued_at: self.now(),
                 cli: Proc {
@@ -536,12 +653,38 @@ impl JobQueue {
                 idle_asked: false,
                 left_asked: false,
                 stop: None,
+                pause: None,
+                paused_ms: 0,
+                pause_told: None,
+                ram_told: 0,
+                saved_at: None,
+                resuming: false,
+                after: o.after_as_before(&request)?,
+                at_service: None,
+                lost_before: false,
+                gave_way_unsaved: false,
+                outgrew: false,
                 peak_ram: 0,
                 peak_vram: 0,
                 cpu: None,
                 notices: Vec::new(),
                 request,
             };
+            // It would start now if it asked for what it took last time.
+            if let Some(k) = known.filter(|k| !k.growing && suggested(k.ram) < ram && job.request.service.is_none()) {
+                let running = o.running();
+                let less = Need { ram: ceiling(suggested(k.ram)), ..need.clone() };
+                if !o.now.shortfall(&need, &running, &set.limits).0.is_empty()
+                    && o.now.shortfall(&less, &running, &set.limits).0.is_empty()
+                {
+                    notices.push(format!(
+                        "with {} of RAM it would start now, and the last run took {}",
+                        size(suggested(k.ram)),
+                        size(k.ram)
+                    ));
+                }
+            }
+            job.notices = notices;
             if let Some(asked) = job.request.ttl_ms.filter(|&t| t != ttl_ms) {
                 job.notices.push(format!(
                     "a TTL of {} isn't allowed here; it is {}",
@@ -559,17 +702,23 @@ impl JobQueue {
 
     /// Whether a job like this would start now, wait, or never run.
     pub fn fit(&self, request: &Request) -> Answer<Value> {
+        self.look_at_services(request.service.is_some());
         self.pass(true);
         self.read(|o| {
-            let need = need_for(request);
+            let mut request = request.clone();
+            if let Some(name) = &request.service {
+                request.service = Some(o.shared.pick(name)?);
+            }
+            let need = need_for(&request);
+            let need = Need { on: o.beside(&request, need.clone()).on, ..need };
             if let Some(why) = o.now.never(&need, &self.settings.limits) {
                 return Ok(json!({ "fit": "never", "why": why }));
             }
-            let (short, _) = o.now.shortfall(&need, &o.running(), &self.settings.limits);
-            Ok(if short.is_empty() {
-                json!({ "fit": "now" })
-            } else {
-                json!({ "fit": "later", "why": lacks(&short) })
+            let (short, _) = o.now.shortfall(&o.beside(&request, need), &o.running(), &self.settings.limits);
+            Ok(match o.slot(&request, None) {
+                Some(taken) => json!({ "fit": "later", "why": taken.text }),
+                None if short.is_empty() => json!({ "fit": "now" }),
+                None => json!({ "fit": "later", "why": lacks(&short) }),
             })
         })
     }
@@ -586,7 +735,20 @@ impl JobQueue {
                 v["grant"] = json!({
                     "token": grant.token,
                     "unit": job.unit(),
-                    "memory_max": ceiling(job.ram),
+                    // Another command than the one submitted, when it goes on
+                    // from a checkpoint.
+                    "command": job.request.resume_with.as_ref().filter(|_| job.resuming)
+                        .map(|c| ["sh", "-c", c]),
+                    "on_stop": job.request.on_stop.as_ref().map(|c| json!({
+                        "command": c,
+                        "unit": helper_of(&job.unit()),
+                        "memory_max": job.request.on_stop_ram,
+                        "stop_file": o.papers.stop_file(&job.unit()),
+                        "saved_file": o.papers.saved_file(&job.unit()),
+                    })),
+                    // No limit on a client: what it reserves is its service's.
+                    "memory_high": job.request.in_service().is_none().then_some(job.ram),
+                    "memory_max": job.request.in_service().is_none().then(|| ceiling(job.ram)),
                     "cpu_weight": (100 * job.request.cpus.max(1)).min(10_000),
                 });
             }
@@ -597,7 +759,10 @@ impl JobQueue {
     pub fn show(&self, num: i64) -> Answer<Value> {
         self.read(|o| {
             let job = o.find(num)?;
-            Ok(o.view(&job, self.now()))
+            let mut v = o.view(&job, self.now());
+            // All that `job rerun` needs.
+            v["request"] = json!(job.request);
+            Ok(v)
         })
     }
 
@@ -613,6 +778,11 @@ impl JobQueue {
     }
 
     pub fn list(&self) -> Answer<Value> {
+        let now = self.now();
+        let old = |o: &Owned| o.shared.known.values().any(|s| now - s.at > SERVICE_LIST_MS);
+        if self.owned.lock().as_ref().is_some_and(old) {
+            self.look_at_services(true);
+        }
         self.pass(true);
         self.read(|o| {
             let now = self.now();
@@ -652,11 +822,21 @@ impl JobQueue {
                 },
                 "manager": { "up": o.manager.up, "protected": o.manager.protected },
                 "held_all": o.held_all,
+                "services": o.services_view(),
+                "services_error": o.shared.error,
                 "needs": o.needs,
                 "ttl_min_ms": self.settings.ttl_min_ms,
                 "ttl_max_ms": self.settings.ttl_max_ms,
+                "stuck": o.stuck.map(|s| json!({
+                    "n": s.n,
+                    "since": s.since,
+                    // When the queue decides by itself.
+                    "acts_in_ms": (self.settings.on_stuck == OnStuck::AskThenStop)
+                        .then(|| (s.since + self.settings.stuck_wait_ms - now).max(0)),
+                    "ways": o.ways(&self.settings),
+                })),
                 "jobs": jobs.iter().map(|j| o.view(j, now)).collect::<Vec<_>>(),
-                "ended": o.journal.ended(8)?.iter().map(|j| o.view(j, now)).collect::<Vec<_>>(),
+                "ended": o.journal.ended(ENDED_SHOWN)?.iter().map(|j| o.view(j, now)).collect::<Vec<_>>(),
             }))
         })
     }
@@ -666,9 +846,22 @@ impl JobQueue {
     /// still holds gets there.
     pub fn redeem(&self, caller: &Caller, num: i64, token: &str, pid: u32) -> Answer<Value> {
         let manager = self.host()?.manager();
+        // Asked as late as can be. The rest of the gap stays open: a service
+        // takes work from anyone.
+        let slipped = self.slipped_in(num);
         self.change(|o, host| {
             let now = self.now();
+            let seen = o.find(num)?.request.service.and_then(|n| {
+                let s = o.shared.known.get(&n)?;
+                Some((s.unit.as_ref().map(|u| u.run.clone()), s.held, s.vram, s.entry.url.clone()))
+            });
             let job = o.own_mut(caller, num)?;
+            if let (Some(why), State::Granted) = (slipped, job.state) {
+                let unit = job.unit();
+                back_in_line(job, &why);
+                o.untaken.push((unit, now));
+                return Err(JobError::Conflict(format!("job {num} isn't cleared to start: {why}")));
+            }
             let holds = job.state == State::Granted
                 && job.grant.as_ref().is_some_and(|g| g.token == token && now <= g.expires);
             if !holds {
@@ -692,26 +885,56 @@ impl JobQueue {
             job.manager = Some(manager.id);
             job.started_at = Some(now);
             job.ttl_due = Some(now + job.ttl_ms);
+            job.after = None;
+            let mut service = Vec::new();
+            if let (Some(name), Some((run, held, vram, url))) = (&job.request.service, seen) {
+                service.push(json!(["ASM_SERVICE", name]));
+                service.push(json!(["ASM_SERVICE_URL", url]));
+                if !job.request.maintenance {
+                    service.push(json!(["ASM_SERVICE_CLIENT_ID", job.unit()]));
+                }
+                job.at_service = Some(AtService {
+                    run,
+                    base_ram: held,
+                    base_vram: vram,
+                    ..Default::default()
+                });
+            }
+            let (restart, in_service) = (job.request.restart, job.request.in_service().is_some());
+            let service_name = job.request.service.clone();
             let waited = duration(now - job.queued_at);
             tracing::info!("job {} started after waiting {waited}", job.in_log());
+            let (unit, gpu, attempt) = (job.unit(), job.gpu.clone(), job.attempt);
+            if let Err(e) = o.papers.open(&unit) {
+                tracing::warn!("job {num} can't confirm that it saved: {e:#}");
+            }
             let mut env = vec![
                 json!(["ASM_JOB_ID", num.to_string()]),
-                json!(["ASM_JOB_ATTEMPT", job.attempt.to_string()]),
+                json!(["ASM_JOB_ATTEMPT", attempt.to_string()]),
+                json!(["ASM_JOB_STOP_FILE", o.papers.stop_file(&unit)]),
+                json!(["ASM_JOB_SAVED_FILE", o.papers.saved_file(&unit)]),
             ];
-            if let Some(gpu) = &job.gpu {
+            if let Some(gpu) = gpu.as_ref().filter(|_| !in_service) {
                 env.push(json!(["CUDA_VISIBLE_DEVICES", gpu]));
             }
-            Ok(json!({ "env": env }))
+            env.extend(service);
+            Ok(json!({ "env": env, "restart": service_name.filter(|_| restart) }))
         })
     }
 
-    /// `job run` says how the command ended, or that it never started.
-    pub fn exited(&self, caller: &Caller, num: i64, exit: Exit) -> Answer<()> {
+    /// `job run` says how the command ended, or that it never started, and at
+    /// which start. The queue may have seen the end first and be starting the
+    /// job again by now: that this one is over says nothing about the next.
+    /// A `job run` from before starts were told apart names none.
+    pub fn exited(&self, caller: &Caller, num: i64, attempt: Option<u32>, exit: Exit) -> Answer<()> {
         let up = self.host()?.manager().up;
         self.change(|o, _| {
             let Ok(job) = o.own_mut(caller, num) else {
                 return Ok(());
             };
+            if attempt.is_some_and(|a| a != job.attempt) {
+                return Ok(());
+            }
             let unit = job.unit();
             let untaken = job.state == State::Granted;
             match job.state {
@@ -773,7 +996,8 @@ impl JobQueue {
                         size(reserved)
                     )));
                 }
-                if asked < holds {
+                // What a service holds isn't all this job's.
+                if asked < holds && job.request.in_service().is_none() {
                     return Err(JobError::Refused(format!(
                         "job {num} holds {} of {what} now, so it can't be cut to {}",
                         size(holds),
@@ -782,7 +1006,7 @@ impl JobQueue {
                 }
             }
             if let Some(ram) = ram {
-                host.set_ceiling(&job.unit(), ceiling(ram))?;
+                limit(host, job, ram)?;
                 job.ram = ram;
             }
             if let Some(vram) = vram {
@@ -804,13 +1028,34 @@ impl JobQueue {
     }
 
     /// Take a waiting job out, or stop a running one: asked first, killed
-    /// after the grace, or at once with `kill_now`.
-    pub fn cancel(&self, caller: &Caller, num: i64, kill_now: bool) -> Answer<Value> {
-        let grace = self.settings.stop_grace_ms;
+    /// after the grace, or at once with `kill_now`. With `again` it goes back in
+    /// line afterwards.
+    pub fn cancel(&self, caller: &Caller, num: i64, kill_now: bool, again: bool) -> Answer<Value> {
+        let set = &self.settings;
         self.change(|o, host| {
             let now = self.now();
-            let pids = o.live.get(&num).map(|l| l.pids.clone()).unwrap_or_default();
+            let lend = o.to_lend(set);
             let job = o.own_mut(caller, num)?;
+            let main_runs = main_there(job, host);
+            if again {
+                if job.state != State::Running {
+                    return Err(JobError::Conflict(format!(
+                        "job {num} is {}, so there is nothing to put back in the queue",
+                        job.state.as_str()
+                    )));
+                }
+                if !main_runs {
+                    return Err(JobError::Conflict(format!(
+                        "job {num}'s command has exited, so it can't run again: cancel it"
+                    )));
+                }
+                if host.started(job.cli.pid) != Some(job.cli.start) {
+                    return Err(JobError::Conflict(format!(
+                        "the `job run` of job {num} is gone, so nothing could start it again. Cancel it, \
+                         and `job rerun {num}`"
+                    )));
+                }
+            }
             let mut untaken = None;
             // Worth saying only to someone else.
             let by_user = caller.session.is_none() && job.session.is_some();
@@ -823,16 +1068,10 @@ impl JobQueue {
                     end(job, State::Cancelled, why, now);
                 }
                 State::Running => {
-                    begin_stop(job, host, &pids, grace, now);
-                    if let Some(stop) = job.stop.as_mut().filter(|_| by_user) {
-                        stop.by_user = true;
-                        job.notices.push("the user is stopping this job".into());
-                    }
-                    if kill_now {
-                        if let (Some(stop), Some(cgroup)) = (&mut job.stop, &job.cgroup) {
-                            stop.killed = true;
-                            host.kill_group(cgroup);
-                        }
+                    let why = if by_user { StopWhy::User } else { StopWhy::Owner };
+                    begin_stop(job, main_runs, why, again, lend, set, now);
+                    if let Some(stop) = job.stop.as_mut().filter(|_| kill_now) {
+                        stop.deadline = now;
                     }
                 }
                 state => {
@@ -916,7 +1155,7 @@ impl JobQueue {
             let (gpu, taken) = o.out_of_turn(num, set)?;
             o.live.insert(num, Live::default());
             let job = o.waiting_mut(num)?;
-            grant(job, gpu, set, now);
+            grant(job, gpu, true, set, now);
             job.notices.push("the user started this job out of turn".into());
             let job = job.clone();
             let mut v = o.view(&job, now);
@@ -961,6 +1200,147 @@ impl JobQueue {
             }
             o.explain(set, self.now());
             Ok(())
+        })
+    }
+
+    /// Freeze a running job, or let one the user froze go on. It keeps what it
+    /// holds.
+    pub fn pause(&self, caller: &Caller, num: i64, on: bool) -> Answer<Value> {
+        by_user(caller)?;
+        self.change(|o, host| {
+            let now = self.now();
+            let job = o.own_mut(caller, num)?;
+            let cgroup = job.cgroup.clone().filter(|_| job.state == State::Running && job.stop.is_none());
+            let Some(cgroup) = cgroup else {
+                return Err(JobError::Conflict(format!("job {num} isn't running, or is being stopped")));
+            };
+            if let Some(service) = job.request.in_service() {
+                return Err(JobError::Conflict(format!(
+                    "job {num} can't be paused: its work is done in {service}. Cancel it instead"
+                )));
+            }
+            match (&mut job.pause, on) {
+                (Some(p), true) => p.why = PauseWhy::User,
+                (None, true) => {
+                    host.freeze(&cgroup, true)?;
+                    job.pause = Some(Pause { at: now, why: PauseWhy::User });
+                    job.notices.push("the user paused this job. It keeps what it holds".into());
+                }
+                (Some(p), false) if p.why == PauseWhy::User => {
+                    let mut live = o.live.remove(&num).unwrap_or_default();
+                    let job = o.own_mut(caller, num)?;
+                    thaw(job, &mut live, host, &cgroup, now);
+                    job.notices.push("the user let this job go on".into());
+                    o.live.insert(num, live);
+                }
+                (Some(_), false) => {
+                    return Err(JobError::Conflict(format!(
+                        "job {num} waits for room and goes on by itself when there is some. Give it room, \
+                         or stop another job"
+                    )))
+                }
+                (None, false) => {}
+            }
+            let job = o.find(num)?;
+            Ok(o.view(&job, now))
+        })
+    }
+
+    /// Raise a running job's reservation, out of free memory or the reserve.
+    /// Never out of what another job is owed. `stuck`: this is the answer to
+    /// that stuck state, and to no later one.
+    pub fn extend(&self, caller: &Caller, num: i64, ram: u64, vram: u64, stuck: Option<i64>) -> Answer<Value> {
+        by_user(caller)?;
+        let set = &self.settings;
+        self.change(|o, host| {
+            let now = self.now();
+            if stuck.is_some() && o.stuck.map(|s| s.n) != stuck {
+                return Err(settled());
+            }
+            let running = o.running();
+            let job = o.find(num)?;
+            if job.state != State::Running || job.stop.is_some() {
+                return Err(JobError::Conflict(format!("job {num} isn't running, or is being stopped")));
+            }
+            let (new_ram, new_vram) = (job.ram + ram, job.vram + vram);
+            let more = Need {
+                ram: job.request.most(new_ram) - job.request.most(job.ram),
+                ..Default::default()
+            };
+            let mut short = o.now.shortfall(&more, &running, &set.limits.bare()).0;
+            let mut taken = o.now.shortfall(&more, &running, &set.limits).0;
+            if vram > 0 {
+                let gpu = o.now.gpus.iter().find(|g| Some(&g.uuid) == job.gpu.as_ref());
+                let gpu = gpu.ok_or_else(|| JobError::Conflict(format!("job {num} has no GPU")))?;
+                for (l, out) in [(set.limits.bare(), &mut short), (set.limits.clone(), &mut taken)] {
+                    let lack = vram.saturating_sub(o.now.vram_room(gpu, &running, &l));
+                    if lack > 0 {
+                        out.push((Short::Vram, lack));
+                    }
+                }
+            }
+            if !short.is_empty() {
+                return Err(JobError::Conflict(format!(
+                    "there isn't that much, not even in the reserve: {}",
+                    lacks(&short)
+                )));
+            }
+            if ram > 0 {
+                limit(host, &job, new_ram)?;
+            }
+            let mut live = o.live.remove(&num).unwrap_or_default();
+            let job = o.own_mut(caller, num)?;
+            (job.ram, job.vram) = (new_ram, new_vram);
+            job.notices.push(format!("the user raised its reservation to {}", reserved(job)));
+            if let (Some(cgroup), true) = (
+                job.cgroup.clone(),
+                matches!(&job.pause, Some(p) if p.why != PauseWhy::User),
+            ) {
+                if live.held <= new_ram && live.vram <= new_vram {
+                    thaw(job, &mut live, host, &cgroup, now);
+                }
+            }
+            o.live.insert(num, live);
+            let job = o.find(num)?;
+            let mut v = o.view(&job, now);
+            v["from_reserve"] = json!((!taken.is_empty()).then(|| amounts(&taken)));
+            if stuck.is_some() {
+                o.stuck = None;
+            }
+            Ok(v)
+        })
+    }
+
+    /// The user picks the job to stop when every one waits for room. `n` is the
+    /// stuck state they were shown: a choice for one that is over does nothing,
+    /// so two people deciding at once stop one job, not two.
+    pub fn resolve(&self, caller: &Caller, n: i64, num: i64) -> Answer<Value> {
+        by_user(caller)?;
+        let set = &self.settings;
+        self.change(|o, _| {
+            let now = self.now();
+            let way = o
+                .stuck
+                .filter(|s| s.n == n)
+                .and_then(|_| o.ways(set).into_iter().find(|w| w.num == num))
+                .ok_or_else(settled)?;
+            o.make_way(num, way.other, StopWhy::Stuck(way.other), set, now);
+            // Over with the choice, not with the next look.
+            o.stuck = None;
+            let job = o.find(num)?;
+            Ok(o.view(&job, now))
+        })
+    }
+
+    /// The last runs of a kind of job, and what to ask for next time.
+    pub fn history(&self, like: &Request) -> Answer<Value> {
+        self.read(|o| {
+            let now = self.now();
+            let known = o.known(like)?;
+            Ok(json!({
+                "runs": o.journal.runs(like, 10)?.iter().map(|j| o.view(j, now)).collect::<Vec<_>>(),
+                "ask": known.map(|k| json!({ "ram": k.ask_ram(), "vram": k.ask_vram() })),
+            }))
         })
     }
 
@@ -1023,6 +1403,14 @@ impl JobQueue {
                     })
                 })
                 .collect();
+            out.extend(o.jobs.iter().filter(|j| j.node == node).filter_map(|j| {
+                let (text, n) = o.pause_text(j, &self.settings, self.now())?;
+                Some(ToType {
+                    session: j.session.clone()?,
+                    text: format!("ASM job queue: {text}"),
+                    what: What::Paused(j.num, n),
+                })
+            }));
             out.extend(o.journal.letters(node)?.into_iter().map(|l| ToType {
                 session: l.session,
                 text: l.text,
@@ -1059,6 +1447,10 @@ impl JobQueue {
     pub fn settled(&self, what: What, typed: bool) -> bool {
         let done = self.change(|o, _| match what {
             What::Letter(id) => Ok(o.journal.drop_letter(id)?),
+            What::Paused(num, n) => {
+                let job = o.jobs.iter_mut().find(|j| j.num == num && j.pause.is_some());
+                Ok(job.is_some_and(|j| j.pause_told.replace(n) != Some(n)))
+            }
             What::Review(num) => {
                 let now = self.now();
                 let review = o.jobs.iter_mut().find(|j| j.num == num).and_then(|j| j.review.as_mut());
@@ -1089,7 +1481,16 @@ fn by_user(caller: &Caller) -> Answer<()> {
     }
 }
 
-fn grant(job: &mut Job, gpu: Option<String>, set: &Settings, now: i64) {
+/// Hold a job to `ram`. A job in a service has nothing to hold: the memory is
+/// the service's, and that is never capped.
+fn limit(host: &dyn Host, job: &Job, ram: u64) -> Result<()> {
+    if job.request.in_service().is_some() {
+        return Ok(());
+    }
+    host.set_limits(&job.unit(), ram, ceiling(ram))
+}
+
+fn grant(job: &mut Job, gpu: Option<String>, forced: bool, set: &Settings, now: i64) {
     job.state = State::Granted;
     job.attempt += 1;
     job.held = false;
@@ -1097,24 +1498,27 @@ fn grant(job: &mut Job, gpu: Option<String>, set: &Settings, now: i64) {
     job.grant = Some(Grant {
         token: Uuid::new_v4().simple().to_string(),
         expires: now + set.grant_ms,
+        forced,
     });
 }
 
 fn need_for(r: &Request) -> Need {
     Need {
-        ram: ceiling(r.ram),
+        ram: r.most(r.ram) + r.on_stop_ram.unwrap_or(0),
         vram: r.vram,
         cpus: r.cpus,
         exclusive: r.exclusive,
+        on: None,
     }
 }
 
 fn need_of(j: &Job) -> Need {
     Need {
-        ram: ceiling(j.ram),
+        ram: j.most_ram() + j.request.on_stop_ram.unwrap_or(0),
         vram: j.vram,
         cpus: j.request.cpus,
         exclusive: j.request.exclusive,
+        on: None,
     }
 }
 
@@ -1138,6 +1542,14 @@ fn covers(outer: &Job, r: &Request, need: &Need) -> Answer<()> {
     }
     if need.exclusive && !have.exclusive {
         over.push("the GPU to itself".into());
+    }
+    match (&r.service, &outer.request.service) {
+        (Some(s), theirs) if theirs.as_ref() != Some(s) || r.maintenance != outer.request.maintenance => {
+            over.push(s.clone());
+        }
+        // What the outer one reserved is the service's.
+        (None, _) if outer.request.in_service().is_some() => over.push("memory of its own".into()),
+        _ => {}
     }
     if over.is_empty() {
         return Ok(());
@@ -1211,28 +1623,95 @@ fn back_in_line(job: &mut Job, why: &str) {
     job.notices.push(format!("not started: {why}. It keeps its place in the queue"));
 }
 
-/// Ask a running job to end. Asking twice changes nothing.
-fn begin_stop(job: &mut Job, host: &dyn Host, pids: &[u32], grace: i64, now: i64) {
-    if job.stop.is_some() {
-        return;
+fn main_there(job: &Job, host: &dyn Host) -> bool {
+    job.main_exited_at.is_none() && job.main.is_some_and(|m| host.started(m.pid) == Some(m.start))
+}
+
+/// A choice for a stuck state that is over.
+fn settled() -> JobError {
+    JobError::Conflict("that was settled already: look at the jobs again".into())
+}
+
+/// `20 GB of RAM and 6 GB of GPU memory`.
+fn reserved(job: &Job) -> String {
+    let mut s = format!("{} of RAM", size(job.ram));
+    if job.vram > 0 {
+        s += &format!(" and {} of GPU memory", size(job.vram));
     }
-    let main = job
-        .main
-        .filter(|m| job.main_exited_at.is_none() && host.started(m.pid) == Some(m.start));
-    let leftovers = main.is_none() && !job.request.detach;
-    match main {
-        Some(m) => host.terminate(&[m.pid]),
-        None => host.terminate(pids),
+    s
+}
+
+/// What the last run of a job took.
+#[derive(Debug, Clone, PartialEq)]
+struct Known {
+    num: i64,
+    ram: u64,
+    vram: u64,
+    /// It was stopped or killed for its size, so it may need more than that.
+    growing: bool,
+}
+
+impl Known {
+    fn ask_ram(&self) -> u64 {
+        suggested(if self.growing { self.ram + self.ram / 4 } else { self.ram })
     }
-    job.review = None;
-    job.stop = Some(Stop {
-        at: now,
-        deadline: now + if leftovers { SWEEP_MS } else { grace },
-        leftovers,
-        swept: main.is_none(),
-        killed: false,
-        by_user: false,
-    });
+    fn ask_vram(&self) -> u64 {
+        if self.vram == 0 {
+            0
+        } else {
+            suggested(self.vram)
+        }
+    }
+}
+
+/// The size to reserve, and what to say about it. A job that asks for less than
+/// it is known to need gets more: whoever submits it read the old figure from
+/// where it was written down.
+fn sized(r: &Request, known: Option<&Known>, limits: &Limits, host: &HostNow) -> Answer<(u64, u64, Vec<String>)> {
+    let Some(k) = known.filter(|_| !r.as_declared) else {
+        if r.ram == 0 {
+            return Err(JobError::Incomplete(
+                "say what the job needs at its peak: --ram 13G. No earlier run of it is known".into(),
+            ));
+        }
+        return Ok((r.ram, r.vram, Vec::new()));
+    };
+    let took = |n: u64| {
+        let reached = if k.growing { "reached" } else { "took" };
+        format!("the last run (job {}) {reached} {}", k.num, size(n))
+    };
+    let mut notices = Vec::new();
+    let most = host.ram_total.saturating_sub(limits.reserve_ram) / 11 * 10;
+    let mut ram = r.ram;
+    if r.ram == 0 {
+        ram = k.ask_ram().min(most);
+        notices.push(format!("{} of RAM; reserving {}", took(k.ram), size(ram)));
+    } else if r.ram < k.ram || (k.growing && r.ram <= k.ram) {
+        let more = k.ask_ram().min(most);
+        if more > ram {
+            ram = more;
+            notices.push(format!(
+                "you asked for {} of RAM, and {}; reserving {}. If a script or a note has the old \
+                 figure, change it there. `--as-declared` if this run is smaller",
+                size(r.ram),
+                took(k.ram),
+                size(ram)
+            ));
+        }
+    }
+    let mut vram = r.vram;
+    let gpu = host.gpus.iter().map(|g| g.total.saturating_sub(limits.reserve_vram)).max().unwrap_or(0);
+    if r.vram < k.vram && k.ask_vram().min(gpu) > r.vram {
+        vram = k.ask_vram().min(gpu);
+        notices.push(format!(
+            "you asked for {} of GPU memory, and the last run (job {}) took {}; reserving {}",
+            size(r.vram),
+            k.num,
+            size(k.vram),
+            size(vram)
+        ));
+    }
+    Ok((ram, vram, notices))
 }
 
 impl Owned {
@@ -1281,14 +1760,12 @@ impl Owned {
                 "nothing can start: the user's systemd manager is down".into(),
             ));
         }
-        let need = need_of(&job);
+        if let Some(taken) = self.slot(&job.request, None).filter(|t| !t.soft) {
+            return Err(JobError::Conflict(format!("job {num} can't start: {}", taken.text)));
+        }
+        let need = self.beside(&job.request, need_of(&job));
         let running = self.running();
-        let bare = Limits {
-            reserve_ram: 0,
-            reserve_vram: 0,
-            reserve_cpus: 0,
-            ..set.limits.clone()
-        };
+        let bare = set.limits.bare();
         let (short, gpu) = self.now.shortfall(&need, &running, &bare);
         if !short.is_empty() {
             return Err(JobError::Conflict(format!(
@@ -1314,8 +1791,58 @@ impl Owned {
             if j.state == State::Queued && outside && now - j.queued_at >= OUTSIDE_MS {
                 out.push(Needs::Outside(j.num));
             }
+            // It waits alone: only something outside the queue can make room.
+            let paused = j.pause.as_ref().filter(|p| p.why != PauseWhy::User && j.stop.is_none());
+            let alone = self.jobs.iter().filter(|o| o.state != State::Queued).count() == 1;
+            if alone && paused.is_some_and(|p| now - p.at >= OUTSIDE_MS) {
+                out.push(Needs::Outside(j.num));
+            }
         }
+        for j in &self.jobs {
+            let unseen = |a: &AtService| a.told_gone && a.count(|f| f == Fate::Unknown) > 0;
+            if j.state == State::Running && j.stop.is_none() && j.at_service.as_ref().is_some_and(unseen) {
+                out.push(Needs::Client(j.num));
+            }
+            let service = j.request.service.as_ref().and_then(|n| self.shared.known.get(n));
+            let asks = j.request.maintenance && service.is_some_and(|s| s.entry.maintenance == Maintenance::User);
+            if j.state == State::Queued && asks && !j.held {
+                out.push(Needs::Allow(j.num));
+            }
+        }
+        out.extend(self.stuck.map(|s| Needs::Stuck(s.n)));
         out
+    }
+
+    /// What the last run of a job like this took, if one tells: it got done, or
+    /// was ended for its size.
+    fn known(&self, like: &Request) -> Result<Option<Known>> {
+        let runs = self.journal.runs(like, 10)?;
+        Ok(runs.iter().find_map(|j| {
+            let same = (&j.request.service, j.request.maintenance) == (&like.service, like.maintenance);
+            let growing = j.outgrew || j.state == State::Killed;
+            let long = matches!((j.started_at, j.ended_at), (Some(s), Some(e)) if e - s >= MEASURED_MS);
+            (same && j.peak_ram > 0 && (growing || (long && j.state == State::Done))).then_some(Known {
+                num: j.num,
+                ram: j.peak_ram,
+                // A service takes what GPU memory is free, whatever the job
+                // needs.
+                vram: if j.request.in_service().is_some() { 0 } else { j.peak_vram },
+                growing,
+            })
+        }))
+    }
+
+    /// A job that was stopped for another and is submitted again waits as it
+    /// would have: started sooner, it would meet the other at the same point.
+    fn after_as_before(&self, like: &Request) -> Result<Option<After>> {
+        let last = self.journal.runs(like, 1)?.pop();
+        let after = last.filter(|j| j.state == State::Stopped).and_then(|j| stops::made_way(&j));
+        Ok(after.filter(|a| self.keeps_out(a)))
+    }
+
+    fn keeps_out(&self, a: &After) -> bool {
+        let there = self.jobs.iter().find(|j| j.num == a.num);
+        there.is_some_and(|j| a.ended || !matches!(j.state, State::Running))
     }
 
     fn enclosing(&self, host: &dyn Host, pid: u32) -> Option<&Job> {
@@ -1331,11 +1858,14 @@ impl Owned {
             .filter(|j| matches!(j.state, State::Granted | State::Running))
             .map(|j| {
                 let live = self.live.get(&j.num);
+                // From the grant on: what the service holds is there already.
+                let service = j.request.in_service().and_then(|n| self.shared.known.get(n));
                 Running {
+                    num: j.num,
                     session: j.session.clone().unwrap_or_default(),
                     need: need_of(j),
-                    held_ram: live.map_or(0, |l| l.held),
-                    held_vram: live.map_or(0, |l| l.vram),
+                    held_ram: service.map_or(live.map_or(0, |l| l.held), |s| s.held),
+                    held_vram: service.map_or(live.map_or(0, |l| l.vram), |s| s.vram),
                     gpu: j.gpu.clone(),
                 }
             })
@@ -1367,6 +1897,7 @@ impl Owned {
     /// Move every job on by one look. Returns whether what a job waits for
     /// changed.
     fn step(&mut self, look: Look, host: &dyn Host, set: &Settings, now: i64) -> bool {
+        self.at = now;
         let used = look.gpus.map(|(used, gpus)| {
             self.now.gpus = gpus;
             self.gpus_at = now;
@@ -1384,26 +1915,91 @@ impl Owned {
             self.now.ram_free = free;
         }
 
+        self.shared.measure(&look.services, used.as_deref());
+
         let waiting = self.jobs.iter().filter(|j| j.state == State::Queued).count();
         let cpus = self.now.cpu_budget(&set.limits);
+        let lend = self.to_lend(set);
+        let yields = self.yields(set, now);
         let mut lost: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+        let mut letters: Vec<(String, String, String)> = Vec::new();
+        let mut over: Vec<Job> = Vec::new();
         for job in &mut self.jobs {
             match job.state {
                 State::Running => {
                     let live = self.live.entry(job.num).or_default();
-                    match look.groups.get(&job.num) {
+                    let service = job.request.service.as_ref().and_then(|n| self.shared.known.get(n));
+                    let with_manager = self.manager.up && job.manager.as_deref() == Some(&self.manager.id);
+                    // Its own processes are gone, and its work isn't over.
+                    let none = Group::default();
+                    let group = match look.groups.get(&job.num) {
+                        Some(None) if with_manager && {
+                            job.main_exited_at.get_or_insert(now);
+                            shared::holds_on(job, service, now)
+                        } => {
+                            if let (Some(text), Some(s)) = (shared::client_gone(job, now), &job.session) {
+                                letters.push((job.node.clone(), s.clone(), text));
+                            }
+                            Some(Some(&none))
+                        }
+                        Some(g) => Some(g.as_ref()),
+                        None => None,
+                    };
+                    match group {
                         None => {}
                         Some(Some(g)) => {
-                            measure(job, live, g, used.as_deref(), now);
-                            watch_over(job, live, host, set, waiting, now);
+                            match service.filter(|_| job.request.in_service().is_some()) {
+                                Some(s) => {
+                                    let g = Group { cpu_us: g.cpu_us + s.cpu_us, ..g.clone() };
+                                    let peak = job.peak_ram;
+                                    measure(job, live, &g, None, now);
+                                    job.peak_ram = peak;
+                                    shared::charge(job, live, s);
+                                }
+                                None => measure(job, live, g, used.as_deref(), now),
+                            }
+                            if let Some(at) = self.papers.saved_at(&job.unit()) {
+                                job.saved_at = Some(at);
+                            }
+                            live.main_runs = main_there(job, host)
+                                && job.main.is_some_and(|m| live.pids.contains(&m.pid));
+                            // As the journal has it, whatever was done before
+                            // this daemon took over.
+                            if job.stop.is_none() && live.frozen != job.pause.is_some() {
+                                if let Some(cgroup) = &job.cgroup {
+                                    let _ = host.freeze(cgroup, job.pause.is_some());
+                                }
+                            }
+                            if let Some(&other) = yields.get(&job.num) {
+                                begin_stop(job, live.main_runs, StopWhy::GiveWay(other), true, lend, set, now);
+                            }
+                            watch_over(job, live, host, &self.papers, set, waiting, lend, now);
                         }
                         Some(None) => {
                             let gone_at = *live.gone_at.get_or_insert(now);
                             job.cpu = cpu_use(job, live, cpus);
-                            if finish(job, live, host, &self.manager, gone_at, now) {
-                                if let Some(s) = &job.session {
-                                    lost.entry((job.node.clone(), s.clone())).or_default().push(job.title());
+                            let unit = job.unit();
+                            let was = job.clone();
+                            let ending = finish(job, live, host, &self.papers, &self.manager, set, self.now.ram_total, gone_at, now);
+                            if job.state != State::Running {
+                                self.papers.close(&unit);
+                                let helped = look.cgroups.get(&job.num).filter(|_| job.request.on_stop.is_some());
+                                if let Some(cgroup) = helped {
+                                    host.kill_group(&helper_of(cgroup));
                                 }
+                                *live = Live::default();
+                                if with_manager && job.request.in_service().is_some() {
+                                    over.push(was);
+                                }
+                            }
+                            match (ending, &job.session) {
+                                (Ending::Lost, Some(s)) => {
+                                    let again = if job.state == State::Queued { " (it runs again)" } else { "" };
+                                    let title = format!("{}{again}", job.title());
+                                    lost.entry((job.node.clone(), s.clone())).or_default().push(title);
+                                }
+                                (Ending::Tell(text), Some(s)) => letters.push((job.node.clone(), s.clone(), text)),
+                                _ => {}
                             }
                         }
                     }
@@ -1418,6 +2014,9 @@ impl Owned {
                 }
                 _ => {}
             }
+        }
+        if over.iter().any(|j| j.at_service.as_ref().is_some_and(|a| a.count(Fate::open) > 0)) {
+            self.watch_for(over);
         }
         // Not at once: systemd may still be about to give up on it.
         self.untaken.retain(|(unit, since)| {
@@ -1441,28 +2040,63 @@ impl Owned {
             }
         }
 
-        if self.manager.up && !self.held_all && look.memory.is_some() {
-            for g in admit::grants(&self.now, &self.running(), &self.waiting(), &set.limits, now) {
+        for (node, session, text) in letters {
+            if let Err(e) = self.journal.post(&node, &session, &format!("ASM job queue: {text}")) {
+                tracing::warn!("a session won't hear that its job was stopped: {e:#}");
+            }
+        }
+
+        if look.memory.is_some() {
+            // Before anything new starts: what runs comes first.
+            self.settle_overruns(host, set, now);
+            self.look_for_stuck(set, now);
+        }
+        if self.manager.up && !self.held_all && look.memory.is_some() && self.starving.ram.is_empty() {
+            let mut left = self.now.clone();
+            for g in &mut left.gpus {
+                if self.starving.vram.iter().any(|(uuid, _)| *uuid == g.uuid) {
+                    g.free = 0;
+                }
+            }
+            for g in admit::grants(&left, &self.running(), &self.waiting(), &set.limits, now) {
+                // Two jobs for one service may both have fit.
+                let Some(request) = self.jobs.iter().find(|j| j.num == g.num).map(|j| j.request.clone()) else {
+                    continue;
+                };
+                if self.slot(&request, None).is_some() {
+                    continue;
+                }
                 if let Some(job) = self.jobs.iter_mut().find(|j| j.num == g.num) {
-                    grant(job, g.gpu, set, now);
+                    grant(job, g.gpu, false, set, now);
                     self.live.insert(g.num, Live::default());
                 }
             }
+        }
+        if look.memory.is_some() {
+            self.reclaim(set, now);
         }
         self.explain(set, now)
     }
 
     fn waiting(&self) -> Vec<Waiting> {
+        self.waiting_but(None)
+    }
+
+    /// The jobs in line, as if job `but` had left its service.
+    fn waiting_but(&self, but: Option<i64>) -> Vec<Waiting> {
         self.jobs
             .iter()
             .filter(|j| j.state == State::Queued)
             .map(|j| Waiting {
                 num: j.num,
                 session: j.session.clone().unwrap_or_default(),
-                need: need_of(j),
+                need: self.beside(&j.request, need_of(j)),
                 priority: j.request.priority,
                 queued_at: j.queued_at,
-                held: j.held,
+                // One that waits for its service holds nothing back for itself.
+                held: j.held
+                    || j.after.is_some_and(|a| self.keeps_out(&a))
+                    || self.slot(&j.request, but).is_some(),
                 placed: j.placed,
             })
             .collect()
@@ -1480,6 +2114,13 @@ impl Owned {
         let queue = admit::order(&self.now, &running, &self.waiting(), &set.limits, now);
         let mut changed = false;
         for (i, w) in queue.iter().enumerate() {
+            let job = self.jobs.iter().find(|j| j.num == w.num);
+            let after = job.filter(|j| !j.held).and_then(|j| j.after);
+            let taken = job.filter(|j| !j.held).and_then(|j| self.slot(&j.request, None));
+            let starving = self.starving.ram.first().copied().or_else(|| {
+                let first = self.starving.vram.first().map(|(_, n)| *n);
+                first.filter(|_| w.need.gpu())
+            });
             let (short, _) = self.now.shortfall(&w.need, &running, &set.limits);
             let waits = if !self.manager.up {
                 (
@@ -1489,6 +2130,17 @@ impl Owned {
                      command directly instead"
                         .to_string(),
                 )
+            } else if let Some(a) = after.filter(|a| w.held && self.keeps_out(a)) {
+                (
+                    format!("after{}", a.num),
+                    format!(
+                        "it made way for job {}, and waits until that has {}",
+                        a.num,
+                        if a.ended { "ended" } else { "started" }
+                    ),
+                )
+            } else if let Some(t) = taken {
+                (t.key, t.text)
             } else if w.held {
                 (
                     "held".to_string(),
@@ -1498,6 +2150,11 @@ impl Owned {
                 (
                     "all_held".to_string(),
                     "the user holds the whole queue".to_string(),
+                )
+            } else if let Some(n) = starving {
+                (
+                    format!("room{n}"),
+                    format!("job {n} outgrew its reservation and gets the next room"),
                 )
             } else if short.is_empty() {
                 (
@@ -1535,7 +2192,7 @@ impl Owned {
             .then_some(live.waits)
             .flatten()
             .map(|(key, text)| json!({ "key": key, "text": text, "place": live.place }));
-        json!({
+        let mut v = json!({
             "num": j.num,
             "id": j.id,
             "node": j.node,
@@ -1548,11 +2205,12 @@ impl Owned {
             "priority": j.request.priority,
             "state": j.state.as_str(),
             "stopping": j.stop.is_some() && running,
+
             "ram": j.ram,
             "vram": j.vram,
             "cpus": j.request.cpus,
             "exclusive": j.request.exclusive,
-            "ceiling": ceiling(j.ram),
+            "ceiling": j.most_ram(),
             "gpu": j.gpu,
             "held_ram": running.then_some(live.held),
             "held_vram": running.then_some(live.vram),
@@ -1578,15 +2236,48 @@ impl Owned {
             "exit": j.exit,
             "reason": j.reason,
             "report": j.state.ended().then(|| j.report()).flatten(),
-        })
+        });
+        let more = json!({
+            "service": j.request.service,
+            "maintenance": j.request.maintenance,
+            "prompts": j.at_service.as_ref().filter(|_| !j.request.maintenance).map(|a| json!({
+                "done": a.done,
+                "failed": a.count(|f| !f.open()),
+                "there": a.count(|f| f == Fate::Accepted),
+                "unseen": a.count(|f| f == Fate::Unknown),
+            })),
+            "client_gone": running && j.at_service.as_ref().is_some_and(|a| a.told_gone),
+            "asked_ram": j.request.ram,
+            "asked_vram": j.request.vram,
+            "attempt": j.attempt,
+            "rerun": j.request.rerun,
+            "resumable": j.request.resumable,
+            "saves": j.request.can_save(),
+            "saved_ago_ms": j.saved_at.map(|at| (now - at).max(0)),
+            "stop": j.stop.as_ref().filter(|_| running).map(|s| json!({
+                "again": s.again && (!s.why.by_queue() || runs_again(j) || j.request.resumable),
+                "deadline": s.deadline,
+                "by_queue": s.why.by_queue(),
+            })),
+            "paused": j.pause.as_ref().filter(|_| running).map(|p| json!({
+                "at": p.at,
+                "for": duration(now - p.at),
+                "by": if p.why == PauseWhy::User { "user" } else { "room" },
+            })),
+        });
+        if let (Value::Object(v), Value::Object(more)) = (&mut v, more) {
+            v.extend(more);
+        }
+        v
     }
 }
 
 /// The CPUs a job kept busy, from its start to the last look at it. Not of one
 /// that ended within seconds: starting up says little about the work.
 fn cpu_use(job: &Job, live: &Live, budget: u32) -> Option<CpuUse> {
-    let ms = live.measured_at - job.started_at?;
-    if ms < MEASURED_MS {
+    let ms = job.worked_ms(live.measured_at);
+    // What a service uses isn't counted from this job's start.
+    if ms < MEASURED_MS || job.request.in_service().is_some() {
         return None;
     }
     // As shown: "used 3 on average" mustn't ask for 4.
@@ -1599,6 +2290,7 @@ fn cpu_use(job: &Job, live: &Live, budget: u32) -> Option<CpuUse> {
 
 fn measure(job: &mut Job, live: &mut Live, g: &Group, used: Option<&[GpuUse]>, now: i64) {
     live.held = g.held;
+    live.frozen = g.frozen;
     live.pids = g.pids.clone();
     live.cpu_us = g.cpu_us;
     live.measured_at = now;
@@ -1611,6 +2303,7 @@ fn measure(job: &mut Job, live: &mut Live, g: &Group, used: Option<&[GpuUse]>, n
             .filter(|u| g.pids.contains(&u.pid))
             .map(|u| u.bytes)
             .sum();
+        live.gpu = used.iter().find(|u| g.pids.contains(&u.pid)).map(|u| u.gpu.clone()).or(live.gpu.take());
         job.peak_vram = job.peak_vram.max(live.vram);
     }
     // Idle for as long as its CPU use since then averages under the line.
@@ -1628,26 +2321,26 @@ fn measure(job: &mut Job, live: &mut Live, g: &Group, used: Option<&[GpuUse]>, n
 
 /// A running job that still has processes: carry a stop on, or see whether
 /// its owner should review it.
-fn watch_over(job: &mut Job, live: &Live, host: &dyn Host, set: &Settings, waiting: usize, now: i64) {
-    let main_runs = job
-        .main
-        .is_some_and(|m| live.pids.contains(&m.pid) && host.started(m.pid) == Some(m.start));
-    if !main_runs {
+#[allow(clippy::too_many_arguments)]
+fn watch_over(
+    job: &mut Job,
+    live: &mut Live,
+    host: &dyn Host,
+    papers: &Papers,
+    set: &Settings,
+    waiting: usize,
+    lend: u64,
+    now: i64,
+) {
+    if !live.main_runs {
         job.main_exited_at.get_or_insert(now);
     }
-    if let Some(stop) = &mut job.stop {
-        if !main_runs && !stop.swept {
-            // The command took its leave; what it started gets the same word.
-            stop.swept = true;
-            stop.deadline = stop.deadline.min(now + SWEEP_MS);
-            host.terminate(&live.pids);
-        }
-        if now >= stop.deadline && !stop.killed {
-            stop.killed = true;
-            if let Some(cgroup) = &job.cgroup {
-                host.kill_group(cgroup);
-            }
-        }
+    if job.stop.is_some() {
+        carry_on(job, live, live.main_runs, host, papers, now);
+        return;
+    }
+    // It stands still because it was made to.
+    if job.pause.is_some() {
         return;
     }
 
@@ -1656,7 +2349,7 @@ fn watch_over(job: &mut Job, live: &Live, host: &dyn Host, set: &Settings, waiti
         causes.push(Cause::Ttl);
     }
     let left = job.main_exited_at.is_some_and(|at| now - at >= LEFT_AFTER_MS);
-    if left && !job.request.detach && !job.left_asked {
+    if left && !job.request.detach && !job.left_asked && !live.pids.is_empty() {
         job.left_asked = true;
         causes.push(Cause::Left);
     }
@@ -1675,8 +2368,7 @@ fn watch_over(job: &mut Job, live: &Live, host: &dyn Host, set: &Settings, waiti
             if !r.for_user && now - r.opened_at >= set.review_wait_ms {
                 r.for_user = true;
                 if set.stop_on_no_answer {
-                    job.notices.push("nobody answered its review, so it is being stopped".into());
-                    begin_stop(job, host, &live.pids, set.stop_grace_ms, now);
+                    begin_stop(job, live.main_runs, StopWhy::NoAnswer, false, lend, set, now);
                 }
             }
         }
@@ -1736,7 +2428,12 @@ fn review_text(
         1 => ". 1 job is waiting.".to_string(),
         n => format!(". {n} jobs are waiting."),
     };
-    if job.main_exited_at.is_some() {
+    if let (Some(_), true, Some(service)) = (job.main_exited_at, live.pids.is_empty(), &job.request.service) {
+        s += &match shared::verdict(job) {
+            Some(how) => format!(" Its command has exited: {how}."),
+            None => format!(" Its command has exited, and {service} doesn't answer."),
+        };
+    } else if job.main_exited_at.is_some() {
         let left: Vec<String> = live
             .pids
             .iter()
@@ -1766,19 +2463,39 @@ fn review_text(
         " Check whether it is still needed, then answer: `job keep {num} [--ttl 2h] [--ram 1G]` if \
          it is, `job cancel {num}` if it is over or hung."
     );
+    if waiting > 0 && live.main_runs {
+        s += &format!(" `job cancel {num} --requeue` lets others go first and runs it again");
+        s += if job.request.resumable && job.saved_at.is_some() {
+            " from its checkpoint."
+        } else {
+            " from the start."
+        };
+    }
     s
 }
 
-/// The job's cgroup is empty: settle how it ended. Returns whether it was
-/// lost with the user's systemd manager.
+enum Ending {
+    NotYet,
+    Over,
+    /// It was lost with the user's systemd manager.
+    Lost,
+    /// The queue ended it, and its session should hear why.
+    Tell(String),
+}
+
+/// The job's cgroup is empty: settle how it ended, or put it back in line.
+#[allow(clippy::too_many_arguments)]
 fn finish(
     job: &mut Job,
     live: &Live,
     host: &dyn Host,
+    papers: &Papers,
     manager: &Manager,
+    set: &Settings,
+    total: u64,
     gone_at: i64,
     now: i64,
-) -> bool {
+) -> Ending {
     let known = matches!(job.exit, Some(Exit::Code(_)));
     if !known && job.stop.is_none() {
         // Its `job run` may be about to say. And if the manager took the job
@@ -1790,40 +2507,46 @@ fn finish(
             SETTLE_MS
         };
         if now - gone_at < patience {
-            return false;
+            return Ending::NotYet;
         }
     }
     // For every job that ends, however it does: systemd keeps a scope in which
     // the kernel killed anything as failed until this clears it.
     let oom = host.ended_by_oom(&job.unit()) || live.oom;
-    if let Some(stop) = &job.stop {
-        if !stop.leftovers {
-            let how = match (stop.by_user, stop.killed) {
-                (false, false) => None,
-                (true, false) => Some("the user stopped it".to_string()),
-                (false, true) => Some("it had to be killed".to_string()),
-                (true, true) => Some("the user stopped it, and it had to be killed".to_string()),
-            };
-            end(job, State::Cancelled, how, now);
-            return false;
-        }
+    if let Some(at) = papers.saved_at(&job.unit()) {
+        job.saved_at = Some(at);
+    }
+    if job.stop.as_ref().is_some_and(|s| !s.leftovers) {
+        return match stops::settle(job, host, papers, &set.limits, total, now) {
+            Some(text) => Ending::Tell(text),
+            None => Ending::Over,
+        };
     }
     if known && job.exit == Some(Exit::Code(0)) {
-        end(job, State::Done, None, now);
-        return false;
+        let but = shared::verdict(job);
+        end(job, if but.is_some() { State::Failed } else { State::Done }, but, now);
+        return Ending::Over;
     }
     if !known && (!manager.up || job.manager.as_deref() != Some(&manager.id)) {
         let why = "the user's systemd manager was killed, and the job with it";
-        end(job, State::Failed, Some(why.into()), now);
-        return true;
+        // Once: a job that is lost twice may be what brings the machine down.
+        if runs_again(job) && !job.lost_before && host.started(job.cli.pid) == Some(job.cli.start) {
+            job.lost_before = true;
+            requeue(job, None, now);
+            job.notices.push(format!("{why}. It is back in the queue, to run again"));
+        } else {
+            end(job, State::Failed, Some(why.into()), now);
+        }
+        return Ending::Lost;
     }
     if oom {
         // It may have grown between two measurements, but it got this far.
-        let max = ceiling(job.ram);
+        let max = job.most_ram();
+        job.outgrew = true;
         job.peak_ram = job.peak_ram.max(max);
         let why = format!("it reached its hard ceiling of {}", size(max));
         end(job, State::Killed, Some(why), now);
-        return false;
+        return Ending::Over;
     }
     let why = match job.exit {
         Some(Exit::Code(c)) => format!("its command exited with {c}"),
@@ -1831,8 +2554,9 @@ fn finish(
         // Never `done` on a guess.
         None => "its `job run` was gone, so how the command ended isn't known".to_string(),
     };
+    let why = shared::verdict(job).map_or(why.clone(), |how| format!("{why}, and {how}"));
     end(job, State::Failed, Some(why), now);
-    false
+    Ending::Over
 }
 
 #[cfg(test)]
