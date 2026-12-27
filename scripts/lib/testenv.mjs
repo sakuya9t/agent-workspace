@@ -322,6 +322,12 @@ export async function createSandbox(name = "asm-test") {
           "--disable-dev-shm-usage",
           "--no-first-run",
           "--noerrdialogs",
+          // Keep cookie encryption off the desktop keyring. Otherwise Chrome
+          // asks the D-Bus secret service for a key before its first network
+          // request, and when that service is stuck every page load hangs
+          // forever (seen 2026-11-24 with Chrome 158). A sandboxed profile has
+          // no business touching the user's keyring anyway.
+          "--password-store=basic",
           // Layout must not depend on the host: a fixed desktop window, 1x
           // pixels, and a mouse-like pointer — on a touchscreen machine Chrome
           // otherwise reports `pointer: coarse` and the client (rightly) picks
