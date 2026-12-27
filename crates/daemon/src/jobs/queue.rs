@@ -19,7 +19,9 @@ use uuid::Uuid;
 use super::admit::{self, ceiling, HostNow, Limits, Need, Running, Short, Waiting};
 use super::forward::Owner;
 use super::host::{GpuUse, Group, Host, Manager};
-use super::job::{Cause, CpuUse, Exit, Grant, Job, Proc, Request, Review, State, Stop};
+use super::job::{
+    Cause, CpuUse, Exit, Grant, Job, Proc, Request, Review, State, Stop, MEASURED_MS,
+};
 use super::journal::Journal;
 use super::settings::Settings;
 use super::units::{duration, size};
@@ -36,8 +38,6 @@ const SETTLE_MS: i64 = 2_000;
 const UNTAKEN_MS: i64 = 5_000;
 /// How long to wait for `job run` to say how the command ended.
 const EXIT_REPORT_MS: i64 = 3_000;
-/// A shorter job isn't told how many CPUs it kept busy.
-const CPU_MEASURED_MS: i64 = 5_000;
 /// Under this share of one core a job counts as doing nothing.
 const IDLE_CPU: f64 = 0.01;
 const MANAGER_EVERY_MS: i64 = 2_000;
@@ -1457,12 +1457,13 @@ impl Owned {
 /// that ended within seconds: starting up says little about the work.
 fn cpu_use(job: &Job, live: &Live, budget: u32) -> Option<CpuUse> {
     let ms = live.measured_at - job.started_at?;
-    if ms < CPU_MEASURED_MS {
+    if ms < MEASURED_MS {
         return None;
     }
-    let average = live.cpu_us as f64 / 1000.0 / ms as f64;
+    // As shown: "used 3 on average" mustn't ask for 4.
+    let average = (live.cpu_us as f64 / 100.0 / ms as f64).round() / 10.0;
     Some(CpuUse {
-        average: (average * 10.0).round() / 10.0,
+        average,
         ask: (average.ceil() as u32).clamp(1, budget),
     })
 }
@@ -1688,7 +1689,10 @@ fn finish(
         return true;
     }
     if oom {
-        let why = format!("it reached its hard ceiling of {}", size(ceiling(job.ram)));
+        // It may have grown between two measurements, but it got this far.
+        let max = ceiling(job.ram);
+        job.peak_ram = job.peak_ram.max(max);
+        let why = format!("it reached its hard ceiling of {}", size(max));
         end(job, State::Killed, Some(why), now);
         return false;
     }

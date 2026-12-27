@@ -674,7 +674,8 @@ fn a_job_past_its_ceiling_is_killed_and_told_what_to_ask_for() {
     let r = Rig::new();
     let a = session("a");
     let (n, cgroup, pid) = r.running(&a, ask(10));
-    r.host.0.lock().held.insert(cgroup, 11 * GB);
+    // The rest of its growth falls between two measurements.
+    r.host.0.lock().held.insert(cgroup, GB);
     r.pass(1000);
     r.host.0.lock().oom = true;
     r.q.exited(&a, n, Exit::Signal(9)).unwrap();
@@ -684,7 +685,9 @@ fn a_job_past_its_ceiling_is_killed_and_told_what_to_ask_for() {
     assert_eq!(r.state(n), "killed");
     let v = r.q.show(n).unwrap();
     assert!(v["reason"].as_str().unwrap().contains("ceiling of 11 GB"), "{v}");
-    assert!(v["report"].as_str().unwrap().contains("ask for at least"), "{v}");
+    let report = v["report"].as_str().unwrap();
+    assert!(report.contains("peaked at 11 GB"), "{v}");
+    assert!(report.contains("ask for at least 16 GB"), "{v}");
 }
 
 #[test]

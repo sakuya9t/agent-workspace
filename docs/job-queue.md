@@ -1,7 +1,8 @@
 # Job queue
 
-Status: **JOBS-1 is built** (2026-12-26, see [As built](#as-built)); the rest
-is designed, not implemented (2026-12-05; the TTL review added 2026-12-25).
+Status: **JOBS-1 is live** (built 2026-12-26, in use since 2026-12-27, see
+[As built](#as-built)); the rest is designed, not implemented (2026-12-05; the
+TTL review added 2026-12-25).
 Backlog rows **JOBS-1**, **JOBS-UI**, **JOBS-2**, **JOBS-3**. Set-up:
 [`setup.md`](setup.md#the-job-queue).
 
@@ -2106,6 +2107,10 @@ What JOBS-1 does differently from the text above, or leaves out. The code is
 - **Only a finished job is told that less is enough.** One that failed or was
   cancelled may have ended before it grew, and an agent that lowers its figure
   then has its next run killed.
+- **A job under 5 s is told no peak** unless it was over what it declared or
+  was killed. Jobs are measured once a second, and one that took 100 MB for a
+  moment was reported at 7 MB. A job killed at its ceiling counts as having
+  reached it, whatever the last measurement said.
 - **The daemon's log** has a line when a job is queued, starts, goes back in
   line, is up for review and ends. Never its command, which may hold a
   password.

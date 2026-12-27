@@ -173,7 +173,12 @@ async function outgrown() {
   const r = await run(["--name", "big"], ["python3", "-c", "b=[]\nfor _ in range(40): b.append(b'x'*(64<<20))"]).done;
   const j = await show(num(r));
   check("a job past its ceiling is killed, alone", r.code === 137 && j.state === "killed", `${r.code} ${j.state}`);
-  check("…and told what to ask for", /ceiling/.test(r.err) && /at least/.test(r.err), r.err.trim().split("\n").pop());
+  const brief = await run(["--name", "brief"], ["python3", "-c", "b=bytearray(80<<20)"]).done;
+  check("a job too short to measure isn't told a peak", brief.code === 0 && !/peaked|enough/.test(brief.err), brief.err.trim().split("\n").pop());
+  // It grows faster than it is measured, and still isn't told too little.
+  const mb = (re) => { const m = re.exec(r.err); return m ? Number(m[1]) * (m[2] === "GB" ? 1024 : 1) : NaN; };
+  const [reached, ask] = [mb(/ceiling of ([\d.]+) (MB|GB)/), mb(/at least ([\d.]+) (MB|GB)/)];
+  check("…and told to ask for more than that", ask > reached, r.err.trim().split("\n").pop());
 }
 
 async function refused() {

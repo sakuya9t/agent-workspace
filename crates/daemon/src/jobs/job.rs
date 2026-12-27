@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 
 use super::units::{duration, size};
 
+/// Jobs are measured once a second, so what a shorter one used isn't known.
+pub(super) const MEASURED_MS: i64 = 5_000;
+
 /// What a job asks for when it is submitted.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Request {
@@ -252,11 +255,13 @@ impl Job {
     pub fn report(&self) -> Option<String> {
         let mut parts = Vec::new();
         let done = self.state == State::Done;
+        let brief = matches!((self.started_at, self.ended_at), (Some(s), Some(e)) if e - s < MEASURED_MS);
         for (what, asked, peak) in [
             ("RAM", self.request.ram, self.peak_ram),
             ("GPU memory", self.request.vram, self.peak_vram),
         ] {
-            if peak == 0 {
+            let too_much = peak > asked || (self.state == State::Killed && what == "RAM");
+            if peak == 0 || (brief && !too_much) {
                 continue;
             }
             let mut s = format!("declared {} of {what}, peaked at {}", size(asked), size(peak));
@@ -408,6 +413,12 @@ mod tests {
         assert!(j.report().unwrap().ends_with("14 GB would have been enough"));
         j.request.ram = 13 * GB;
         assert_eq!(j.report().unwrap(), "declared 13 GB of RAM, peaked at 12 GB");
+        (j.request.ram, j.started_at, j.ended_at) = (40 * GB, Some(0), Some(MEASURED_MS));
+        assert!(j.report().unwrap().contains("enough"));
+        j.ended_at = Some(MEASURED_MS - 1);
+        assert_eq!(j.report(), None, "it may have grown between two measurements");
+        j.request.ram = 11 * GB;
+        assert!(j.report().unwrap().contains("Ask for 14 GB"), "that much is certain");
         j.state = State::Killed;
         assert!(j.report().unwrap().contains("true peak isn't known"));
     }
