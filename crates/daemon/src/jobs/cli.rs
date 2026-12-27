@@ -38,7 +38,9 @@ job when what it needs is free, so jobs don't get each other killed.
 
 Only for the user, from a shell outside every session:
   move <N> <place>     put a waiting job at that place in the line, 1 is first
+  move auto            forget every place given by hand
   hold <N>             keep a waiting job back; `release <N>` lets it go on
+  hold all             start nothing by itself until `release all`
   priority <N> <P>     0 is normal, higher goes first
   start <N>            start it out of turn, into the reserve if need be
 
@@ -652,7 +654,7 @@ fn list(client: &Client, args: &[String]) -> Outcome {
         out += &format!(
             "GPU {}: {} of memory to hand out ({} free of {}).\n",
             g["name"].as_str().unwrap_or(""),
-            left(n(&g["free"]), n(&h["vram_owed"]), n(&h["vram_reserve"])),
+            left(n(&g["free"]), n(&g["owed"]), n(&h["vram_reserve"])),
             bytes(&g["free"]),
             bytes(&g["total"]),
         );
@@ -663,6 +665,9 @@ fn list(client: &Client, args: &[String]) -> Outcome {
     } else if v["manager"]["protected"] == false {
         out += "Note for the user: the systemd manager that every job runs under isn't protected when \
                 memory runs out (docs/job-queue.md, \"Making the manager survive\").\n";
+    }
+    if v["held_all"] == true {
+        out += "The user holds the whole queue: nothing starts by itself until `job release all`.\n";
     }
     let me = v["me"].as_str();
     let shown = |j: &&Value| !mine || j["session"].as_str() == me;
@@ -805,6 +810,16 @@ fn cancel(client: &Client, args: &[String]) -> Outcome {
 fn arrange(client: &Client, cmd: &str, args: &[String]) -> Outcome {
     if client.token.is_some() {
         return Err(Failure::new(1, format!("only the user can `{cmd}` a job, from outside every session")));
+    }
+    let whole = match (cmd, args.first().map(String::as_str)) {
+        ("hold", Some("all")) => Some(("/hold-all", "nothing starts by itself until `job release all`.")),
+        ("release", Some("all")) => Some(("/release-all", "the line goes on.")),
+        ("move", Some("auto")) => Some(("/order/reset", "the line is in its automatic order.")),
+        _ => None,
+    };
+    if let Some((path, done)) = whole {
+        client.post(path, json!({}))?;
+        return Ok(done.into());
     }
     // By hand: a priority may be negative.
     let word = |i: usize, what: &str| -> Result<i64, Failure> {

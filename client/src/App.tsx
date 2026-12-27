@@ -11,6 +11,7 @@ import { NewSessionDialog } from "./components/NewSessionDialog";
 import { NewWorkspaceDialog } from "./components/NewWorkspaceDialog";
 import { ConnectionDialog } from "./components/ConnectionDialog";
 import { ConfigDialog } from "./components/ConfigDialog";
+import { JobsDialog } from "./components/JobsDialog";
 import { BranchManagerDialog } from "./components/BranchManagerDialog";
 import { DeckShell } from "./components/DeckShell";
 
@@ -52,6 +53,7 @@ export function App() {
       <NewWorkspaceDialog />
       <ConnectionDialog />
       <ConfigDialog />
+      <JobsDialog />
       <BranchManagerDialog />
     </>
   );

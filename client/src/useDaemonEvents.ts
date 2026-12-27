@@ -15,6 +15,8 @@ import { DaemonConn, targetOf, useConnStore } from "./connectionStore";
  *   without waiting for a poll.
  * - a `sessions` frame means the list changed (created, status, attention,
  *   title, workspaces); the list is re-fetched at once.
+ * - a `jobs` frame says how full the host's job queue is, for the Jobs button;
+ *   an open Jobs view fetches again.
  *
  * While a daemon's socket is open its poll drops to a slow fallback; when the
  * socket is down (or the daemon predates it) the 1.5 s poll is back in charge.
@@ -23,7 +25,21 @@ interface EventsState {
   /** Per daemon id: the pushed attached set, present only while its socket is open. */
   attached: Record<string, ReadonlySet<string>>;
   setAttached(daemonId: string, ids: ReadonlySet<string> | null): void;
+  /** Per daemon id: its job queue. Kept while the socket reconnects. */
+  jobs: Record<string, JobsSummary>;
+  setJobs(daemonId: string, jobs: JobsSummary): void;
 }
+
+/** Absent for a host that has no queue. */
+export interface JobsSummary {
+  running: number;
+  waiting: number;
+  /** What waits for the user. */
+  needs: number;
+}
+
+/** The job queue of one daemon's host. */
+export const jobsQueryKey = (daemonId: string) => ["jobs", daemonId] as const;
 
 export const useEventsStore = create<EventsState>((set) => ({
   attached: {},
@@ -37,6 +53,8 @@ export const useEventsStore = create<EventsState>((set) => ({
       else delete attached[daemonId];
       return { attached };
     }),
+  jobs: {},
+  setJobs: (daemonId, jobs) => set((s) => ({ jobs: { ...s.jobs, [daemonId]: jobs } })),
 }));
 
 /** The session-list query of one daemon (shared with useDaemonStates). */
@@ -98,7 +116,7 @@ function listen(d: DaemonConn, qc: QueryClient): () => void {
     const sock = new WebSocket(eventsUrl(targetOf(d)));
     ws = sock;
     sock.onmessage = (ev) => {
-      let m: { t?: string; attached?: unknown; ids?: unknown };
+      let m: { t?: string; attached?: unknown; ids?: unknown } & Partial<JobsSummary>;
       try {
         m = JSON.parse(String(ev.data));
       } catch {
@@ -114,6 +132,11 @@ function listen(d: DaemonConn, qc: QueryClient): () => void {
         }
       } else if (m.t === "sessions") {
         void pull();
+      } else if (m.t === "jobs") {
+        // Without numbers when another daemon keeps the queue.
+        const { running = 0, waiting = 0, needs = 0 } = m;
+        store().setJobs(d.id, { running, waiting, needs });
+        void qc.invalidateQueries({ queryKey: jobsQueryKey(d.id) });
       }
       // Any other `t` is from a newer daemon: ignore it.
     };

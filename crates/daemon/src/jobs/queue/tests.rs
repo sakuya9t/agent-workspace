@@ -802,6 +802,84 @@ fn start_now_takes_the_reserve_and_never_what_a_running_job_is_owed() {
 }
 
 #[test]
+fn the_user_is_told_what_start_now_would_take_before_they_decide() {
+    let r = Rig::new();
+    let a = session("a");
+    let (holder, _, _) = r.running(&a, ask(20));
+    let (fits, too_big) = (r.submit(&a, ask(32)), r.submit(&a, ask(36)));
+    r.q.tick();
+    let v = r.q.could_start(fits).unwrap();
+    assert_eq!((&v["fits"], &v["from_reserve"]), (&json!(true), &json!("5.2 GB of RAM")));
+    let v = r.q.could_start(too_big).unwrap();
+    assert_eq!(v["fits"], false);
+    assert!(v["why"].as_str().unwrap().contains("not even into the reserve"), "{v}");
+    assert_eq!(r.state(fits), "queued", "asking starts nothing");
+    let v = r.q.could_start(holder).unwrap();
+    assert!(v["why"].as_str().unwrap().contains("isn't waiting"), "{v}");
+}
+
+#[test]
+fn nothing_starts_by_itself_while_the_user_holds_the_whole_queue() {
+    let mut r = Rig::new();
+    let a = session("a");
+    let (running, _, _) = r.running(&a, ask(1));
+    assert!(refused(r.q.hold_all(&a, true)).contains("only the user"));
+    r.q.hold_all(&user(), true).unwrap();
+    let [x, y] = [ask(1), ask(1)].map(|q| r.submit(&a, q));
+    r.pass(1000);
+    assert_eq!((r.state(running), r.state(x)), ("running".into(), "queued".into()));
+    assert_eq!(r.q.show(x).unwrap()["waits"]["key"], "all_held");
+    r.restart();
+    r.pass(1000);
+    assert_eq!(r.q.list().unwrap()["held_all"], true, "a new daemon still holds it");
+    assert_eq!(r.state(x), "queued");
+    r.q.start_now(&user(), y).unwrap();
+    assert_eq!(r.state(y), "starting", "the user's own choice");
+    r.q.hold_all(&user(), false).unwrap();
+    r.q.tick();
+    assert_eq!(r.state(x), "starting");
+}
+
+#[test]
+fn the_user_can_give_the_line_back_to_the_rule() {
+    let r = Rig::new();
+    let (a, b) = (session("a"), session("b"));
+    r.running(&a, ask(20));
+    let [x, y] = [&b, &b].map(|s| r.submit(s, ask(40)));
+    r.q.place(&user(), y, 1).unwrap();
+    r.q.tick();
+    assert_eq!(line(&r), [y, x]);
+    assert!(refused(r.q.automatic_order(&b)).contains("only the user"));
+    r.q.automatic_order(&user()).unwrap();
+    assert_eq!(line(&r), [x, y], "at once");
+    assert_eq!(r.q.show(y).unwrap()["placed"], false);
+}
+
+#[test]
+fn what_needs_the_user_is_counted_and_a_watcher_hears_of_it() {
+    let r = Rig::new();
+    let a = session("a");
+    let seen = || r.q.summary().unwrap();
+    assert_eq!(seen(), Summary { running: 0, waiting: 0, needs: 0 });
+    r.host.0.lock().free = 10 * GB;
+    let n = r.submit(&a, ask(20));
+    r.pass(1000);
+    assert_eq!(seen(), Summary { running: 0, waiting: 1, needs: 0 }, "it may clear up by itself");
+    let watch = r.q.watch();
+    r.pass(OUTSIDE_MS);
+    assert!(watch.has_changed().unwrap());
+    assert_eq!(r.q.list().unwrap()["needs"], json!([{ "kind": "outside", "num": n }]));
+
+    r.host.0.lock().free = 60 * GB;
+    r.pass(1000);
+    assert_eq!(seen(), Summary { running: 1, waiting: 0, needs: 0 });
+    r.host.0.lock().manager.up = false;
+    r.submit(&a, ask(1));
+    r.pass(3000);
+    assert_eq!(r.q.list().unwrap()["needs"][0], json!({ "kind": "manager" }));
+}
+
+#[test]
 fn a_session_of_another_daemon_is_asked_through_that_daemon() {
     let r = Rig::new();
     let mut far = session("far");

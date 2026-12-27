@@ -1336,8 +1336,9 @@ body.col-resizing iframe {
   text-overflow: ellipsis;
   /* Secondary text: yield to the host label so a short name never truncates
      just because the subtitle is long. Only after the subtitle is fully
-     squeezed does the label itself start to ellipsize. */
-  flex-shrink: 100;
+     squeezed does the label itself start to ellipsize: a share of even one
+     percent would already cut it. */
+  flex-shrink: 10000;
 }
 /* The trailing controls — count badge, “+”, “×” — ride as one right-aligned
    group. They must not each claim `margin-left: auto`: flexbox splits the free
@@ -4538,4 +4539,313 @@ body.col-resizing iframe {
 .forum-archived-note {
   padding: 10px 4px 2px;
   border-top: 1px solid var(--border);
+}
+
+/* ---- the job queue (JobsDialog) ---- */
+/* Two hues, one for jobs and one for everything else; what jobs have reserved
+   is theirs too, so it wears their hue, hatched. Checked for colour blindness
+   on --panel. */
+.jobs-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  width: auto;
+  min-width: 20px;
+  padding: 0 3px;
+  font-size: 11px;
+}
+.jobs-btn svg {
+  width: 12px;
+  height: 12px;
+  flex: none;
+}
+.jobs-btn.needs {
+  border-color: #e0af68;
+  color: #e0af68;
+}
+.jobs-modal {
+  --jobs: #3987e5;
+  --outside: #199e70;
+  --hatch: repeating-linear-gradient(135deg, var(--jobs) 0 2px, transparent 2px 5px);
+  --kept: repeating-linear-gradient(135deg, var(--dim) 0 1px, transparent 1px 5px);
+  display: flex;
+  flex-direction: column;
+  width: min(760px, calc(100vw - 40px));
+  max-height: min(86vh, 900px);
+}
+.jobs-modal .modal-title {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.jobs-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-height: 0;
+  /* The scrollbar stands in the dialog's own margin, not on the bars. */
+  margin-right: -12px;
+  padding-right: 12px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--accent-2) transparent;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.jobs-gauges {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.jobs-gauge-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+.jobs-bar {
+  display: flex;
+  gap: 2px;
+  height: 10px;
+  margin: 4px 0;
+}
+.jobs-part {
+  flex: 0 1 0;
+  min-width: 2px;
+  border-radius: 2px;
+}
+.jobs-part.held,
+.jobs-swatch.held,
+.jobs-part.asked,
+.jobs-swatch.asked {
+  background: var(--jobs);
+}
+.jobs-part.owed,
+.jobs-swatch.owed {
+  background: var(--hatch);
+  box-shadow: inset 0 0 0 1px var(--jobs);
+}
+.jobs-part.outside,
+.jobs-swatch.outside {
+  background: var(--outside);
+}
+.jobs-part.reserve,
+.jobs-swatch.reserve {
+  background: var(--kept);
+  box-shadow: inset 0 0 0 1px var(--dim);
+}
+.jobs-part.free,
+.jobs-swatch.free {
+  background: var(--panel-2);
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+.jobs-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 14px;
+  font-size: 11px;
+}
+.jobs-swatch {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  margin-right: 5px;
+  border-radius: 2px;
+}
+.jobs-needs {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border: 1px solid #e0af68;
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+.jobs-section h3,
+.jobs-needs h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 12px;
+}
+.jobs-section-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+}
+.jobs-review {
+  white-space: pre-wrap;
+}
+.jobs-held-all {
+  margin-top: 6px;
+  color: #e0af68;
+}
+.jobs-none {
+  padding: 6px 0;
+}
+.jobs-job {
+  position: relative;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+}
+.jobs-job.ended {
+  border-color: transparent;
+  padding: 2px 0;
+}
+.jobs-job.drop-before::before,
+.jobs-job.drop-after::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: var(--accent);
+}
+.jobs-job.drop-before::before {
+  top: -6px;
+}
+.jobs-job.drop-after::after {
+  bottom: -6px;
+}
+.jobs-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.jobs-title {
+  font-weight: 600;
+  min-width: 0;
+}
+.jobs-owner {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+.jobs-owner:hover {
+  text-decoration: underline;
+}
+.jobs-when {
+  margin-left: auto;
+  flex: none;
+  color: var(--dim);
+}
+.jobs-grip {
+  margin-left: 8px;
+  cursor: grab;
+}
+.jobs-waits {
+  margin-top: 2px;
+}
+.jobs-uses {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 4px;
+}
+.jobs-uses-bar {
+  position: relative;
+  flex: 0 1 180px;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--panel-2);
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+.jobs-uses-bar > span {
+  display: block;
+  height: 100%;
+  border-radius: 3px;
+  background: var(--jobs);
+}
+.jobs-uses-bar > i {
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  width: 2px;
+  background: var(--text);
+}
+.jobs-foot {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px 12px;
+  margin-top: 6px;
+}
+.jobs-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.jobs-foot > .jobs-actions:last-child {
+  margin-left: auto;
+}
+.jobs-priority {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: 6px;
+  color: var(--dim);
+}
+.jobs-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.jobs-panel > .jobs-actions {
+  justify-content: flex-end;
+}
+.jobs-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.jobs-fields label {
+  flex: 1 1 140px;
+  color: var(--dim);
+}
+.jobs-fields .input {
+  margin: 4px 0 0;
+}
+.jobs-state.failed,
+.jobs-state.killed {
+  color: #f7768e;
+}
+@media (pointer: coarse) {
+  .jobs-grip {
+    display: none;
+  }
+}
+@media (max-width: 599px), (max-height: 599px) and (pointer: coarse) {
+  .jobs-modal {
+    width: 100vw;
+    max-height: none;
+    height: 92dvh;
+    overflow: hidden;
+  }
+  .jobs-btn {
+    width: auto;
+    min-width: 34px;
+    font-size: 13px;
+  }
+  .jobs-btn svg {
+    width: 16px;
+    height: 16px;
+  }
+  .jobs-head {
+    flex-wrap: wrap;
+  }
 }

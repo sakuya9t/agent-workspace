@@ -156,12 +156,16 @@ impl HostNow {
     }
 
     fn vram_room(&self, gpu: &GpuNow, running: &[Running], limits: &Limits) -> u64 {
-        let owed: u64 = on_gpu(running, &gpu.uuid)
-            .map(|r| r.need.vram.saturating_sub(r.held_vram))
-            .sum();
         gpu.free
-            .saturating_sub(owed)
+            .saturating_sub(self.vram_owed(&gpu.uuid, running))
             .saturating_sub(limits.reserve_vram)
+    }
+
+    /// What jobs on this GPU have reserved and don't hold yet.
+    pub fn vram_owed(&self, uuid: &str, running: &[Running]) -> u64 {
+        on_gpu(running, uuid)
+            .map(|r| r.need.vram.saturating_sub(r.held_vram))
+            .sum()
     }
 
     /// What `need` lacks beside `running`, and the GPU it would get.

@@ -23,3 +23,6 @@ export function formatFileSize(n: number): string {
   }
   return `${v.toFixed(1)} ${units[i]}`;
 }
+
+/** `13 GB`, `4.4 GB`: memory, as the job queue writes it. */
+export const formatSize = (n: number) => formatFileSize(n).replace(".0 ", " ");

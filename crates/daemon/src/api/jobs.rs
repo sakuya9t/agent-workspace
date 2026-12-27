@@ -38,7 +38,10 @@ pub fn user_routes(state: &AppState) -> Router<AppState> {
         .route("/api/jobs/:num/hold", post(hold))
         .route("/api/jobs/:num/release", post(release))
         .route("/api/jobs/:num/priority", post(priority))
-        .route("/api/jobs/:num/start", post(start))
+        .route("/api/jobs/:num/start", get(could_start).post(start))
+        .route("/api/jobs/hold-all", post(hold_all))
+        .route("/api/jobs/release-all", post(release_all))
+        .route("/api/jobs/order/reset", post(automatic_order))
         .route("/api/jobs/notices", get(notices))
         .route("/api/jobs/notices/settled", post(notice_settled))
         .route_layer(from_fn_with_state(state.clone(), pass_on))
@@ -414,6 +417,52 @@ async fn start(
 ) -> Result<Json<Value>, AppError> {
     let jobs = state.jobs.clone();
     Ok(Json(json!({ "job": off(move || jobs.start_now(&who, num)).await? })))
+}
+
+async fn could_start(
+    State(state): State<AppState>,
+    Path(num): Path<i64>,
+) -> Result<Json<Value>, AppError> {
+    let jobs = state.jobs.clone();
+    Ok(Json(off(move || jobs.could_start(num)).await?))
+}
+
+async fn hold_all(State(state): State<AppState>, Asking(who): Asking) -> Result<Json<Value>, AppError> {
+    let jobs = state.jobs.clone();
+    off(move || jobs.hold_all(&who, true)).await?;
+    Ok(Json(json!({ "held_all": true })))
+}
+
+async fn release_all(State(state): State<AppState>, Asking(who): Asking) -> Result<Json<Value>, AppError> {
+    let jobs = state.jobs.clone();
+    off(move || jobs.hold_all(&who, false)).await?;
+    Ok(Json(json!({ "held_all": false })))
+}
+
+async fn automatic_order(
+    State(state): State<AppState>,
+    Asking(who): Asking,
+) -> Result<Json<Value>, AppError> {
+    let jobs = state.jobs.clone();
+    off(move || jobs.automatic_order(&who)).await?;
+    Ok(Json(json!({})))
+}
+
+/// The `jobs` frame of `/api/events`. `None`: this host has no queue.
+pub(super) async fn frame(state: &AppState) -> Option<Value> {
+    let jobs = state.jobs.clone();
+    tokio::task::spawn_blocking(move || {
+        if jobs.elsewhere().is_some() {
+            // Its changes don't reach this daemon.
+            return Some(json!({ "t": "jobs", "elsewhere": true }));
+        }
+        let mut v = json!(jobs.summary().ok()?);
+        v["t"] = json!("jobs");
+        Some(v)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 // ---------- another daemon, for the sessions it runs ----------

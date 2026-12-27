@@ -1,6 +1,7 @@
 import { useTranslation } from "react-i18next";
 import { useUiStore } from "../store";
-import { ServersIcon, SlidersIcon } from "./icons";
+import { useEventsStore } from "../useDaemonEvents";
+import { JobsIcon, ServersIcon, SlidersIcon } from "./icons";
 
 // The two host-level actions, as the same icon-only buttons wherever they
 // appear (desktop top bar, session list header on both shells). The label is
@@ -36,6 +37,36 @@ export function ConfigButton() {
       data-tip={t("app.config")}
     >
       <SlidersIcon />
+    </button>
+  );
+}
+
+/**
+ * Opens one host's job queue, from its row in the session list. Shows how many
+ * jobs it has, and a mark when something there waits for the user. Absent for
+ * a host without a queue.
+ */
+export function JobsButton({ daemonId }: { daemonId: string }) {
+  const { t } = useTranslation();
+  const open = useUiStore((s) => s.setJobsDaemon);
+  const jobs = useEventsStore((s) => s.jobs[daemonId]);
+  if (!jobs) return null;
+  const { running, waiting, needs } = jobs;
+  const label =
+    t("jobs.button", { running, waiting }) + (needs ? ` · ${t("jobs.needsCount", { count: needs })}` : "");
+  return (
+    <button
+      type="button"
+      className={"tree-add jobs-btn" + (needs ? " needs" : "")}
+      onClick={(e) => {
+        e.stopPropagation();
+        open(daemonId);
+      }}
+      aria-label={label}
+      title={label}
+    >
+      <JobsIcon />
+      {running + waiting > 0 && <span>{running + waiting}</span>}
     </button>
   );
 }

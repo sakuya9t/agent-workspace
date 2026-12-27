@@ -729,7 +729,100 @@ export async function probeHealth(
   return res.json();
 }
 
+/** A GPU of the host, in bytes. `owed`: reserved by running jobs, not held yet. */
+export interface JobGpu {
+  uuid: string;
+  name: string;
+  total: number;
+  free: number;
+  owed: number;
+}
+
+/** One job of a host's queue, as `GET /api/jobs` shows it. Sizes in bytes. */
+export interface HostJob {
+  num: number;
+  session: string | null;
+  owner: string;
+  name: string | null;
+  why: string | null;
+  command: string[];
+  cwd: string;
+  priority: number;
+  state: "queued" | "starting" | "running" | "done" | "failed" | "cancelled" | "killed";
+  stopping: boolean;
+  ram: number;
+  vram: number;
+  cpus: number;
+  exclusive: boolean;
+  /** Where the kernel ends it. */
+  ceiling: number;
+  gpu: string | null;
+  held_ram: number | null;
+  held_vram: number | null;
+  ran_for: string | null;
+  waited: string;
+  ended_at: number | null;
+  ttl_left_ms: number | null;
+  kept: number;
+  review: { text: string; for_user: boolean } | null;
+  waits: { text: string; place: number } | null;
+  held: boolean;
+  /** The user gave it its place. */
+  placed: boolean;
+  reason: string | null;
+  report: string | null;
+}
+
+export type JobNeed = { kind: "manager" } | { kind: "review" | "outside"; num: number };
+
+export interface HostJobs {
+  host: {
+    ram_total: number;
+    ram_free: number;
+    ram_owed: number;
+    ram_reserve: number;
+    vram_reserve: number;
+    cpus: number;
+    cpus_asked: number;
+    gpus: JobGpu[];
+  };
+  manager: { up: boolean; protected: boolean };
+  held_all: boolean;
+  needs: JobNeed[];
+  ttl_min_ms: number;
+  ttl_max_ms: number;
+  jobs: HostJob[];
+  ended: HostJob[];
+}
+
+const jobPost = (t: Target, path: string, body: object = {}) =>
+  req<unknown>(t, `/api/jobs/${path}`, { method: "POST", body: JSON.stringify(body) });
+
 export const api = {
+  /** A daemon before JOBS-UI may keep the queue for a newer one: fill in what it leaves out. */
+  listJobs: (t: Target) =>
+    req<HostJobs>(t, "/api/jobs").then((r): HostJobs => ({
+      ...r,
+      needs: r.needs ?? [],
+      held_all: r.held_all ?? false,
+      ttl_min_ms: r.ttl_min_ms ?? 600_000,
+      ttl_max_ms: r.ttl_max_ms ?? 43_200_000,
+      host: { ...r.host, gpus: r.host.gpus.map((g) => ({ ...g, owed: g.owed ?? 0 })) },
+    })),
+  moveJob: (t: Target, num: number, place: number) => jobPost(t, `${num}/move`, { place }),
+  holdJob: (t: Target, num: number, held: boolean) => jobPost(t, `${num}/${held ? "hold" : "release"}`),
+  setJobPriority: (t: Target, num: number, priority: number) =>
+    jobPost(t, `${num}/priority`, { priority }),
+  /** What starting it now would take of the reserve, or why it can't. */
+  couldStartJob: (t: Target, num: number) =>
+    req<{ fits: boolean; from_reserve?: string | null; why?: string }>(t, `/api/jobs/${num}/start`),
+  startJob: (t: Target, num: number) => jobPost(t, `${num}/start`),
+  keepJob: (t: Target, num: number, body: { ttl_ms: number; ram?: number }) =>
+    jobPost(t, `${num}/keep`, body),
+  /** `now`: killed at once instead of asked to end first. */
+  cancelJob: (t: Target, num: number, now: boolean) => jobPost(t, `${num}/cancel`, { now }),
+  holdAllJobs: (t: Target, held: boolean) => jobPost(t, held ? "hold-all" : "release-all"),
+  jobsAutomaticOrder: (t: Target) => jobPost(t, "order/reset"),
   health: (t: Target) => req<Health>(t, "/health"),
   listPlugins: (t: Target) =>
     req<{ plugins: PluginInfo[] }>(t, "/api/plugins").then((r) => r.plugins),

@@ -35,6 +35,16 @@ export function SlidersIcon() {
   );
 }
 
+/** One bar under way and two behind it — the job queue. */
+export function JobsIcon() {
+  return (
+    <svg {...iconProps}>
+      <rect x="2.25" y="2.25" width="11.5" height="4" rx="1.25" />
+      <path d="M4.75 4.25h3.5M2.75 9.5h10.5M2.75 13h6.5" />
+    </svg>
+  );
+}
+
 /** Two overlapping speech bubbles — the workspace forum, a conversation. */
 export function ForumIcon() {
   return (

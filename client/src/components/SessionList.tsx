@@ -6,7 +6,7 @@ import { daemonLabel, Target, targetOf, useConnStore } from "../connectionStore"
 import { useUiStore } from "../store";
 import { triggerDownload } from "../download";
 import { useIsPhone } from "../useIsPhone";
-import { ConfigButton, ManageButton } from "./HostButtons";
+import { ConfigButton, JobsButton, ManageButton } from "./HostButtons";
 import { HostSignIn } from "./HostSignIn";
 import { DaemonState, useDaemonPlugins, useDaemonStates } from "../useDaemons";
 import { canForkInto } from "./NewSessionDialog";
@@ -550,6 +550,7 @@ export function SessionList() {
           </span>
           <div className="tree-actions">
             {connected && bundle && <span className="tree-badge">{active.length}</span>}
+            {connected && bundle && <JobsButton daemonId={daemon.id} />}
             {connected && (
               <button
                 className="tree-add"

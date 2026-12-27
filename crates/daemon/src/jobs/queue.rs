@@ -34,6 +34,10 @@ const SWEEP_MS: i64 = 10_000;
 /// A job that vanished may have been taken by the death of the user's systemd
 /// manager. This long later the manager's state tells.
 const SETTLE_MS: i64 = 2_000;
+/// The journal's name for [`Owned::held_all`].
+const HELD_ALL: &str = "held_all";
+/// A job short of memory that no job holds is the user's to look at after this.
+const OUTSIDE_MS: i64 = 60_000;
 /// How long systemd may still be making the scope of a grant that was given up.
 const UNTAKEN_MS: i64 = 5_000;
 /// How long to wait for `job run` to say how the command ended.
@@ -131,6 +135,8 @@ struct Owned {
     _lock: File,
     journal: Journal,
     jobs: Vec<Job>,
+    /// The user holds the whole line: nothing starts by itself.
+    held_all: bool,
     live: HashMap<i64, Live>,
     now: HostNow,
     manager: Manager,
@@ -138,9 +144,31 @@ struct Owned {
     gpus_at: i64,
     /// The journal's copy, to write only what changed.
     saved: HashMap<i64, String>,
+    /// What needed the user at the last look.
+    needs: Vec<Needs>,
     /// Scopes of grants that weren't taken up, and since when. One whose
     /// `job run` was killed while systemd made it stays, empty or failed.
     untaken: Vec<(String, i64)>,
+}
+
+/// Something that waits for the user.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(tag = "kind", content = "num", rename_all = "snake_case")]
+pub enum Needs {
+    /// The systemd manager jobs run under is down.
+    Manager,
+    /// Nobody said whether this job is still needed.
+    Review(i64),
+    /// This job is short of memory that no job holds.
+    Outside(i64),
+}
+
+/// The queue at a glance.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Summary {
+    pub running: usize,
+    pub waiting: usize,
+    pub needs: usize,
 }
 
 /// What is measured, not stored.
@@ -158,6 +186,8 @@ struct Live {
     gone_at: Option<i64>,
     place: usize,
     waits: Option<(String, String)>,
+    /// Nothing runs that could end and make the room it waits for.
+    outside: bool,
 }
 
 /// What one look at the machine found.
@@ -336,9 +366,12 @@ impl JobQueue {
         let mut owned = self.owned.lock();
         let Some(o) = owned.as_mut() else { return };
         let waits_changed = o.step(look, host, &self.settings, now);
+        let needs = o.needs(now);
+        let needs_changed = needs != o.needs;
+        o.needs = needs;
         match o.flush() {
             Ok(changed) => {
-                if changed || waits_changed {
+                if changed || waits_changed || needs_changed {
                     self.changed.send_modify(|v| *v += 1);
                 }
             }
@@ -389,6 +422,7 @@ impl JobQueue {
         );
         *owned = Some(Owned {
             _lock: file,
+            held_all: journal.flag(HELD_ALL)?,
             journal,
             jobs,
             live: HashMap::new(),
@@ -402,8 +436,11 @@ impl JobQueue {
             manager_at: 0,
             gpus_at: 0,
             saved: HashMap::new(),
+            needs: Vec::new(),
             untaken: Vec::new(),
         });
+        drop(owned);
+        self.changed.send_modify(|v| *v += 1);
         Ok(())
     }
 
@@ -564,6 +601,17 @@ impl JobQueue {
         })
     }
 
+    pub fn summary(&self) -> Answer<Summary> {
+        self.read(|o| {
+            let waiting = o.jobs.iter().filter(|j| j.state == State::Queued).count();
+            Ok(Summary {
+                running: o.jobs.len() - waiting,
+                waiting,
+                needs: o.needs.len(),
+            })
+        })
+    }
+
     pub fn list(&self) -> Answer<Value> {
         self.pass(true);
         self.read(|o| {
@@ -599,9 +647,14 @@ impl JobQueue {
                     "vram_reserve": limits.reserve_vram,
                     "gpus": o.now.gpus.iter().map(|g| json!({
                         "uuid": g.uuid, "name": g.name, "total": g.total, "free": g.free,
+                        "owed": o.now.vram_owed(&g.uuid, &o.running()),
                     })).collect::<Vec<_>>(),
                 },
                 "manager": { "up": o.manager.up, "protected": o.manager.protected },
+                "held_all": o.held_all,
+                "needs": o.needs,
+                "ttl_min_ms": self.settings.ttl_min_ms,
+                "ttl_max_ms": self.settings.ttl_max_ms,
                 "jobs": jobs.iter().map(|j| o.view(j, now)).collect::<Vec<_>>(),
                 "ended": o.journal.ended(8)?.iter().map(|j| o.view(j, now)).collect::<Vec<_>>(),
             }))
@@ -860,29 +913,7 @@ impl JobQueue {
         let set = &self.settings;
         self.change(|o, _| {
             let now = self.now();
-            if !o.manager.up {
-                return Err(JobError::Conflict(
-                    "nothing can start: the user's systemd manager is down".into(),
-                ));
-            }
-            let need = need_of(o.waiting_mut(num)?);
-            let running = o.running();
-            let bare = Limits {
-                reserve_ram: 0,
-                reserve_vram: 0,
-                reserve_cpus: 0,
-                ..set.limits.clone()
-            };
-            let (short, gpu) = o.now.shortfall(&need, &running, &bare);
-            if !short.is_empty() {
-                return Err(JobError::Conflict(format!(
-                    "job {num} doesn't fit, not even into the reserve: it is {}. Cancel or wait for \
-                     a running job",
-                    lacks(&short)
-                )));
-            }
-            let (taken, _) = o.now.shortfall(&need, &running, &set.limits);
-            let taken = (!taken.is_empty()).then(|| amounts(&taken));
+            let (gpu, taken) = o.out_of_turn(num, set)?;
             o.live.insert(num, Live::default());
             let job = o.waiting_mut(num)?;
             grant(job, gpu, set, now);
@@ -891,6 +922,45 @@ impl JobQueue {
             let mut v = o.view(&job, now);
             v["from_reserve"] = json!(taken);
             Ok(v)
+        })
+    }
+
+    /// What [`start_now`](Self::start_now) would take of the reserve, asked
+    /// before the user decides. It is worked out again when they do.
+    pub fn could_start(&self, num: i64) -> Answer<Value> {
+        self.pass(true);
+        self.read(|o| match o.out_of_turn(num, &self.settings) {
+            Ok((_, taken)) => Ok(json!({ "fits": true, "from_reserve": taken })),
+            Err(JobError::Conflict(why)) => Ok(json!({ "fits": false, "why": why })),
+            Err(e) => Err(e),
+        })
+    }
+
+    /// Hold the whole line, or let it go on. Running jobs aren't touched, and
+    /// a job the user starts by hand still starts.
+    pub fn hold_all(&self, caller: &Caller, held: bool) -> Answer<()> {
+        by_user(caller)?;
+        let set = &self.settings;
+        self.change(|o, _| {
+            o.journal.set_flag(HELD_ALL, held)?;
+            o.held_all = held;
+            o.explain(set, self.now());
+            Ok(())
+        })
+    }
+
+    /// Forget every place the user gave a job.
+    pub fn automatic_order(&self, caller: &Caller) -> Answer<()> {
+        by_user(caller)?;
+        let set = &self.settings;
+        self.change(|o, _| {
+            for job in o.jobs.iter_mut().filter(|j| j.state == State::Queued) {
+                if job.placed.take().is_some() {
+                    job.notices.push("the user put the line back into its automatic order".into());
+                }
+            }
+            o.explain(set, self.now());
+            Ok(())
         })
     }
 
@@ -1080,6 +1150,10 @@ fn covers(outer: &Job, r: &Request, need: &Need) -> Answer<()> {
     )))
 }
 
+fn not_waiting(job: &Job) -> JobError {
+    JobError::Conflict(format!("job {} isn't waiting: it is {}", job.num, job.state.as_str()))
+}
+
 fn lacks(short: &[(Short, u64)]) -> String {
     format!("short of {}", amounts(short))
 }
@@ -1188,13 +1262,60 @@ impl Owned {
 
     /// A job that hasn't started, for the user to arrange.
     fn waiting_mut(&mut self, num: i64) -> Answer<&mut Job> {
-        let state = self.find(num)?.state;
+        let job = self.find(num)?;
         self.jobs
             .iter_mut()
             .find(|j| j.num == num && j.state == State::Queued)
-            .ok_or_else(|| {
-                JobError::Conflict(format!("job {num} isn't waiting: it is {}", state.as_str()))
-            })
+            .ok_or_else(|| not_waiting(&job))
+    }
+
+    /// The GPU a waiting job would get if it started now, and what that takes
+    /// of the reserve.
+    fn out_of_turn(&self, num: i64, set: &Settings) -> Answer<(Option<String>, Option<String>)> {
+        let job = self.find(num)?;
+        if job.state != State::Queued {
+            return Err(not_waiting(&job));
+        }
+        if !self.manager.up {
+            return Err(JobError::Conflict(
+                "nothing can start: the user's systemd manager is down".into(),
+            ));
+        }
+        let need = need_of(&job);
+        let running = self.running();
+        let bare = Limits {
+            reserve_ram: 0,
+            reserve_vram: 0,
+            reserve_cpus: 0,
+            ..set.limits.clone()
+        };
+        let (short, gpu) = self.now.shortfall(&need, &running, &bare);
+        if !short.is_empty() {
+            return Err(JobError::Conflict(format!(
+                "job {num} doesn't fit, not even into the reserve: it is {}. Cancel or wait for \
+                 a running job",
+                lacks(&short)
+            )));
+        }
+        let (taken, _) = self.now.shortfall(&need, &running, &set.limits);
+        Ok((gpu, (!taken.is_empty()).then(|| amounts(&taken))))
+    }
+
+    fn needs(&self, now: i64) -> Vec<Needs> {
+        let mut out = Vec::new();
+        if !self.manager.up {
+            out.push(Needs::Manager);
+        }
+        for j in &self.jobs {
+            if j.state == State::Running && j.review.as_ref().is_some_and(|r| r.for_user) {
+                out.push(Needs::Review(j.num));
+            }
+            let outside = self.live.get(&j.num).is_some_and(|l| l.outside);
+            if j.state == State::Queued && outside && now - j.queued_at >= OUTSIDE_MS {
+                out.push(Needs::Outside(j.num));
+            }
+        }
+        out
     }
 
     fn enclosing(&self, host: &dyn Host, pid: u32) -> Option<&Job> {
@@ -1320,7 +1441,7 @@ impl Owned {
             }
         }
 
-        if self.manager.up && look.memory.is_some() {
+        if self.manager.up && !self.held_all && look.memory.is_some() {
             for g in admit::grants(&self.now, &self.running(), &self.waiting(), &set.limits, now) {
                 if let Some(job) = self.jobs.iter_mut().find(|j| j.num == g.num) {
                     grant(job, g.gpu, set, now);
@@ -1373,6 +1494,11 @@ impl Owned {
                     "held".to_string(),
                     "the user holds it back".to_string(),
                 )
+            } else if self.held_all {
+                (
+                    "all_held".to_string(),
+                    "the user holds the whole queue".to_string(),
+                )
             } else if short.is_empty() {
                 (
                     "turn".to_string(),
@@ -1392,7 +1518,9 @@ impl Owned {
                 )
             };
             let live = self.live.entry(w.num).or_default();
+            changed |= live.place != i + 1;
             live.place = i + 1;
+            live.outside = waits.0.ends_with(':');
             changed |= live.waits.as_ref().map(|(k, _)| k) != Some(&waits.0);
             live.waits = Some(waits);
         }
@@ -1437,6 +1565,7 @@ impl Owned {
             "main_exited_at": j.main_exited_at,
             "ended_at": j.ended_at,
             "ran_for": j.ran_for(now),
+            "ran_ms": j.started_at.map(|s| j.ended_at.unwrap_or(now) - s),
             "waited": duration(j.started_at.or(j.ended_at).unwrap_or(now) - j.queued_at),
             "ttl_left_ms": j.ttl_due.filter(|_| running).map(|d| d - now),
             "kept": j.kept,

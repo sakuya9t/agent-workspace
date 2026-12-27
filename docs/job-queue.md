@@ -1,7 +1,7 @@
 # Job queue
 
-Status: **JOBS-1 is live** (built 2026-12-26, in use since 2026-12-27, see
-[As built](#as-built)); the rest is designed, not implemented (2026-12-05; the
+Status: **JOBS-1 and JOBS-UI are live** (since 2026-12-27), see
+[As built](#as-built); the rest is designed, not implemented (2026-12-05; the
 TTL review added 2026-12-25).
 Backlog rows **JOBS-1**, **JOBS-UI**, **JOBS-2**, **JOBS-3**. Set-up:
 [`setup.md`](setup.md#the-job-queue).
@@ -2072,8 +2072,8 @@ image had no systemd.
 
 ## As built
 
-What JOBS-1 does differently from the text above, or leaves out. The code is
-`crates/daemon/src/jobs/`.
+What JOBS-1 and JOBS-UI do differently from the text above, or leave out. The
+code is `crates/daemon/src/jobs/` and `client/src/components/JobsDialog.tsx`.
 
 - **Settings are environment variables**, `ASM_JOBS_*`
   ([`setup.md`](setup.md#the-job-queue)). The file under
@@ -2120,6 +2120,34 @@ What JOBS-1 does differently from the text above, or leaves out. The code is
 
 Tests: the Rust tests beside the code, and `scripts/job-queue-test.mjs`, which
 runs real scopes, stand-in agents and a second daemon.
+
+**The Jobs view** (JOBS-UI):
+
+- **The button is on the host's row** in the session list, not beside the
+  Connections and Config buttons: those are about the page, and a page can show
+  several hosts. A host without a queue has none.
+- **The `jobs` event carries counts**: `{"t":"jobs","running":n,"waiting":n,
+  "needs":n}`, on connect and at most once a second after a change. The button
+  shows them without fetching anything. A daemon that passes jobs on to another
+  sends `"elsewhere":true` instead, because the owner's changes don't reach it,
+  and its button has no number.
+- **`needs`** in `GET /api/jobs` lists what waits for the user: `manager`,
+  `review` with the job's number, and `outside`, a job that has been short for
+  a minute of memory that no job holds. The daemon decides, so the button, the
+  view and a later client agree.
+- **`GET /api/jobs/:id/start`** answers what Start now would take of the
+  reserve, or why it can't, for the text of the confirmation. The queue is asked
+  again when the user confirms.
+- **Hold all** is a flag in the journal and outlives the daemon. It holds jobs
+  that come later as well. `start` still starts one: that is the user's choice
+  too. `job hold all`, `job release all` and `job move auto` are the shell's
+  form of the three queue-wide actions.
+- **Left to JOBS-2** with what they act on: pause, resume, give room, swap out,
+  "Stop and queue again", services, the stuck panel. Left to JOBS-3: the badge
+  on a session's row.
+
+Test: `scripts/jobs-view-test.mjs`, a real page on a real queue, desktop and
+phone width.
 
 ## Open decisions
 

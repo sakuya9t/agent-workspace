@@ -424,6 +424,10 @@ each when its declared peak fits in free memory
 needs Linux with cgroup v2 and a systemd user manager; elsewhere the daemon
 runs without it.
 
+The **Jobs button** on a host's row in the session list opens the queue: what
+runs, what waits and why, and what needs you. There you can reorder, hold, start
+and stop jobs. Sessions can't do that; they only keep or cancel their own.
+
 **Protect the user's systemd manager, once, as root.** Every job runs under
 it. By default it is among the first processes the kernel kills when memory
 runs out, and every job goes with it. `asm-daemon job list` says when this is

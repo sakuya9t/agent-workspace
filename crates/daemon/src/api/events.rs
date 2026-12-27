@@ -3,7 +3,7 @@
 //! The list used to be strictly polled (every 1.5 s per client), so a change
 //! showed up only on the next poll that *finished* — and "in use" in particular
 //! lagged a whole poll behind the attach that caused it. This socket pushes
-//! instead. It carries two things, and deliberately nothing else:
+//! instead. It carries three things, and deliberately nothing else:
 //!
 //! - `{"t":"attached","ids":[…]}` — the full set of sessions a client is
 //!   attached to, sent on connect and again on every change to it. The badge
@@ -14,6 +14,11 @@
 //!   created, status, attention state, title, workspace instance, workspaces,
 //!   copilot pairings.
 //!   The list itself is not pushed: it is large and already has an endpoint.
+//! - `{"t":"jobs","running":n,"waiting":n,"needs":n}` — the host's job queue at
+//!   a glance, sent on connect and when a job, or what one waits for, changed:
+//!   an open Jobs view fetches again. `{"t":"jobs","elsewhere":true}`: another
+//!   daemon keeps the queue, so ask instead of waiting. Never sent on a host
+//!   without a queue.
 //!
 //! The first frame is `{"t":"hello","v":1,"attached":[…]}`. A client that does
 //! not know a `t` must ignore it, so new frame types can be added without a
@@ -54,6 +59,8 @@ async fn run(socket: WebSocket, state: AppState) {
     let mut attached_rx = state.attachments.subscribe();
     let mut changes = state.manager.db().subscribe_changes();
     changes.borrow_and_update();
+    let mut job_changes = state.jobs.watch();
+    job_changes.borrow_and_update();
 
     let hello = json!({ "t": "hello", "v": VERSION, "attached": state.attachments.attached_ids() });
     if tx.send(Message::Text(hello.to_string())).await.is_err() {
@@ -68,6 +75,10 @@ async fn run(socket: WebSocket, state: AppState) {
     // change is waiting for that moment.
     let mut next_hint = Instant::now();
     let mut hint_pending = false;
+    // The same for `jobs`. `jobs_sent`: a queue can also appear later on.
+    let mut next_jobs = Instant::now();
+    let mut jobs_pending = true;
+    let mut jobs_sent = false;
 
     loop {
         tokio::select! {
@@ -91,6 +102,13 @@ async fn run(socket: WebSocket, state: AppState) {
                 hint_pending = true;
             }
             _ = sleep_until(next_hint.into()), if hint_pending => {}
+            r = job_changes.changed() => {
+                if r.is_err() {
+                    break;
+                }
+                jobs_pending = true;
+            }
+            _ = sleep_until(next_jobs.into()), if jobs_pending => {}
             msg = rx.next() => match msg {
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                 Some(Ok(_)) => last_seen = Instant::now(), // pongs included
@@ -103,6 +121,17 @@ async fn run(socket: WebSocket, state: AppState) {
                 {
                     break;
                 }
+                jobs_pending |= !jobs_sent;
+            }
+        }
+        if jobs_pending && Instant::now() >= next_jobs {
+            jobs_pending = false;
+            next_jobs = Instant::now() + HINT_MIN_GAP;
+            if let Some(frame) = super::jobs::frame(&state).await {
+                if tx.send(Message::Text(frame.to_string())).await.is_err() {
+                    break;
+                }
+                jobs_sent = true;
             }
         }
         if hint_pending && Instant::now() >= next_hint {

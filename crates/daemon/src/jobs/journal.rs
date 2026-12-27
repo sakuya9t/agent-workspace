@@ -50,6 +50,7 @@ impl Journal {
                 data     TEXT NOT NULL
              );
              CREATE INDEX IF NOT EXISTS jobs_ended ON jobs (ended_at);
+             CREATE TABLE IF NOT EXISTS flags (name TEXT PRIMARY KEY);
              CREATE TABLE IF NOT EXISTS letters (
                 id      INTEGER PRIMARY KEY AUTOINCREMENT,
                 node    TEXT NOT NULL,
@@ -104,6 +105,24 @@ impl Journal {
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map(p, |r| r.get::<_, String>(0))?;
         rows.map(|d| parse(&d?)).collect()
+    }
+
+    /// Something that is on for the whole queue.
+    pub fn flag(&self, name: &str) -> Result<bool> {
+        let n: i64 = self
+            .conn
+            .query_row("SELECT count(*) FROM flags WHERE name = ?1", [name], |r| r.get(0))?;
+        Ok(n > 0)
+    }
+
+    pub fn set_flag(&self, name: &str, on: bool) -> Result<()> {
+        let sql = if on {
+            "INSERT OR IGNORE INTO flags (name) VALUES (?1)"
+        } else {
+            "DELETE FROM flags WHERE name = ?1"
+        };
+        self.conn.execute(sql, [name])?;
+        Ok(())
     }
 
     /// `node`: the daemon that runs the session.

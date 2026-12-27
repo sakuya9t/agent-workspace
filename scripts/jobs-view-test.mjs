@@ -1,0 +1,246 @@
+// Headless-Chrome proof of the Jobs view (docs/job-queue.md, JOBS-UI): the page
+// shows a real queue with real jobs, and each of the user's actions reaches it.
+//
+//   cargo build -p asm-daemon && (cd client && npm run build)
+//   node scripts/jobs-view-test.mjs [folder for screenshots]
+//
+// Needs Linux with a running user systemd manager; it is skipped elsewhere. The
+// queue is the sandbox's own (ASM_JOBS_DIR), and what makes a job wait is CPUs,
+// because the host's free memory isn't the test's to decide: the first job asks
+// for all but the one kept back. Jobs here only sleep.
+
+import fs from "node:fs";
+import os from "node:os";
+import { join } from "node:path";
+import { spawn, spawnSync } from "node:child_process";
+import { createSandbox, checker, sleep, DAEMON_BIN } from "./lib/testenv.mjs";
+
+const systemd = spawnSync("systemd-run", ["--user", "--scope", "--quiet", "true"], { stdio: "ignore" });
+if (systemd.status !== 0) {
+  console.log("SKIP  no user systemd manager here, and the job queue needs one");
+  process.exit(0);
+}
+const shots = process.argv[2];
+const CPUS = os.cpus().length - 1;
+
+const { check, report } = checker();
+const sb = await createSandbox("asm-jobs-view");
+const RUNTIME = { XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR };
+
+/** `asm-daemon job run` from the user's shell. */
+function run(name, flags, command) {
+  const args = ["job", "run", "--ram", "100M", "--name", name, ...flags, "--", ...command];
+  const child = spawn(DAEMON_BIN, args, {
+    cwd: sb.cwd,
+    env: sb.env({ ...RUNTIME, ASM_BIND: sb.base }),
+    stdio: ["ignore", "ignore", "pipe"],
+  });
+  const r = { err: "" };
+  child.stderr.on("data", (d) => (r.err += d));
+  r.done = new Promise((res) => child.on("close", (code) => res((r.code = code))));
+  return r;
+}
+
+/** Until `f` gives something. Its last value otherwise. */
+async function until(f, ms = 8000) {
+  const end = Date.now() + ms;
+  for (;;) {
+    const v = await f();
+    if (v || Date.now() > end) return v;
+    await sleep(100);
+  }
+}
+const queue = () => sb.api("/api/jobs");
+const jobNamed = async (name) => {
+  const q = await queue();
+  return [...q.jobs, ...q.ended].find((j) => j.name === name);
+};
+const is = (name, state) => until(async () => (await jobNamed(name))?.state === state);
+
+async function main() {
+  await sb.startAppDaemon("daemon", {
+    ...RUNTIME,
+    ASM_JOBS_DIR: join(sb.tmp, "jobs"),
+    ASM_JOBS_RESERVE_RAM: "512M",
+    ASM_JOBS_RESERVE_CPUS: "1",
+    ASM_JOBS_TTL_MIN: "1s",
+    ASM_JOBS_STOP_GRACE: "3s",
+  });
+  const chrome = await sb.startChrome();
+  const page = await chrome.openPage(`${sb.http}/`);
+  const { S, evalJs, waitFor } = page;
+  await S("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+  const shot = async (name) => {
+    if (!shots) return;
+    const { data } = await S("Page.captureScreenshot", { format: "png" });
+    fs.mkdirSync(shots, { recursive: true });
+    fs.writeFileSync(join(shots, `${name}.png`), Buffer.from(data, "base64"));
+  };
+  // What the page shows, and clicks on it. `card`: the job's box, by name.
+  await evalJs(`window.J = {
+    all: () => [...document.querySelectorAll('.jobs-modal .jobs-job')],
+    card: (n) => J.all().find((e) => e.querySelector('.jobs-title').innerText.split(' ')[1] === n),
+    line: () => [...document.querySelectorAll('.jobs-line .jobs-title')].map((e) => e.innerText.split(' ')[1]).join(),
+    button: (at, label) => [...(at?.querySelectorAll('button') ?? [])].find((b) => (b.getAttribute('aria-label') ?? b.innerText.trim()) === label && !b.disabled),
+    text: () => document.querySelector('.jobs-modal')?.innerText ?? '',
+  }, 1`);
+  const click = async (at, label) => {
+    const b = `J.button(${at}, ${JSON.stringify(label)})`;
+    const there = await waitFor(`!!${b}`);
+    if (there) await evalJs(`${b}.click(), 1`);
+    else check(`there is a "${label}" to click`, false, await evalJs("J.text().slice(0, 400)"));
+  };
+  const card = (n) => `J.card(${JSON.stringify(n)})`;
+  const MODAL = "document.querySelector('.jobs-modal')";
+  const says = (n, text) => waitFor(`${card(n)}?.innerText.includes(${JSON.stringify(text)})`);
+  const order = (want) => waitFor(`J.line() === ${JSON.stringify(want)}`);
+
+  // ---- the button ----
+  check("a host with a queue has a Jobs button", await waitFor("!!document.querySelector('.jobs-btn')"));
+  check("…without a number while it is empty", (await evalJs("document.querySelector('.jobs-btn').innerText")) === "");
+  const { session } = await sb.api("/api/sessions", {
+    method: "POST",
+    body: JSON.stringify({
+      agent_plugin_id: "custom_command",
+      cwd: sb.cwd,
+      command: "/bin/bash",
+      args: ["-c", `'${DAEMON_BIN}' job run --ram 100M --cpus ${CPUS} --name holder --why 'keeps everyone waiting' -- sleep 600; echo over; sleep 600`],
+      approve_custom: true,
+    }),
+  });
+  check("(a session's job runs)", await is("holder", "running"));
+  const sleepers = {};
+  for (const [n, cpus] of [["a", "2"], ["b", "1"], ["c", "2"]]) {
+    sleepers[n] = run(n, ["--cpus", cpus], ["sleep", "1"]);
+    await is(n, "queued");
+  }
+  check("the button counts jobs as they come, by itself", await waitFor("document.querySelector('.jobs-btn').innerText === '4'", 4000));
+
+  // ---- what it shows ----
+  await evalJs("document.querySelector('.jobs-btn').click(), 1");
+  check("it opens the view", await waitFor(`!!${MODAL} && J.all().length === 4`));
+  check("the CPUs are all taken", await waitFor(`J.text().includes("${CPUS} asked for by jobs") && J.text().includes("of ${CPUS}")`));
+  check("RAM is split into who has it", await evalJs("['used outside the queue','kept back','to hand out'].every((s) => J.text().includes(s))"));
+  const bars = await evalJs(`[...document.querySelectorAll('.jobs-bar')].map((b) => [...b.children].reduce((n, e) => n + e.getBoundingClientRect().width, 0) / b.getBoundingClientRect().width)`);
+  check("…and each bar is full", bars.length >= 2 && bars.every((f) => f > 0.95 && f <= 1.001), bars.map((f) => f.toFixed(3)).join());
+  check("a running job says whose it is and why", (await says("holder", "keeps everyone waiting")) && (await says("holder", session.id.slice(0, 8))));
+  check("a waiting one says what for", await says("a", "1 in line: short of 2 CPUs"));
+  check("the line is in order", await order("a,b,c"));
+  await shot("1-desktop");
+
+  // ---- the order ----
+  await click(card("c"), "Move up");
+  check("↑ moves a job up", await order("a,c,b"));
+  check("…and the queue agrees", (await jobNamed("c")).waits.place === 2);
+  await evalJs(`(() => {
+    const dt = new DataTransfer(), at = J.card('a').getBoundingClientRect();
+    const send = (el, type, y) => el.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: dt, clientY: y }));
+    send(J.card('b').querySelector('.jobs-grip'), 'dragstart', 0);
+    send(J.card('a'), 'dragover', at.top + 2);
+    return new Promise((r) => setTimeout(() => { send(J.card('a'), 'drop', at.top + 2); r(1); }, 100));
+  })()`);
+  check("dragging puts a job where it is dropped", await order("b,a,c"));
+  await click(card("c"), "Move to the front");
+  check("⤒ moves it to the front", await order("c,b,a"));
+  await click(MODAL, "Automatic order");
+  check("Automatic order forgets all of that", await order("a,b,c"));
+  await click(card("c"), "Raise the priority");
+  check("a higher priority goes first", (await order("c,a,b")) && (await jobNamed("c")).priority === 1);
+
+  // ---- hold ----
+  await click(card("a"), "Hold");
+  check("a held job says so, and can be released", (await says("a", "the user holds it back")) && (await waitFor(`!!J.button(${card("a")}, 'Release')`)));
+  await click(MODAL, "Hold all");
+  check("Hold all says so", await waitFor("/You hold the whole queue/.test(J.text())"));
+
+  // ---- start now, and stop ----
+  const panel = (n) => `${card(n)}?.querySelector('.jobs-panel')`;
+  await click(card("a"), "Start now");
+  check("Start now says what is short when it can't", await says("a", "not even into the reserve: it is short of 1 CPU"));
+  check("…and offers no way to do it anyway", await evalJs(`!J.button(${panel("a")}, 'Start now')`));
+  await click(panel("a"), "Back");
+  await click(card("b"), "Start now");
+  check("…and what it takes when it can", await says("b", "It takes 1 CPU of what is kept back"));
+  await click(panel("b"), "Back");
+  check("Back does nothing", (await waitFor(`!${panel("b")}`)) && (await jobNamed("b")).state === "queued");
+  await click(card("holder"), "Stop");
+  check("Stop asks first", await says("holder", "Its session is told"));
+  await shot("2-panels");
+  await click(panel("holder"), "Stop now");
+  check("Stop now ends the job", await is("holder", "cancelled"));
+  await sleep(1500);
+  check("nothing starts while all is held", (await queue()).jobs.every((j) => j.state === "queued"));
+  await click(card("b"), "Start now");
+  await click(panel("b"), "Start now");
+  check("…but what the user starts", (await is("b", "running")) || (await is("b", "done")));
+  await click(MODAL, "Release all");
+  check("Release all lets the line go on", await is("c", "done"));
+  check("…but not a job held by itself", (await jobNamed("a")).state === "queued");
+  check("ended jobs are listed", await waitFor(`${card("c")}?.classList.contains('ended') && /\\bdone\\b/.test(${card("c")}.innerText)`));
+  await click(card("a"), "Cancel");
+  await click(panel("a"), "Take it out");
+  check("a waiting job can be taken out", (await is("a", "cancelled")) && (await sleepers.a.done) !== 0);
+
+  // ---- the user's shell does the same ----
+  const shell = (...args) => spawnSync(DAEMON_BIN, ["job", ...args], { env: sb.env({ ...RUNTIME, ASM_BIND: sb.base }), encoding: "utf8" });
+  check("`job hold all` shows in the view", shell("hold", "all").status === 0 && (await waitFor("/You hold the whole queue/.test(J.text())")));
+  check("…and in `job list`", /holds the whole queue/.test(shell("list").stdout));
+  check("`job release all` too", shell("release", "all").status === 0 && (await waitFor("!/You hold the whole queue/.test(J.text())")));
+  check("`job move auto` is understood", shell("move", "auto").status === 0);
+
+  // ---- what needs the user ----
+  const forgotten = run("forgotten", ["--ttl", "1s"], ["sleep", "600"]);
+  check("the button is marked when a job needs the user", await waitFor("document.querySelector('.jobs-btn').classList.contains('needs')", 12000));
+  check("…and the view says why", await waitFor("/Nobody said whether job \\d+ forgotten is still needed/.test(J.text())"));
+  await shot("3-needs-you");
+  await click("document.querySelector('.jobs-needs')", "Keep");
+  check("…and asks right there for how long", await waitFor("!!document.querySelector('.jobs-needs .jobs-fields')"));
+  await evalJs("document.querySelector('.jobs-needs .jobs-fields input').focus(), 1");
+  await S("Input.insertText", { text: "0.05" });
+  await evalJs("document.querySelector('.jobs-needs button[type=submit]').click(), 1");
+  check("Keep answers it", await waitFor("!document.querySelector('.jobs-needs') && !document.querySelector('.jobs-btn').classList.contains('needs')"));
+  const kept = await jobNamed("forgotten");
+  check("…with the smaller reservation and the new TTL", kept.ram === Math.round(0.05 * 2 ** 30) && kept.ttl_left_ms > 7_100_000, `${kept.ram} ${kept.ttl_left_ms}`);
+
+  // ---- a phone ----
+  await S("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+  const waits = run("long-name-that-has-to-wrap-somewhere", ["--cpus", String(CPUS), "--why", "a reason that goes on for longer than a phone is wide"], ["true"]);
+  check("(a job waits)", await waitFor("J.all().some((e) => e.innerText.includes('long-name'))"));
+  await sleep(400);
+  const wide = await evalJs(`[${MODAL}, ...${MODAL}.querySelectorAll('button, .jobs-job')].filter((e) => { const r = e.getBoundingClientRect(); return r.width && (r.left < -1 || r.right > innerWidth + 1); }).length`);
+  check("on a phone everything fits the width", wide === 0, `${wide} stick out`);
+  await shot("4-phone");
+  await S("Emulation.clearDeviceMetricsOverride");
+  await S("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+
+  await click(card("forgotten"), "Stop");
+  await click(panel("forgotten"), "Stop");
+  check("Stop lets a job end by itself", (await is("forgotten", "cancelled")) && (await forgotten.done) !== 0);
+  await waits.done;
+
+  // ---- the owner ----
+  await evalJs(`${card("holder")}.querySelector('.jobs-owner').click(), 1`);
+  check("the owner's name opens its session", await waitFor(`!${MODAL} && !!document.querySelector('.session-row.active, .session-row.selected')`));
+  check("…where the job says who stopped it", await waitFor("/the user/.test(document.querySelector('.terminal-host')?.innerText ?? '')"));
+  await evalJs("document.querySelector('.jobs-btn').click(), 1");
+  await waitFor(`!!${MODAL}`);
+  await S("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  check("Escape closes the view", await waitFor(`!${MODAL}`));
+
+  chrome.ws.close();
+  return report("the Jobs view");
+}
+
+main()
+  .catch((e) => {
+    console.error(e);
+    return false;
+  })
+  .then(async (pass) => {
+    // Jobs outlive the daemon that started them.
+    for (const j of (await queue().catch(() => ({ jobs: [] }))).jobs)
+      await sb.api(`/api/jobs/${j.num}/cancel`, { method: "POST", body: '{"now":true}' }).catch(() => {});
+    await sleep(500);
+    sb.cleanup();
+    process.exit(pass ? 0 : 1);
+  });
