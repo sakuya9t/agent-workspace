@@ -45,11 +45,9 @@ const fakeAgent = async (script) =>
 
 const WORKING = "while true; do printf 'building the thing…\\n'; sleep 0.4; done";
 const BLOCKED = "printf 'Delete 12 files? Do you want to proceed? (y/n) '; sleep 600";
-// The leading sleep is load-bearing: output emitted before the monitor attaches
-// lands in the attach *snapshot*, not the chunk stream, so an agent that prints
-// instantly and then goes quiet can be classified never at all — and `idle` is
-// only ever reached by settling down from `activity`.
-const QUIET = "sleep 1; printf 'ready\\n'; sleep 600";
+// Prints at once and goes quiet, before the monitor may have attached: what it
+// printed is then in the attach snapshot only, and has to count as well.
+const QUIET = "printf 'ready\\n'; sleep 600";
 
 const sessionOf = async (id) => (await sb.api("/api/sessions")).sessions.find((s) => s.id === id);
 const statusOf = async (id) => (await sessionOf(id))?.status;
@@ -131,6 +129,13 @@ async function main() {
   }
 
   // Idle is unprotected: nothing is in flight, so no ceremony.
+  // Each asks before anyone may be watching: a race, so not just once.
+  const asking = [];
+  for (let i = 0; i < 25; i++) asking.push(await fakeAgent(BLOCKED));
+  const seen = await Promise.all(asking.map((s) => settles(s.id, "approval_needed", 5000)));
+  check("a question asked at once is never missed", seen.every(Boolean), `${seen.filter(Boolean).length} of ${seen.length}`);
+  await Promise.all(asking.map((s) => stop(s.id, true)));
+
   const idle = await fakeAgent(QUIET);
   check("quiet session settles to idle", await settles(idle.id, "idle"), (await sessionOf(idle.id))?.attention_state);
   const plain = await stop(idle.id);

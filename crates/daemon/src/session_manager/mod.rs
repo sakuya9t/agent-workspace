@@ -199,6 +199,18 @@ struct Interaction {
     wheel_up: AtomicU32,
 }
 
+impl Interaction {
+    /// Mirror the monitor's reading of the session.
+    fn show(&self, state: AttentionState) {
+        self.idle.store(state == AttentionState::Idle, Ordering::Relaxed);
+        self.working.store(state == AttentionState::Activity, Ordering::Relaxed);
+        self.blocked.store(
+            matches!(state, AttentionState::LikelyBlocked | AttentionState::ApprovalNeeded),
+            Ordering::Relaxed,
+        );
+    }
+}
+
 /// Owns session lifecycle: plugin resolution, backend spawn, persistence, and
 /// the per-session monitor task that tracks exit, summaries, and attention.
 pub struct SessionManager {
@@ -625,7 +637,7 @@ impl SessionManager {
             .update_status(&id, SessionStatus::Running, None, now_millis())?;
 
         self.clone()
-            .spawn_monitor(id.clone(), handle, session.created_at, Some(plugin.clone()));
+            .spawn_monitor(id.clone(), handle, session.created_at, Some(plugin.clone()), true);
 
         self.db
             .get_session(&id)?
@@ -1074,6 +1086,7 @@ impl SessionManager {
                                         handle,
                                         sess.created_at,
                                         plugin.clone(),
+                                        false,
                                     );
                                     adopted += 1;
                                     tracing::info!(session = %id, "adopted live holder session");
@@ -1655,7 +1668,7 @@ mod tests {
             Snapshot {
                 rows: 24,
                 cols: 80,
-                repaint: Arc::from(Vec::new().into_boxed_slice()),
+                repaint: Arc::from(self.screen.clone().into_bytes().into_boxed_slice()),
                 last_seq: self.seq.load(std::sync::atomic::Ordering::SeqCst),
             }
         }
@@ -2470,7 +2483,7 @@ mod tests {
 
         manager
             .clone()
-            .spawn_monitor("s-early".into(), handle, now_millis(), None);
+            .spawn_monitor("s-early".into(), handle, now_millis(), None, false);
 
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
@@ -2487,6 +2500,43 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// What a session prints before its monitor attaches is in the snapshot and
+    /// never in the stream.
+    #[tokio::test]
+    async fn a_question_asked_before_the_monitor_attached_is_seen() {
+        let (manager, dir) = test_manager();
+        let watch_one = |id: &str, seq: u64, just_started: bool| {
+            insert_running(&manager.db, id);
+            let (tx, _) = broadcast::channel(16);
+            let (status_tx, status_rx) = watch::channel(BackendStatus::Running);
+            let handle: Arc<dyn BackendSession> = Arc::new(MockSession {
+                tx,
+                status_tx,
+                status_rx,
+                seq: AtomicU64::new(seq),
+                screen: "Delete 12 files? Do you want to proceed? (y/n) ".into(),
+                bracketed_paste: false,
+                input_log: None,
+            });
+            manager.live.lock().insert(id.into(), handle.clone());
+            manager.clone().spawn_monitor(id.into(), handle, now_millis(), None, just_started);
+        };
+        watch_one("s-asks", 1, true);
+        watch_one("s-silent", 0, true);
+        watch_one("s-adopted", 1, false);
+
+        let state = |id: &str| manager.get_session(id).unwrap().unwrap().attention_state;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while state("s-asks") != AttentionState::ApprovalNeeded {
+            assert!(std::time::Instant::now() < deadline, "still {:?}", state("s-asks"));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(state("s-silent"), AttentionState::None, "it has said nothing yet");
+        assert_eq!(state("s-adopted"), AttentionState::None, "its screen is old");
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -8,19 +8,24 @@
 use super::*;
 
 impl SessionManager {
+    /// `just_started`: the session's process was launched a moment ago, so
+    /// whatever it has printed by now is news. An adopted or resumed session's
+    /// screen holds old output, which would read as something happening now.
     pub(super) fn spawn_monitor(
         self: Arc<Self>,
         id: String,
         handle: Arc<dyn BackendSession>,
         started_at: i64,
         plugin: Option<Arc<dyn AgentPlugin>>,
+        just_started: bool,
     ) {
         let sig = Arc::new(Interaction::default());
         self.interactions.lock().insert(id.clone(), sig.clone());
         tokio::spawn(async move {
             let mut status_rx = handle.watch_status();
-            // Only the stream is wanted; keep the unused snapshot small.
-            let (_snap, mut out_rx) = handle.attach(crate::backend::REPLAY_MIN_BYTES);
+            // The stream is what counts, and what a new session printed before
+            // it began: a start's worth, so keep the snapshot small.
+            let (so_far, mut out_rx) = handle.attach(crate::backend::REPLAY_MIN_BYTES);
             let mut tail = String::new();
             let mut last_activity_write = 0i64;
             let mut last_attn = AttentionState::None;
@@ -46,6 +51,14 @@ impl SessionManager {
                 self.interactions.lock().remove(&id);
                 return;
             }
+
+            // An agent that asks at once and then waits says nothing more, so
+            // missing this is missing that it is blocked.
+            if just_started && so_far.last_seq > 0 {
+                self.on_chunk(&id, &handle, &so_far.repaint, plugin.as_ref(), &mut tail, &mut last_activity_write, &mut last_attn, &mut in_osc, &sig);
+                sig.show(last_attn);
+            }
+            drop(so_far);
 
             loop {
                 // Only a *working* session needs the close idle watch; a blocked
@@ -105,12 +118,7 @@ impl SessionManager {
                         self.on_idle(&id, &handle, plugin.as_ref(), &mut last_attn, &sig);
                     }
                 }
-                sig.idle.store(last_attn == AttentionState::Idle, Ordering::Relaxed);
-                sig.working.store(last_attn == AttentionState::Activity, Ordering::Relaxed);
-                sig.blocked.store(
-                    matches!(last_attn, AttentionState::LikelyBlocked | AttentionState::ApprovalNeeded),
-                    Ordering::Relaxed,
-                );
+                sig.show(last_attn);
             }
             self.interactions.lock().remove(&id);
         });

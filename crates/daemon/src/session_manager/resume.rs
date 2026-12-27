@@ -228,7 +228,7 @@ impl SessionManager {
         live.insert(sess.id.clone(), handle.clone());
         drop(live);
         self.clone()
-            .spawn_monitor(sess.id.clone(), handle, sess.created_at, Some(plugin));
+            .spawn_monitor(sess.id.clone(), handle, sess.created_at, Some(plugin), false);
         Ok(how)
     }
 }
