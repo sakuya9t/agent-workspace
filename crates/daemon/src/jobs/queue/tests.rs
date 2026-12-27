@@ -1584,6 +1584,11 @@ fn a_request_below_what_the_last_run_took_is_raised_and_one_without_a_size_gets_
     assert!(gb == 15 && said.contains("you asked for 10 GB") && said.contains("took 13 GB"), "{said}");
     assert_eq!(ram(named(13)).0, 13, "enough, if only just");
     assert_eq!(ram(Request { as_declared: true, ..named(10) }).0, 10);
+    for guess in [10, 40] {
+        let (gb, said) = ram(Request { guess: true, ..named(guess) });
+        assert!(gb == 15 && !said.contains("you asked for"), "{guess}: {gb} {said}");
+    }
+    assert_eq!(ram(Request { guess: true, name: Some("new".into()), ..named(40) }).0, 40, "the first run");
     assert_eq!(ram(Request { cwd: "/elsewhere".into(), ..named(10) }).0, 10);
     r.host.0.lock().free = 30 * GB;
     assert!(ram(named(40)).1.contains("with 15 GB of RAM it would start now"));

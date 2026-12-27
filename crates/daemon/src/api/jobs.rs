@@ -205,6 +205,25 @@ struct Submit {
     /// The process that waits for the job: `job run`.
     pid: u32,
     request: Request,
+    /// The session whose job it is, when a program outside every session takes
+    /// a turn for it.
+    #[serde(default, rename = "for")]
+    session: Option<String>,
+}
+
+/// The caller as which a job for the session `id` is submitted. Only the user,
+/// and programs of theirs, may speak for a session.
+fn on_behalf(state: &AppState, who: Caller, id: &str) -> Result<Caller, AppError> {
+    if who.session.is_some() {
+        return Err(AppError(StatusCode::FORBIDDEN, "a session submits only its own jobs".into()));
+    }
+    let session = state.manager.get_session(id)?.filter(|s| !s.status.is_definitively_ended());
+    let session = session.ok_or_else(|| AppError(StatusCode::CONFLICT, format!("session {id} isn't running here")))?;
+    Ok(Caller {
+        label: Author::session(&session.id, &session.agent_plugin_id).label,
+        session: Some(session.id),
+        node: who.node,
+    })
 }
 
 async fn submit(
@@ -212,6 +231,10 @@ async fn submit(
     Asking(who): Asking,
     Json(body): Json<Submit>,
 ) -> Result<Json<Value>, AppError> {
+    let who = match &body.session {
+        Some(id) => on_behalf(&state, who, id)?,
+        None => who,
+    };
     let jobs = state.jobs.clone();
     let out = off(move || jobs.submit(&who, body.request, body.pid)).await?;
     Ok(Json(match out {

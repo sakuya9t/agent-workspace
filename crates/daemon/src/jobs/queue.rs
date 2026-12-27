@@ -609,7 +609,7 @@ impl JobQueue {
             let known = o.known(&request)?;
             let (ram, vram, mut notices) = sized(&request, known.as_ref(), &set.limits, &o.now)?;
             // Left to the queue, that is what it declared.
-            request.ram = if request.ram == 0 { ram } else { request.ram };
+            request.ram = if request.ram == 0 || request.guess { ram } else { request.ram };
             let mut need = Need {
                 vram,
                 ..need_for(&Request { ram, ..request.clone() })
@@ -1680,20 +1680,22 @@ fn sized(r: &Request, known: Option<&Known>, limits: &Limits, host: &HostNow) ->
         let reached = if k.growing { "reached" } else { "took" };
         format!("the last run (job {}) {reached} {}", k.num, size(n))
     };
+    // What is known is better than a guess.
+    let asked = if r.guess { 0 } else { r.ram };
     let mut notices = Vec::new();
     let most = host.ram_total.saturating_sub(limits.reserve_ram) / 11 * 10;
-    let mut ram = r.ram;
-    if r.ram == 0 {
+    let mut ram = asked;
+    if asked == 0 {
         ram = k.ask_ram().min(most);
         notices.push(format!("{} of RAM; reserving {}", took(k.ram), size(ram)));
-    } else if r.ram < k.ram || (k.growing && r.ram <= k.ram) {
+    } else if asked < k.ram || (k.growing && asked <= k.ram) {
         let more = k.ask_ram().min(most);
         if more > ram {
             ram = more;
             notices.push(format!(
                 "you asked for {} of RAM, and {}; reserving {}. If a script or a note has the old \
                  figure, change it there. `--as-declared` if this run is smaller",
-                size(r.ram),
+                size(asked),
                 took(k.ram),
                 size(ram)
             ));

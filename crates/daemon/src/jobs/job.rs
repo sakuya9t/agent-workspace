@@ -59,6 +59,10 @@ pub struct Request {
     /// The size is right although the last run took more.
     #[serde(default)]
     pub as_declared: bool,
+    /// Its sizes are a guess for a first run: once a run is known, what that
+    /// took counts, whether it is more or less.
+    #[serde(default)]
+    pub guess: bool,
     /// The shared service it sends its work to. The sizes are then the
     /// service's, at this job's peak.
     #[serde(default)]

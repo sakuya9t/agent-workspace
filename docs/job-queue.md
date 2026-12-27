@@ -769,6 +769,7 @@ ends with the request it suggests.
 | nothing | takes the last peak plus 10% |
 | far more than it ever used | leaves it, and says what it would have started with: "with 14 GB this would start now" |
 | the same, with `--as-declared` | takes the job at its word: the job is different (a smaller batch) and the old size doesn't apply |
+| anything, with `--guess` | goes by the last run, up or down, and by the figure only if there is none: a program that submits jobs of many kinds can't know their sizes |
 
 - **Raising is automatic** because the failure it prevents is the common
   one: the agent reads the old figure from where it was written down and
@@ -1164,7 +1165,7 @@ capability.
 
 | Command | Does |
 | --- | --- |
-| `run [--ram S] [--vram S] [--gpus N] [--gpu-device NAME] [--cpus N] [--gpu shared\|exclusive] [--service X] [--name N] [--why T] [--priority N] [--max-wait D] [--rerun] [--resumable] [--resume-with CMD] [--stop-by file\|signal] [--on-stop CMD] [--on-stop-ram S] [--stop-grace D] [--ttl D] [--detach] [--as-declared] [--maintenance] -- <command>` | queue, run, and report on a job |
+| `run [--ram S] [--vram S] [--gpus N] [--gpu-device NAME] [--cpus N] [--gpu shared\|exclusive] [--service X] [--name N] [--why T] [--priority N] [--max-wait D] [--rerun] [--resumable] [--resume-with CMD] [--stop-by file\|signal] [--on-stop CMD] [--on-stop-ram S] [--stop-grace D] [--ttl D] [--detach] [--as-declared] [--guess] [--maintenance] [--for SESSION] -- <command>` | queue, run, and report on a job |
 | `help` | what the note leaves out: sizes, saving when asked to stop, services |
 | `list [--mine]` | running, paused and queued jobs: owner, declared, measured, and what each queued job waits for |
 | `who <pid>` | which job and session a process belongs to |

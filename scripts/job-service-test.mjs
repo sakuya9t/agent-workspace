@@ -84,6 +84,15 @@ try {
   const e = await q.show(q.num(early));
   check("both its prompts are known to have got done", e.state === "done" && e.prompts.done === 2, JSON.stringify(e.prompts));
 
+  // ── a program that sessions share takes a turn for one of them ────────────
+  const forIt = render("for-it", [{ ms: 50 }], [], ["--for", newer.id]);
+  await forIt.done;
+  const its = await q.show(q.num(forIt));
+  check("the user's program may take a turn for a session, and the job is that session's", forIt.code === 0 && its.session === newer.id, `${forIt.code} ${its.session} ${forIt.err}`);
+  const nobody = render("for-nobody", [{ ms: 50 }], [], ["--for", "00000000-0000-0000-0000-000000000000"]);
+  await nobody.done;
+  check("…not for one that isn't there", nobody.code === 1 && /isn't running here/.test(nobody.err), `${nobody.code} ${nobody.err}`);
+
   // ── the client may go: the job is over when its prompts are ───────────────
   const grows = render("grows", [{ ms: 3500, mb: 400 }], ["--quit"]);
   const g = await q.isState("grows", "running");

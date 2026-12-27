@@ -62,6 +62,8 @@ Options of run:
                 more, and is told
   --vram S      peak GPU memory. Sets CUDA_VISIBLE_DEVICES
   --as-declared this run is smaller than the last: don't raise what I ask for
+  --guess       --ram is a guess for the first run. Later ones get what the last
+                one took, more or less than that
   --gpu exclusive   the GPU to itself; the default is to share it
   --cpus N      CPUs it keeps busy (default 1). A share, not a limit
   --name N      a stable name for jobs of this kind
@@ -72,6 +74,9 @@ Options of run:
   --priority N  below 0 for work that can wait. Only the user can go above 0
   --detach      the command exits on purpose and leaves its work running
   --max-wait D  give up when it hasn't started by then (exit code 75)
+  --for S       only from outside every session: the job is session S's, which
+                is asked about it and can stop it. For a program that sessions
+                share and that takes turns for them
 
 Options of run, for work that is done by a shared service such as ComfyUI:
   --service N   the command sends its work to service N, one job at a time.
@@ -368,9 +373,9 @@ impl Flags {
 
 const RUN_VALUES: &[&str] = &[
     "ram", "vram", "gpu", "cpus", "name", "why", "ttl", "priority", "max-wait", "resume-with", "stop-by",
-    "on-stop", "on-stop-ram", "stop-grace", "service",
+    "on-stop", "on-stop-ram", "stop-grace", "service", "for",
 ];
-const RUN_FLAGS: &[&str] = &["detach", "rerun", "resumable", "as-declared", "maintenance"];
+const RUN_FLAGS: &[&str] = &["detach", "rerun", "resumable", "as-declared", "guess", "maintenance"];
 
 fn request(f: &Flags) -> Result<Value, Failure> {
     let exclusive = match f.get("gpu") {
@@ -409,6 +414,7 @@ fn request(f: &Flags) -> Result<Value, Failure> {
         "on_stop_ram": f.read("on-stop-ram", parse_size)?,
         "stop_grace_ms": f.read("stop-grace", parse_duration)?,
         "as_declared": on("as-declared"),
+        "guess": on("guess"),
         "service": f.get("service"),
         "maintenance": on("maintenance"),
     }))
@@ -477,7 +483,7 @@ fn run_job(client: &Client, args: &[String]) -> Result<i32, Failure> {
     if flags.command.is_empty() {
         return Err(Failure::usage("there is no command: job run --ram 13G -- <command>"));
     }
-    follow_through(client, request(&flags)?, &flags.command, flags.read("max-wait", parse_duration)?)
+    follow_through(client, request(&flags)?, flags.get("for"), &flags.command, flags.read("max-wait", parse_duration)?)
 }
 
 /// Run an ended job again: the same command and options, from the start.
@@ -492,7 +498,7 @@ fn rerun(client: &Client, args: &[String]) -> Result<i32, Failure> {
         .map_err(|_| Failure::new(1, "this daemon doesn't say how the job was submitted; submit it again"))?;
     let dir = request["cwd"].as_str().unwrap_or(".").to_string();
     std::env::set_current_dir(&dir).map_err(|e| Failure::new(1, format!("can't go to {dir}: {e}")))?;
-    follow_through(client, request, &command, None)
+    follow_through(client, request, None, &command, None)
 }
 
 /// Restart a service as a job of its own: it waits until nobody uses it, and
@@ -513,12 +519,19 @@ fn restart(client: &Client, args: &[String]) -> Result<i32, Failure> {
         "service": name,
         "restart": true,
     });
-    follow_through(client, request, &command, f.read("max-wait", parse_duration)?)
+    follow_through(client, request, None, &command, f.read("max-wait", parse_duration)?)
 }
 
 /// Submit a job, wait for its turn, run it, and stay until it is over.
-fn follow_through(client: &Client, request: Value, command: &[String], max_wait: Option<i64>) -> Result<i32, Failure> {
-    let body = json!({ "pid": std::process::id(), "request": request });
+/// `session`: whose it is, when it isn't the caller's.
+fn follow_through(
+    client: &Client,
+    request: Value,
+    session: Option<&str>,
+    command: &[String],
+    max_wait: Option<i64>,
+) -> Result<i32, Failure> {
+    let body = json!({ "pid": std::process::id(), "request": request, "for": session });
     let since = Instant::now();
     // Once it has started it is in: a job that lets others go first and runs
     // again isn't held to it.

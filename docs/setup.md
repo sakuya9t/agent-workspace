@@ -500,6 +500,13 @@ one from `systemd-run --user --unit=…` will do. A job for it is
 `asm-daemon job help` says how the command sends its prompts. Once the file is
 there, each running agent is told of the service, one at a time and once.
 
+A program that sends work to the service for others, such as a web page in front of
+ComfyUI, takes the turns itself: one `job run` around each piece of its work, from
+outside every session. Its jobs are then the user's. When a session asked for the
+work, `--for <session id>` makes the job that session's: it is asked about it and can
+stop it. A session's own `job run` can't use `--for`. Whoever sends work through such
+a program must not reserve for it too, or each waits for the other.
+
 ## Connectivity & auth
 
 The daemon authenticates by connection origin:
