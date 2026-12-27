@@ -2114,6 +2114,9 @@ code is `crates/daemon/src/jobs/` and `client/src/components/JobsDialog.tsx`.
 - **The daemon's log** has a line when a job is queued, starts, goes back in
   line, is up for review and ends. Never its command, which may hold a
   password.
+- **An update doesn't cost a waiting job.** `job run` enters its scope through
+  `/proc/<pid>/exe`, not its path. The first restart with jobs in line failed
+  one that way: the build had replaced the file while it waited.
 - **Not verified:** the manager dying under real jobs. Its handling is tested
   against a fake host only, because killing the real one ends every service
   of the user's.

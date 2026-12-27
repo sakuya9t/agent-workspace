@@ -88,8 +88,8 @@ const DAEMON_ENV = {
 };
 
 /** `asm-daemon job <args>` from outside every session: the user's shell. */
-function job(args, { input, cwd = sb.cwd, env = {}, base = sb.base } = {}) {
-  const child = spawn(DAEMON_BIN, ["job", ...args], {
+function job(args, { input, cwd = sb.cwd, env = {}, base = sb.base, bin = DAEMON_BIN } = {}) {
+  const child = spawn(bin, ["job", ...args], {
     cwd,
     env: { ...sb.env({ XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR, ASM_BIND: base }), ...env },
   });
@@ -370,8 +370,14 @@ async function forwarded() {
 
 async function restarted() {
   const go = join(sb.tmp, "go");
-  const r = run(["--name", "survivor"], ["bash", "-c", `until [ -e '${go}' ]; do sleep 0.1; done; exit 5`]);
+  const r = run(["--name", "survivor", "--cpus", "7"], ["bash", "-c", `until [ -e '${go}' ]; do sleep 0.1; done; exit 5`]);
   await isState("survivor", "running");
+  // An update replaces the program while a job waits.
+  const bin = join(sb.tmp, "asm-daemon-replaced");
+  fs.copyFileSync(DAEMON_BIN, bin);
+  const patient = run(["--name", "patient", "--cpus", "2"], ["echo", "ran after all"], { bin });
+  await isState("patient", "queued");
+  fs.unlinkSync(bin);
   sb.stop("daemon");
   await sb.waitExit("daemon");
   await sleep(500);
@@ -382,6 +388,8 @@ async function restarted() {
   fs.writeFileSync(go, "");
   await r.done;
   check("the job's exit code still comes through", r.code === 5 && (await show(num(r))).state === "failed", `${r.code} ${r.err.trim()}`);
+  await patient.done;
+  check("a job that waited through an update of asm-daemon still runs", patient.code === 0 && patient.out === "ran after all\n", patient.err.trim());
 }
 
 let ok = false;

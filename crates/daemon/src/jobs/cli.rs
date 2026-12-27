@@ -545,8 +545,12 @@ impl Follower {
 }
 
 /// The job's cgroup, with `job start` as its first process.
+///
+/// This program is named by its process, not its path: a job can wait for
+/// hours, and a build that replaces the file meanwhile would leave it a path
+/// that no longer exists.
 fn scope(num: i64, grant: &Value, command: &[String]) -> Command {
-    let me = std::env::current_exe().unwrap_or_else(|_| "asm-daemon".into());
+    let me = format!("/proc/{}/exe", std::process::id());
     let mut c = Command::new("systemd-run");
     c.args(["--user", "--scope", "--quiet", "--slice=asm-jobs.slice"])
         .arg(format!("--unit={}", grant["unit"].as_str().unwrap_or("")))
