@@ -32,8 +32,9 @@ A/B test on a sandbox copy of the same 415 session rows, 75 requests 1 s apart:
 | skip archived, read ended once | 0.08 s | 2.5 s | 9.0 s | 6 | 1.8 GB |
 | + live titles refreshed off-request | 0.07 s | 0.08 s | 0.09 s | 0 | 1.5 GB, all on a background thread |
 
-The first request after a daemon start still reads every non-archived title
-once (8 s on that data; 27 s before).
+The first request after a daemon start still read every non-archived title
+once (8 s on that data; 27 s before). Since 2026-12-27 a read stops at the
+title ([below](#design)), and that request takes 0.15 s.
 
 ## Design
 
@@ -47,6 +48,21 @@ Two fixes, independent of each other.
   resume rewrites it.
 - Live sessions answer from the cache even after it expires. A single
   `asm-title-refresh` thread re-reads expired ones, one at a time.
+- A read never covers a whole transcript (`transcript_title` in
+  `plugins/title.rs`, `plugins/jsonl.rs`). The first one searches back from the
+  end of the file to the last title, which in practice is within its last
+  30 KB. Later ones look only at the lines appended since. A session without a
+  title is searched from its start to its first prompt, once. A file that got
+  shorter or was created anew is read afresh.
+
+  Transcripts had grown to 1.75 GB for 13 live Claude sessions by 2026-12-27,
+  and re-reading them took half a CPU. The same 26 live sessions, measured for
+  68 s on sandbox copies side by side:
+
+  | | title thread's CPU | read | daemon's RAM |
+  | --- | --- | --- | --- |
+  | before | 36% of a core | 3.4 GB | 66 to 802 MB |
+  | after | 0.07% of a core | 1.7 MB | 41 to 45 MB |
 
 **2. Changes are pushed.** `GET /api/events` is a WebSocket. It sends JSON text
 frames from server to client, each tagged by `t`:
@@ -102,11 +118,9 @@ session leaves the live list in about 20 ms.
   the live install, mostly archived rows the client discards. Fewer fetches
   make this matter less, but over a relay to a phone it is the next cost.
   Candidate fix: `?archived=0` or a separate archive endpoint.
-- **Background title refresh still reads transcripts.** About 1.5 GB per 75 s
-  for 18 live sessions on the live install, now off the request path. Codex
-  pays for re-walking the rollout tree each time. Cache the resolved rollout
-  path per session, and skip a re-read when the file's mtime and length are
-  unchanged.
+- **A Codex title still costs a walk of the rollout tree**, about 12 ms per
+  session and re-read with 1,680 rollouts. Caching the resolved path per
+  session would save it.
 - **Push transport for MOB-PUSH.** Web Push for attention could reuse
   `Db::subscribe_changes` as its trigger. The delivery side (relay as carrier,
   subscriptions) is still unbuilt.

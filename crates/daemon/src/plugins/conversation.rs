@@ -82,20 +82,18 @@ fn document(title: &str, agent: &str, cwd: &Path, source: &Path, body: &str) -> 
 /// The title Claude gave the session (it rewrites `ai-title` as the topic
 /// firms up, so the last one wins). Shared with [`super::title`], which shows
 /// it in the session list.
-pub(crate) fn claude_title(text: &str) -> Option<String> {
-    let mut title = None;
-    for line in text.lines() {
-        let v: Value = match serde_json::from_str(line) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        if v["type"] == "ai-title" {
-            if let Some(t) = v["aiTitle"].as_str().filter(|t| !t.is_empty()) {
-                title = Some(t.to_string());
-            }
-        }
+fn claude_title(text: &str) -> Option<String> {
+    text.lines().rev().find_map(claude_title_in)
+}
+
+/// The title in one line of the transcript, if the line is an `ai-title`.
+pub(crate) fn claude_title_in(line: &str) -> Option<String> {
+    if !line.contains("ai-title") {
+        return None;
     }
-    title
+    let v: Value = serde_json::from_str(line).ok()?;
+    let title = (v["type"] == "ai-title").then(|| v["aiTitle"].as_str())??;
+    (!title.is_empty()).then(|| title.to_string())
 }
 
 /// Claude's JSONL: one record per content block, plus bookkeeping records
@@ -243,22 +241,18 @@ pub fn pi_conversation(cx: &TranscriptContext) -> Option<String> {
 /// The name the user gave the session (`/name`, `--name`), from the last
 /// `session_info` entry. Shared with [`super::title`]. pi never names a session
 /// on its own, so most sessions have none.
-pub(crate) fn pi_title(text: &str) -> Option<String> {
-    let mut title = None;
-    for line in text.lines() {
-        if !line.contains("session_info") {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        if v["type"] == "session_info" {
-            if let Some(t) = v["name"].as_str().filter(|t| !t.is_empty()) {
-                title = Some(t.to_string());
-            }
-        }
+fn pi_title(text: &str) -> Option<String> {
+    text.lines().rev().find_map(pi_title_in)
+}
+
+/// The name in one line of the session file, if the line is a `session_info`.
+pub(crate) fn pi_title_in(line: &str) -> Option<String> {
+    if !line.contains("session_info") {
+        return None;
     }
-    title
+    let v: Value = serde_json::from_str(line).ok()?;
+    let name = (v["type"] == "session_info").then(|| v["name"].as_str())??;
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 /// pi's JSONL: a `session` header, then one `message` entry per turn whose

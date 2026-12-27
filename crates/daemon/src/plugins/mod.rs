@@ -10,6 +10,7 @@ pub mod builtin;
 pub mod conversation;
 pub mod file_links;
 pub mod fork;
+mod jsonl;
 pub mod provider_usage;
 pub mod title;
 pub mod usage;

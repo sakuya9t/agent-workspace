@@ -13,24 +13,30 @@
 //! `None` just means "the UI shows workspace/directory naming instead".
 //!
 //! Titles are cached, because the session list is fetched continuously and a
-//! read means a transcript that can run to tens of MB (and, for Codex, a walk
-//! of every rollout on the host). Only the first read of a session is paid
-//! inside a request: once an entry is older than [`TITLE_TTL`] the stale title
-//! is still answered, and one background thread re-reads it — an agent renames
-//! its session as it works, but no list request should wait for that. Ended
-//! and archived sessions are kept off this path entirely by the list itself
+//! read means finding and opening a transcript (for Codex, a walk of every
+//! rollout on the host). Only the first read of a session is paid inside a
+//! request: once an entry is older than [`TITLE_TTL`] the stale title is still
+//! answered, and one background thread re-reads it — an agent renames its
+//! session as it works, but no list request should wait for that. Ended and
+//! archived sessions are kept off this path entirely by the list itself
 //! (`agent_title` in `api/mod.rs`).
+//!
+//! A re-read never reads the whole transcript: a long session's runs to
+//! hundreds of MB, and a dozen of them every [`TITLE_TTL`] kept half a CPU busy.
+//! [`transcript_title`] remembers how far it got and looks at what was appended
+//! since.
 
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 
-use super::conversation::{agy_user_request, claude_title, pi_title, strip_reminders};
+use super::conversation::{agy_user_request, claude_title_in, pi_title_in, strip_reminders};
+use super::jsonl::{first_record, last_record};
 use super::usage::{
     claude_transcript_path, codex_file_id, codex_rollout_path, home_dir, locate_agy_conversation,
     pi_session_path, read_head, TranscriptContext, SLACK_MS,
@@ -53,9 +59,7 @@ static CACHE: Mutex<Option<HashMap<TitleCacheKey, CachedTitle>>> = Mutex::new(No
 /// transcript, else its first user prompt.
 pub fn claude_session_title(cx: &TranscriptContext) -> Option<String> {
     cached("claude", cx, |cx| {
-        let path = claude_transcript_path(cx)?;
-        let text = fs::read_to_string(&path).ok()?;
-        claude_title(&text).or_else(|| claude_first_prompt(&text))
+        transcript_title(&claude_transcript_path(cx)?, Some(claude_title_in), claude_prompt_in)
     })
 }
 
@@ -68,7 +72,7 @@ pub fn codex_session_title(cx: &TranscriptContext) -> Option<String> {
             let index = home_dir()?.join(".codex").join("session_index.jsonl");
             codex_index_title(&fs::read_to_string(index).ok()?, &id)
         });
-        named.or_else(|| codex_first_prompt(&fs::read_to_string(&path).ok()?))
+        named.or_else(|| transcript_title(&path, None, codex_prompt_in))
     })
 }
 
@@ -95,8 +99,7 @@ pub fn opencode_session_title(cx: &TranscriptContext) -> Option<String> {
 /// usual case here — unlike Claude and Codex, whose own LLMs name theirs.
 pub fn pi_session_title(cx: &TranscriptContext) -> Option<String> {
     cached("pi", cx, |cx| {
-        let text = fs::read_to_string(pi_session_path(cx)?).ok()?;
-        pi_title(&text).or_else(|| pi_first_prompt(&text))
+        transcript_title(&pi_session_path(cx)?, Some(pi_title_in), pi_prompt_in)
     })
 }
 
@@ -106,8 +109,60 @@ pub fn agy_session_title(cx: &TranscriptContext) -> Option<String> {
     cached("agy", cx, |cx| {
         let conv = locate_agy_conversation(cx)?;
         clip_title(&conv.title)
-            .or_else(|| agy_first_prompt(&fs::read_to_string(&conv.transcript).ok()?))
+            .or_else(|| transcript_title(&conv.transcript, None, agy_prompt_in))
     })
+}
+
+/// What one line of a transcript says, if it is a line of the wanted kind.
+type InLine = fn(&str) -> Option<String>;
+
+/// What is known of a transcript from the lines before `lines_end`. With
+/// neither a name nor a prompt, those lines have none.
+#[derive(Clone, Default)]
+struct Seen {
+    /// When the file was created. Another file under the same path is read
+    /// from its start.
+    created: Option<SystemTime>,
+    lines_end: u64,
+    named: Option<String>,
+    prompt: Option<String>,
+}
+
+static SEEN: Mutex<Option<HashMap<PathBuf, Seen>>> = Mutex::new(None);
+
+/// The last name in a transcript, else its first prompt. An agent only appends
+/// to its transcript, so this reads back from the end to the last name once,
+/// and from then on only the lines that are new.
+fn transcript_title(path: &Path, name: Option<InLine>, prompt: InLine) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    let (len, created) = (meta.len(), meta.created().ok());
+    let known = SEEN.lock().ok().and_then(|seen| seen.as_ref()?.get(path).cloned());
+    let mut seen = known
+        .filter(|s| s.created == created && s.lines_end <= len)
+        .unwrap_or_else(|| Seen { created, ..Default::default() });
+    let from = seen.lines_end;
+    if let Some(name) = name {
+        let (named, lines_end) = last_record(&mut file, from, len, name).ok()?;
+        seen.named = named.or(seen.named);
+        seen.lines_end = lines_end;
+    }
+    if seen.named.is_none() && seen.prompt.is_none() {
+        let (first, lines_end) = first_record(&mut file, from, len, prompt).ok()?;
+        seen.prompt = first;
+        // It stops at the prompt; the search for a name has been to the end.
+        seen.lines_end = seen.lines_end.max(lines_end);
+    }
+    let title = seen.named.clone().or_else(|| seen.prompt.clone());
+    if let Ok(mut all) = SEEN.lock() {
+        let all = all.get_or_insert_with(HashMap::new);
+        // Transcripts come and go; one that is forgotten is read back once more.
+        if all.len() > 1024 {
+            all.clear();
+        }
+        all.insert(path.to_path_buf(), seen);
+    }
+    title
 }
 
 /// How a plugin reads one session's title. A plain `fn`, not a closure, so a
@@ -211,72 +266,54 @@ pub(crate) fn clip_title(text: &str) -> Option<String> {
     Some(format!("{}…", cut.trim_end_matches(['.', ',', ';', ':'])))
 }
 
-/// First real user prompt in a Claude transcript, for sessions Claude hasn't
-/// titled yet. Skips subagent sidechains, `isMeta` plumbing, and user records
-/// that only carry tool results.
-fn claude_first_prompt(text: &str) -> Option<String> {
-    for line in text.lines() {
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        if v["type"] != "user" || v["isSidechain"] == true || v["isMeta"] == true {
-            continue;
-        }
-        let prompt = match &v["message"]["content"] {
-            Value::String(s) => strip_reminders(s),
-            Value::Array(blocks) => match blocks
-                .iter()
-                .find_map(|b| (b["type"] == "text").then(|| b["text"].as_str()).flatten())
-            {
-                Some(t) => strip_reminders(t),
-                None => continue,
-            },
-            _ => continue,
-        };
-        if let Some(t) = clip_title(&prompt) {
-            return Some(t);
-        }
+/// The user prompt in a line of a Claude transcript; the first one titles a
+/// session Claude hasn't titled yet. Skips subagent sidechains, `isMeta`
+/// plumbing, and user records that only carry tool results.
+fn claude_prompt_in(line: &str) -> Option<String> {
+    if !line.contains("\"user\"") {
+        return None;
     }
-    None
+    let v: Value = serde_json::from_str(line).ok()?;
+    if v["type"] != "user" || v["isSidechain"] == true || v["isMeta"] == true {
+        return None;
+    }
+    clip_title(&strip_reminders(message_text(&v["message"]["content"])?))
 }
 
-/// First user prompt in a pi session file. `bashExecution` entries (`!cmd`) and
-/// tool results are not the user talking, and neither is an extension's
-/// `custom` message.
-fn pi_first_prompt(text: &str) -> Option<String> {
-    for line in text.lines() {
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        if v["type"] != "message" || v["message"]["role"] != "user" {
-            continue;
-        }
-        let prompt = match &v["message"]["content"] {
-            Value::String(s) => s.clone(),
-            Value::Array(blocks) => match blocks
-                .iter()
-                .find_map(|b| (b["type"] == "text").then(|| b["text"].as_str()).flatten())
-            {
-                Some(t) => t.to_string(),
-                None => continue,
-            },
-            _ => continue,
-        };
-        if let Some(t) = clip_title(&prompt) {
-            return Some(t);
-        }
+/// A message's text: the content itself, or its first text block.
+fn message_text(content: &Value) -> Option<&str> {
+    match content {
+        Value::String(s) => Some(s),
+        Value::Array(blocks) => blocks.iter().find(|b| b["type"] == "text")?["text"].as_str(),
+        _ => None,
     }
-    None
 }
 
-/// First thing the user typed in an agy transcript. Only explicit input counts:
+/// The user prompt in a line of a pi session file. `bashExecution` entries
+/// (`!cmd`) and tool results are not the user talking, and neither is an
+/// extension's `custom` message.
+fn pi_prompt_in(line: &str) -> Option<String> {
+    if !line.contains("\"user\"") {
+        return None;
+    }
+    let v: Value = serde_json::from_str(line).ok()?;
+    if v["type"] != "message" || v["message"]["role"] != "user" {
+        return None;
+    }
+    clip_title(message_text(&v["message"]["content"])?)
+}
+
+/// What the user typed, in a line of an agy transcript. Only explicit input counts:
 /// agy also records implicit user-role steps the harness adds.
-fn agy_first_prompt(text: &str) -> Option<String> {
-    text.lines()
-        .filter(|l| l.contains("USER_INPUT"))
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .filter(|v| v["type"] == "USER_INPUT" && v["source"] == "USER_EXPLICIT")
-        .find_map(|v| agy_user_request(v["content"].as_str()?).and_then(|t| clip_title(&t)))
+fn agy_prompt_in(line: &str) -> Option<String> {
+    if !line.contains("USER_INPUT") {
+        return None;
+    }
+    let v: Value = serde_json::from_str(line).ok()?;
+    if v["type"] != "USER_INPUT" || v["source"] != "USER_EXPLICIT" {
+        return None;
+    }
+    clip_title(&agy_user_request(v["content"].as_str()?)?)
 }
 
 /// Codex appends an `{id, thread_name}` record to its index whenever it
@@ -299,44 +336,31 @@ fn codex_index_title(index: &str, id: &str) -> Option<String> {
     name
 }
 
-/// First user prompt from a rollout, for sessions missing from the index.
+/// The user prompt in a line of a rollout; the first one titles a session that
+/// is missing from the index.
 /// Codex wraps harness payloads in tags (`<user_instructions>`,
 /// `<environment_context>`); those aren't something the user typed.
-fn codex_first_prompt(text: &str) -> Option<String> {
-    for line in text.lines() {
-        if !line.contains("user_message") && !line.contains("\"role\":\"user\"") {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        let prompt = if v["type"] == "event_msg" && v["payload"]["type"] == "user_message" {
-            v["payload"]["message"].as_str()
-        } else if v["type"] == "response_item"
-            && v["payload"]["type"] == "message"
-            && v["payload"]["role"] == "user"
-        {
-            v["payload"]["content"]
-                .as_array()
-                .and_then(|blocks| {
-                    blocks
-                        .iter()
-                        .find(|block| block["type"] == "input_text")
-                })
-                .and_then(|block| block["text"].as_str())
-        } else {
-            None
-        };
-        if let Some(prompt) = prompt {
-            if prompt.trim_start().starts_with('<') {
-                continue;
-            }
-            if let Some(t) = clip_title(prompt) {
-                return Some(t);
-            }
-        }
+fn codex_prompt_in(line: &str) -> Option<String> {
+    if !line.contains("user_message") && !line.contains("\"role\":\"user\"") {
+        return None;
     }
-    None
+    let v: Value = serde_json::from_str(line).ok()?;
+    let payload = &v["payload"];
+    let prompt = if v["type"] == "event_msg" && payload["type"] == "user_message" {
+        payload["message"].as_str()
+    } else if v["type"] == "response_item"
+        && payload["type"] == "message"
+        && payload["role"] == "user"
+    {
+        let blocks = payload["content"].as_array()?;
+        blocks.iter().find(|b| b["type"] == "input_text")?["text"].as_str()
+    } else {
+        None
+    }?;
+    if prompt.trim_start().starts_with('<') {
+        return None;
+    }
+    clip_title(prompt)
 }
 
 /// opencode's db under its data dir (`$XDG_DATA_HOME` or `~/.local/share`).
@@ -398,6 +422,56 @@ mod tests {
         }
     }
 
+    /// A transcript only grows, and a re-read looks at nothing but what is new:
+    /// lines read before are overwritten here, and stay unnoticed.
+    #[test]
+    fn a_growing_transcript_is_read_on_from_where_the_last_read_ended() {
+        let path = std::env::temp_dir().join(format!("asm-title-{}.jsonl", uuid::Uuid::new_v4()));
+        let title = || transcript_title(&path, Some(claude_title_in), claude_prompt_in);
+        let append = |text: &str| {
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new().create(true).append(true).open(&path).unwrap();
+            f.write_all(text.as_bytes()).unwrap();
+        };
+        let read_to = || SEEN.lock().unwrap().as_ref().unwrap()[&path].lines_end;
+        let named = |t: &str| format!("{{\"type\":\"ai-title\",\"aiTitle\":\"{t}\"}}\n");
+        let said = |t: &str| format!("{{\"type\":\"user\",\"message\":{{\"content\":\"{t}\"}}}}\n");
+
+        assert_eq!(title(), None, "no file yet");
+        append("{\"type\":\"mode\"}\n");
+        assert_eq!(title(), None);
+        append(&(said("Fix the login") + &said("Now the logout")));
+        assert_eq!(title().as_deref(), Some("Fix the login"));
+        let size = fs::metadata(&path).unwrap().len();
+        assert_eq!(read_to(), size, "an untitled one is read to its end only once");
+
+        // What was read already can't be read again.
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut f = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            f.seek(SeekFrom::Start(0)).unwrap();
+            f.write_all(&vec![b'#'; size as usize - 1]).unwrap();
+        }
+        append(&said("And the tests"));
+        assert_eq!(title().as_deref(), Some("Fix the login"));
+        append(&(named("Login fixes") + &named("Login and logout") + &said("more")));
+        assert_eq!(title().as_deref(), Some("Login and logout"));
+        append(&said("ai-title is a word here"));
+        assert_eq!(title().as_deref(), Some("Login and logout"), "kept while nothing renames it");
+
+        // A title whose line is only half written counts once it is whole.
+        let (half, rest) = ("{\"type\":\"ai-title\",\"aiTi", "tle\":\"Sessions\"}\n");
+        append(half);
+        assert_eq!(title().as_deref(), Some("Login and logout"));
+        append(rest);
+        assert_eq!(title().as_deref(), Some("Sessions"));
+
+        // A shorter file is another conversation.
+        fs::write(&path, said("Something else")).unwrap();
+        assert_eq!(title().as_deref(), Some("Something else"));
+        fs::remove_file(&path).unwrap();
+    }
+
     #[test]
     fn clip_title_keeps_short_lines_and_breaks_long_ones_on_a_word() {
         assert_eq!(clip_title("  Fix the bug  ").as_deref(), Some("Fix the bug"));
@@ -421,8 +495,8 @@ mod tests {
             "\n",
             r#"{"type":"user","message":{"role":"user","content":"<system-reminder>x</system-reminder>Fix the login flow"}}"#,
         );
-        assert_eq!(claude_first_prompt(text).as_deref(), Some("Fix the login flow"));
-        assert_eq!(claude_first_prompt(r#"{"type":"mode","mode":"normal"}"#), None);
+        assert_eq!(text.lines().find_map(claude_prompt_in).as_deref(), Some("Fix the login flow"));
+        assert_eq!(claude_prompt_in(r#"{"type":"mode","mode":"normal"}"#), None);
     }
 
     #[test]
@@ -456,7 +530,7 @@ mod tests {
             "\n",
             r#"{"type":"event_msg","payload":{"type":"user_message","message":"Design a button icon."}}"#,
         );
-        assert_eq!(codex_first_prompt(text).as_deref(), Some("Design a button icon."));
+        assert_eq!(text.lines().find_map(codex_prompt_in).as_deref(), Some("Design a button icon."));
     }
 
     #[test]
@@ -467,7 +541,7 @@ mod tests {
             r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Fix the session title."}]}}"#,
         );
         assert_eq!(
-            codex_first_prompt(text).as_deref(),
+            text.lines().find_map(codex_prompt_in).as_deref(),
             Some("Fix the session title.")
         );
     }
@@ -505,9 +579,9 @@ mod tests {
             r#"{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\nAdd a retry to the uploader\nand log it\n</USER_REQUEST>\n<ADDITIONAL_METADATA>t</ADDITIONAL_METADATA>"}"#,
         );
         assert_eq!(
-            agy_first_prompt(text).as_deref(),
+            text.lines().find_map(agy_prompt_in).as_deref(),
             Some("Add a retry to the uploader")
         );
-        assert_eq!(agy_first_prompt("not json"), None);
+        assert_eq!(agy_prompt_in("not json"), None);
     }
 }
