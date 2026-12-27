@@ -1,8 +1,8 @@
 # Job queue
 
-Status: **JOBS-1 and JOBS-UI are live** (since 2026-12-27) and **JOBS-2 is
-built**, see [As built](#as-built); JOBS-3 is designed, not implemented
-(2026-12-05; the TTL review added 2026-12-25).
+Status: **JOBS-1, JOBS-UI and JOBS-2 are live** (since 2026-12-27), see
+[As built](#as-built). ComfyUI isn't set up as a service on the host yet. JOBS-3
+is designed, not implemented (2026-12-05; the TTL review added 2026-12-25).
 Backlog rows **JOBS-1**, **JOBS-UI**, **JOBS-2**, **JOBS-3**. Set-up:
 [`setup.md`](setup.md#the-job-queue).
 
