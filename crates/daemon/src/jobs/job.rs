@@ -287,7 +287,7 @@ impl Job {
             );
             if ask > asked && average >= f64::from(asked) * 1.25 {
                 parts.push(format!("{was}. Use `--cpus {ask}` next time"));
-            } else if done && average * 3.0 < f64::from(asked) {
+            } else if done && ask < asked && average * 3.0 < f64::from(asked) {
                 // Only when far off: beside other jobs one is slowed down, and
                 // uses less than it would alone.
                 parts.push(format!("{was}. `--cpus {ask}` would have been enough"));
@@ -387,6 +387,7 @@ mod tests {
             "declared 16 CPUs, used 3.2 on average. `--cpus 4` would have been enough"
         );
         assert_eq!(said(State::Failed, 16, 3.2, 4), None);
+        assert_eq!(said(State::Done, 1, 0.0, 1), None, "it can't ask for less");
         assert_eq!(
             said(State::Done, 14, 9.4, 10),
             None,
