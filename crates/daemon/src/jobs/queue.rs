@@ -19,7 +19,7 @@ use uuid::Uuid;
 use super::admit::{self, ceiling, HostNow, Limits, Need, Running, Short, Waiting};
 use super::forward::Owner;
 use super::host::{GpuUse, Group, Host, Manager};
-use super::job::{Cause, Exit, Grant, Job, Proc, Request, Review, State, Stop};
+use super::job::{Cause, CpuUse, Exit, Grant, Job, Proc, Request, Review, State, Stop};
 use super::journal::Journal;
 use super::settings::Settings;
 use super::units::{duration, size};
@@ -36,6 +36,8 @@ const SETTLE_MS: i64 = 2_000;
 const UNTAKEN_MS: i64 = 5_000;
 /// How long to wait for `job run` to say how the command ended.
 const EXIT_REPORT_MS: i64 = 3_000;
+/// A shorter job isn't told how many CPUs it kept busy.
+const CPU_MEASURED_MS: i64 = 5_000;
 /// Under this share of one core a job counts as doing nothing.
 const IDLE_CPU: f64 = 0.01;
 const MANAGER_EVERY_MS: i64 = 2_000;
@@ -147,6 +149,8 @@ struct Live {
     held: u64,
     vram: u64,
     cpu_us: u64,
+    /// When that was.
+    measured_at: i64,
     pids: Vec<u32>,
     idle_since: Option<i64>,
     idle_from_us: u64,
@@ -497,6 +501,7 @@ impl JobQueue {
                 stop: None,
                 peak_ram: 0,
                 peak_vram: 0,
+                cpu: None,
                 notices: Vec::new(),
                 request,
             };
@@ -509,6 +514,7 @@ impl JobQueue {
             }
             o.journal.add(&mut job)?;
             let num = job.num;
+            tracing::info!("job {} queued: {}", job.in_log(), asks(&job));
             o.jobs.push(job);
             Ok(Submitted::Queued(num))
         })
@@ -633,6 +639,8 @@ impl JobQueue {
             job.manager = Some(manager.id);
             job.started_at = Some(now);
             job.ttl_due = Some(now + job.ttl_ms);
+            let waited = duration(now - job.queued_at);
+            tracing::info!("job {} started after waiting {waited}", job.in_log());
             let mut env = vec![
                 json!(["ASM_JOB_ID", num.to_string()]),
                 json!(["ASM_JOB_ATTEMPT", job.attempt.to_string()]),
@@ -1095,12 +1103,37 @@ fn end(job: &mut Job, state: State, reason: Option<String>, now: i64) {
     job.ended_at = Some(now);
     job.grant = None;
     job.review = None;
+    let mut how = state.as_str().to_string();
+    if let Some(ran) = job.ran_for(now) {
+        how += &format!(" after {ran}");
+    }
+    if let Some(why) = &job.reason {
+        how += &format!(": {why}");
+    }
+    if let Some(report) = job.report() {
+        how += &format!(". {report}");
+    }
+    tracing::info!("job {} ended: {how}", job.in_log());
+}
+
+/// What a job asks for, for the log.
+fn asks(job: &Job) -> String {
+    let r = &job.request;
+    let mut s = format!("{} of RAM", size(r.ram));
+    if r.vram > 0 {
+        s += &format!(", {} of GPU memory", size(r.vram));
+    }
+    if r.exclusive {
+        s += ", a GPU to itself";
+    }
+    s + &format!(", {} CPU{}", r.cpus, if r.cpus == 1 { "" } else { "s" })
 }
 
 fn back_in_line(job: &mut Job, why: &str) {
     job.state = State::Queued;
     job.grant = None;
     job.gpu = None;
+    tracing::info!("job {} not started, back in the queue: {why}", job.in_log());
     job.notices.push(format!("not started: {why}. It keeps its place in the queue"));
 }
 
@@ -1231,6 +1264,7 @@ impl Owned {
         }
 
         let waiting = self.jobs.iter().filter(|j| j.state == State::Queued).count();
+        let cpus = self.now.cpu_budget(&set.limits);
         let mut lost: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
         for job in &mut self.jobs {
             match job.state {
@@ -1244,6 +1278,7 @@ impl Owned {
                         }
                         Some(None) => {
                             let gone_at = *live.gone_at.get_or_insert(now);
+                            job.cpu = cpu_use(job, live, cpus);
                             if finish(job, live, host, &self.manager, gone_at, now) {
                                 if let Some(s) = &job.session {
                                     lost.entry((job.node.clone(), s.clone())).or_default().push(job.title());
@@ -1396,6 +1431,7 @@ impl Owned {
             "pids": if running { live.pids } else { Vec::new() },
             "peak_ram": j.peak_ram,
             "peak_vram": j.peak_vram,
+            "cpus_used": j.cpu.map(|c| c.average),
             "queued_at": j.queued_at,
             "started_at": j.started_at,
             "main_exited_at": j.main_exited_at,
@@ -1417,10 +1453,25 @@ impl Owned {
     }
 }
 
+/// The CPUs a job kept busy, from its start to the last look at it. Not of one
+/// that ended within seconds: starting up says little about the work.
+fn cpu_use(job: &Job, live: &Live, budget: u32) -> Option<CpuUse> {
+    let ms = live.measured_at - job.started_at?;
+    if ms < CPU_MEASURED_MS {
+        return None;
+    }
+    let average = live.cpu_us as f64 / 1000.0 / ms as f64;
+    Some(CpuUse {
+        average: (average * 10.0).round() / 10.0,
+        ask: (average.ceil() as u32).clamp(1, budget),
+    })
+}
+
 fn measure(job: &mut Job, live: &mut Live, g: &Group, used: Option<&[GpuUse]>, now: i64) {
     live.held = g.held;
     live.pids = g.pids.clone();
     live.cpu_us = g.cpu_us;
+    live.measured_at = now;
     live.oom |= g.oom_kills > 0;
     live.gone_at = None;
     job.peak_ram = job.peak_ram.max(g.held);
@@ -1505,6 +1556,7 @@ fn watch_over(job: &mut Job, live: &Live, host: &dyn Host, set: &Settings, waiti
             // `job run` puts the job's number in front.
             let bare = text.strip_prefix(&format!("job {} ", job.title())).unwrap_or(&text);
             job.notices.push(format!("it {bare}"));
+            tracing::info!("job {} is up for review: {causes:?}", job.in_log());
             job.review = Some(Review {
                 opened_at: now,
                 causes,

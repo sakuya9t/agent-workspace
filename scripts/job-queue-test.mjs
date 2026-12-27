@@ -144,6 +144,28 @@ async function transparent() {
 async function missing() {
   const r = await run([], ["no-such-command-here"]).done;
   check("a command that doesn't exist is 127", r.code === 127, r.err);
+  check("…and nobody is told that less memory is enough", !/enough/.test(r.err), r.err.trim().split("\n").pop());
+}
+
+async function busy() {
+  const spin = "import time\nt=time.time()\nwhile time.time()-t<9: pass";
+  const r = await run(["--name", "busy"], ["bash", "-c", `for i in 1 2 3; do python3 -c '${spin}' & done; wait`]).done;
+  const j = await show(num(r));
+  check("a job is told how many CPUs it used", j.cpus_used > 1.5 && j.cpus_used <= 3.1, String(j.cpus_used));
+  check("…and what to ask for", /declared 1 CPU, used [\d.]+ on average\. Use `--cpus [23]` next time/.test(r.err), r.err.trim().split("\n").pop());
+}
+
+async function logged() {
+  const secret = "hunter2-in-a-command";
+  const r = await run(["--name", "logged"], ["bash", "-c", `: ${secret}; exit 4`]).done;
+  const log = fs.readFileSync(sb.logPath("daemon"), "utf8").replace(/\x1b\[[0-9;]*m/g, "");
+  const lines = log.split("\n").filter((l) => l.includes(`job ${num(r)} (logged) of user`));
+  check(
+    "the daemon's log has the job queued, started and ended",
+    ["queued: 100 MB of RAM, 1 CPU", "started after waiting", "ended: failed after"].every((s) => lines.some((l) => l.includes(s))),
+    lines.map((l) => l.split("job ").pop()).join(" | "),
+  );
+  check("…and not its command", !log.includes(secret));
 }
 
 async function outgrown() {
@@ -361,7 +383,7 @@ let ok = false;
 try {
   await sb.startDaemon("daemon", DAEMON_ENV);
   const t0 = Date.now();
-  await Promise.all([transparent(), missing(), outgrown(), refused(), nested(), leftovers(), waiting().then(arranged).then(interrupted), reviewed(), forwarded()]);
+  await Promise.all([transparent(), missing(), outgrown(), refused().then(() => Promise.all([busy(), logged()])), nested(), leftovers(), waiting().then(arranged).then(interrupted), reviewed(), forwarded()]);
   await restarted();
   const left = await jobs();
   check("no job is left behind", left.length === 0, left.map((j) => j.name).join(" "));

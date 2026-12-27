@@ -459,6 +459,8 @@ unkillable too.
 | `ASM_JOBS_DIR` | — | keep a private queue in this directory, apart from the host's |
 
 A value that can't be read turns the queue off, and `job list` says which.
+`job list` and `job show N` tell what happened to a job. The daemon's log has a
+line for each step of one, without its command.
 
 ## Connectivity & auth
 

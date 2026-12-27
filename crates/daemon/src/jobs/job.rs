@@ -124,6 +124,16 @@ pub struct Stop {
     pub by_user: bool,
 }
 
+/// How many CPUs an ended job kept busy.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct CpuUse {
+    /// Over the whole run, to a tenth.
+    pub average: f64,
+    /// What to ask for next time. Never more than this host hands out: such a
+    /// job would be refused.
+    pub ask: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Grant {
     /// What the job's first process shows to be let through.
@@ -205,6 +215,9 @@ pub struct Job {
     pub peak_ram: u64,
     #[serde(default)]
     pub peak_vram: u64,
+    /// Set when it ends. `None`: too short to tell.
+    #[serde(default)]
+    pub cpu: Option<CpuUse>,
     /// What the CLI prints, in order.
     #[serde(default)]
     pub notices: Vec<String>,
@@ -219,6 +232,12 @@ impl Job {
         }
     }
 
+    /// `41 (train-lora) of claude (1a2b3c4d)`, for the log. The command isn't in
+    /// it: people put passwords in those.
+    pub fn in_log(&self) -> String {
+        format!("{} of {}", self.title(), self.owner)
+    }
+
     /// `41 (train-lora)`.
     pub fn title(&self) -> String {
         match self.request.name.as_deref() {
@@ -228,9 +247,11 @@ impl Job {
     }
 
     /// What the job declared against what it used, and what to ask for next
-    /// time. `None` when it ended before it was measured.
+    /// time. `None` when it ended before it was measured. Only a job that got
+    /// done shows that less is enough: another may have ended before it grew.
     pub fn report(&self) -> Option<String> {
         let mut parts = Vec::new();
+        let done = self.state == State::Done;
         for (what, asked, peak) in [
             ("RAM", self.request.ram, self.peak_ram),
             ("GPU memory", self.request.vram, self.peak_vram),
@@ -248,10 +269,22 @@ impl Job {
             } else if peak > asked {
                 let over = (peak - asked) * 100 / asked.max(1);
                 s += &format!(" ({over}% over). Ask for {} next time", size(suggest));
-            } else if suggest < asked && asked - suggest >= asked / 4 {
+            } else if done && suggest < asked && asked - suggest >= asked / 4 {
                 s += &format!(". {} would have been enough", size(suggest));
             }
             parts.push(s);
+        }
+        if let Some(CpuUse { average, ask }) = self.cpu {
+            let asked = self.request.cpus;
+            let was = format!(
+                "declared {asked} CPU{}, used {average} on average",
+                if asked == 1 { "" } else { "s" }
+            );
+            if ask > asked && average >= f64::from(asked) * 1.25 {
+                parts.push(format!("{was}. Use `--cpus {ask}` next time"));
+            } else if done && ask * 4 <= asked * 3 {
+                parts.push(format!("{was}. `--cpus {ask}` would have been enough"));
+            }
         }
         (!parts.is_empty()).then(|| parts.join("; "))
     }
@@ -317,6 +350,7 @@ pub(super) fn sample(num: i64, ram: u64) -> Job {
         stop: None,
         peak_ram: 0,
         peak_vram: 0,
+        cpu: None,
         notices: Vec::new(),
     }
 }
@@ -324,6 +358,29 @@ pub(super) fn sample(num: i64, ram: u64) -> Job {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_job_ends_with_the_cpus_it_used() {
+        let mut j = sample(1, 1 << 30);
+        let mut said = |state, cpus, average, ask| {
+            j.state = state;
+            j.request.cpus = cpus;
+            j.cpu = Some(CpuUse { average, ask });
+            j.report()
+        };
+        assert_eq!(
+            said(State::Done, 1, 17.4, 18).unwrap(),
+            "declared 1 CPU, used 17.4 on average. Use `--cpus 18` next time"
+        );
+        assert!(said(State::Failed, 1, 17.4, 18).is_some(), "that much it did use");
+        assert_eq!(said(State::Done, 1, 1.2, 2), None, "near enough");
+        assert_eq!(said(State::Done, 28, 30.0, 28), None, "this host has no more to give");
+        assert_eq!(
+            said(State::Done, 16, 3.2, 4).unwrap(),
+            "declared 16 CPUs, used 3.2 on average. `--cpus 4` would have been enough"
+        );
+        assert_eq!(said(State::Failed, 16, 3.2, 4), None);
+    }
 
     #[test]
     fn a_job_ends_with_declared_against_measured() {
@@ -335,6 +392,12 @@ mod tests {
         assert!(r.contains("peaked at 13.4 GB (33% over). Ask for 15 GB"), "{r}");
         j.request.ram = 40 * GB;
         j.peak_ram = 12 * GB;
+        assert_eq!(
+            j.report().unwrap(),
+            "declared 40 GB of RAM, peaked at 12 GB",
+            "it may have ended before it grew"
+        );
+        j.state = State::Done;
         assert!(j.report().unwrap().ends_with("14 GB would have been enough"));
         j.request.ram = 13 * GB;
         assert_eq!(j.report().unwrap(), "declared 13 GB of RAM, peaked at 12 GB");

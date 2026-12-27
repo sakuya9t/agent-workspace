@@ -756,6 +756,9 @@ fn job_text(j: &Value) -> String {
         }
         s += "\n";
     }
+    if let Some(used) = j["cpus_used"].as_f64() {
+        s += &format!("  CPUs:      declared {}, used {used} on average\n", j["cpus"]);
+    }
     let pids: Vec<String> = j["pids"].as_array().into_iter().flatten().map(Value::to_string).collect();
     if !pids.is_empty() {
         s += &format!("  processes: {}\n", pids.join(" "));

@@ -439,6 +439,42 @@ fn what_is_left_can_live_on_with_less_but_not_with_less_than_it_holds() {
 }
 
 #[test]
+fn a_job_that_ends_says_how_many_cpus_it_kept_busy() {
+    let mut r = Rig::new();
+    let a = session("a");
+    let end_after = |r: &Rig, secs: i64, cores: f64| {
+        let (n, cgroup, pid) = r.running(&a, ask(1));
+        for _ in 0..secs {
+            *r.host.0.lock().cpu_us.entry(cgroup.clone()).or_default() += (cores * 1e6) as u64;
+            r.pass(1000);
+        }
+        (n, pid)
+    };
+    let finish = |r: &Rig, n, pid| {
+        r.q.exited(&a, n, Exit::Code(0)).unwrap();
+        r.gone(pid);
+        r.pass(1000);
+        r.q.show(n).unwrap()
+    };
+
+    // What it used counts from its start, also for the next daemon.
+    let (n, pid) = end_after(&r, 20, 17.4);
+    assert!(r.q.show(n).unwrap()["cpus_used"].is_null(), "told at the end");
+    r.restart();
+    let v = finish(&r, n, pid);
+    assert_eq!(v["cpus_used"], 17.4);
+    assert!(v["report"].as_str().unwrap().contains("Use `--cpus 18` next time"), "{v}");
+
+    // The fake host has 32, of which 4 are kept back.
+    let (n, pid) = end_after(&r, 20, 31.0);
+    let v = finish(&r, n, pid);
+    assert!(v["report"].as_str().unwrap().contains("Use `--cpus 28` next time"), "{v}");
+
+    let (n, pid) = end_after(&r, 3, 20.0);
+    assert!(finish(&r, n, pid)["cpus_used"].is_null(), "too short to tell");
+}
+
+#[test]
 fn a_detached_job_is_not_asked_about_its_command_leaving() {
     let r = Rig::new();
     let a = session("a");

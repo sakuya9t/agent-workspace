@@ -2096,6 +2096,17 @@ What JOBS-1 does differently from the text above, or leaves out. The code is
 - **A review can go unheard.** Its notice is marked as typed just before it is
   typed, so a daemon that dies in between loses it rather than repeating it.
   The review then passes to the user after `review_wait`.
+- **CPUs are reported as an average**, over the run and only for a job of 5 s
+  or more: "declared 1 CPU, used 17.4 on average. Use `--cpus 18` next time."
+  The figure never exceeds what this host hands out, since a job asking for
+  more is refused. A trial render had declared the default of 1 and kept 17
+  busy, and nothing said so.
+- **Only a finished job is told that less is enough.** One that failed or was
+  cancelled may have ended before it grew, and an agent that lowers its figure
+  then has its next run killed.
+- **The daemon's log** has a line when a job is queued, starts, goes back in
+  line, is up for review and ends. Never its command, which may hold a
+  password.
 - **Not verified:** the manager dying under real jobs. Its handling is tested
   against a fake host only, because killing the real one ends every service
   of the user's.
