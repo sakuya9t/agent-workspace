@@ -2100,7 +2100,9 @@ What JOBS-1 does differently from the text above, or leaves out. The code is
   or more: "declared 1 CPU, used 17.4 on average. Use `--cpus 18` next time."
   The figure never exceeds what this host hands out, since a job asking for
   more is refused. A trial render had declared the default of 1 and kept 17
-  busy, and nothing said so.
+  busy, and nothing said so. Less is advised only below a third of what was
+  declared: the same render used 9 beside another one on the GPU, which says
+  how crowded it was and not what it needs.
 - **Only a finished job is told that less is enough.** One that failed or was
   cancelled may have ended before it grew, and an agent that lowers its figure
   then has its next run killed.
