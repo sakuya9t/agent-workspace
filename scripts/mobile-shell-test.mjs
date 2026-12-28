@@ -207,6 +207,33 @@ async function main() {
   await evalJs("window.history.back()");
   check("back returns to sessions home", await waitFor("!!document.querySelector('.mobile-home-header') && !document.querySelector('.mobile-term-header')"));
 
+  // 8b. A long form as a sheet, on a phone held sideways: the button row covers
+  //     what scrolls under it, a focused field stays clear of the row, and no
+  //     field is small enough for iOS Safari to zoom in on.
+  await S("Emulation.setDeviceMetricsOverride", { width: 844, height: 390, deviceScaleFactor: 1, mobile: true });
+  await waitFor("!!document.querySelector('.manage-btn')");
+  await evalJs("document.querySelector('.manage-btn').click()");
+  await waitFor("!!document.querySelector('.conn-modal input')");
+  const form = JSON.parse(await evalJs(`(() => {
+    const d = document.querySelector('.conn-modal'), row = d.querySelector('.modal-actions');
+    const fields = [...d.querySelectorAll('input:not([type=checkbox]):not([type=radio]), select, textarea')];
+    d.scrollTop = 0;
+    const gap = d.getBoundingClientRect().bottom - row.getBoundingClientRect().bottom;
+    const hidden = fields.filter((f) => {
+      d.scrollTop = 0;
+      f.scrollIntoView({ block: 'nearest' });
+      return f.getBoundingClientRect().bottom > row.getBoundingClientRect().top;
+    }).length;
+    return JSON.stringify({
+      scrolls: d.scrollHeight > d.clientHeight + 100, gap, hidden, fields: fields.length,
+      small: fields.filter((f) => parseFloat(getComputedStyle(f).fontSize) < 16).length,
+    });
+  })()`));
+  check("a long form's button row sits at the sheet's edge", form.scrolls && form.gap <= 2, JSON.stringify(form));
+  check("a field scrolled into view is not behind the row", form.fields > 0 && form.hidden === 0, JSON.stringify(form));
+  check("no field is small enough for iOS to zoom in on", form.small === 0, JSON.stringify(form));
+  await evalJs("[...document.querySelectorAll('.conn-modal .modal-actions .btn')].pop().click()");
+
   // 9. Desktop mode (wide viewport): the 3-pane shell renders and the VS Code
   //    affordance IS present — the parity break is mobile-only.
   await S("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });

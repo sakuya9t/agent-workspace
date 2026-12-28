@@ -208,6 +208,8 @@ async function main() {
   // ── what else opens there ──────────────────────────────────────────────────
   await openChange("notes.md");
   check("Markdown keeps its Preview tab", (await tabs()) === "Diff,Whole file,Preview", await tabs());
+  // The dialog grows as the diff loads, and moves the tab from under a click.
+  await waitFor("!!document.querySelector('.diff-line.add')");
   await click(".mode-toggle .btn", "Preview");
   check("Markdown still renders", await waitFor("document.querySelector('.markdown-preview h1')?.textContent === 'two'"));
   await close();
@@ -218,6 +220,42 @@ async function main() {
   check("a diff gets a wide dialog, and all of it", width === 900 && flush, `${width}px, ${flush ? "flush" : "padded"}`);
   await shoot("diff");
   await close();
+
+  // ── on a phone ─────────────────────────────────────────────────────────────
+  const phone = async (width, height) => {
+    await S("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: true });
+    await S("Emulation.setTouchEmulationEnabled", { enabled: true });
+    if (!(await waitFor("!!document.querySelector('.details-sheet .changed-file')", 500))) {
+      await waitFor("!!document.querySelector('.mobile-details-btn')");
+      await evalJs("document.querySelector('.mobile-details-btn').click()");
+      await waitFor("!!document.querySelector('.details-sheet .changed-file')");
+    }
+  };
+  /** What is wrong with the sheet: off the screen, Close not at its right, or a
+   *  version whose top no scrolling reaches. */
+  const faults = () => evalJs(`(() => {
+    const d = document.querySelector('.diff-modal').getBoundingClientRect(), out = [];
+    if (d.left < 0 || d.right > innerWidth || d.bottom > innerHeight || d.top < 0) out.push('off the screen');
+    const c = [...document.querySelectorAll('.diff-modal .btn')].find((b) => b.textContent === 'close').getBoundingClientRect();
+    if (d.right - c.right > 20 || c.right > innerWidth) out.push('Close is at ' + Math.round(c.right) + ' of ' + d.right);
+    const v = document.querySelector('.diff-view');
+    for (const e of v.querySelectorAll('figcaption, video, img')) {
+      if (e.getBoundingClientRect().top + v.scrollTop < v.getBoundingClientRect().top) out.push(e.tagName + ' cut off');
+    }
+    return out.join(', ');
+  })()`);
+  for (const [width, height] of [[320, 568], [844, 390]]) {
+    await phone(width, height);
+    for (const [name, ready] of [["plain.txt", ".diff-line"], ["clip.webm", ".video-diff video"], ["notes.md", ".diff-line"]]) {
+      await openChange(name);
+      await waitFor(`!!document.querySelector('.diff-modal ${ready}')`);
+      await sleep(300); // a video takes its size when it loads
+      const wrong = await faults();
+      check(`${width}x${height}: ${name} fits the phone`, wrong === "", wrong);
+      await shoot(`phone-${width}-${name}`);
+      await close();
+    }
+  }
 }
 
 try {

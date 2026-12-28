@@ -2698,6 +2698,9 @@ body.col-resizing iframe {
   display: flex;
   align-items: center;
   justify-content: center;
+  /* Taller than the view, plain centering puts its top out of scrolling reach. */
+  align-items: safe center;
+  justify-content: safe center;
   padding: 16px;
 }
 /* Before/after sit side by side, wrapping to stacked on a narrow dialog. */
@@ -3932,6 +3935,8 @@ body.col-resizing iframe {
   /* --- modal → bottom sheet --- */
   .modal-backdrop {
     align-items: flex-end;
+    /* Clear of the notch when the phone is held sideways. */
+    padding: 0 env(safe-area-inset-right) 0 env(safe-area-inset-left);
   }
   .modal {
     width: 100vw;
@@ -3939,7 +3944,9 @@ body.col-resizing iframe {
     max-height: 92dvh;
     border-radius: 14px 14px 0 0;
     padding: 16px;
-    padding-top: max(16px, env(safe-area-inset-top));
+    /* The sheet starts 8dvh down, mostly below the notch already. */
+    padding-top: max(16px, calc(env(safe-area-inset-top) - 8dvh));
+    padding-bottom: max(16px, env(safe-area-inset-bottom));
     overflow-y: auto;
     -webkit-overflow-scrolling: touch;
   }
@@ -3952,6 +3959,23 @@ body.col-resizing iframe {
     padding-bottom: max(12px, env(safe-area-inset-bottom));
     background: var(--panel);
     border-top: 1px solid var(--border);
+  }
+  /* The row sticks above the sheet's own padding, where the form would show
+     through under it. */
+  .modal:has(> .modal-actions) {
+    padding-bottom: 0;
+    /* A focused field scrolls to above the row, not behind it. */
+    scroll-padding-bottom: calc(68px + env(safe-area-inset-bottom));
+  }
+  /* iOS Safari zooms the page in on a focused field with smaller text. */
+  .modal input:not([type="checkbox"]):not([type="radio"]),
+  .modal select,
+  .modal textarea {
+    font-size: 16px;
+  }
+  .modal select,
+  .seg-btn {
+    min-height: 36px;
   }
   .conn-modal {
     width: 100vw;
@@ -3990,11 +4014,12 @@ body.col-resizing iframe {
      the generic .modal padding/overflow above re-wrap it), no resize grip. */
   .modal.diff-modal {
     width: 100vw;
+    min-width: 0;
     max-width: none;
     height: 92dvh;
     max-height: 92dvh;
     resize: none;
-    padding: 0;
+    padding: 0 0 env(safe-area-inset-bottom);
     overflow: hidden;
   }
   .modal.image-modal,
@@ -4009,23 +4034,16 @@ body.col-resizing iframe {
   .modal.audio-modal {
     height: auto;
   }
-  .video-diff {
-    flex-direction: column;
-    align-items: center;
-  }
   .image-modal .diff-image,
   .preview-video {
     max-height: calc(92dvh - 140px);
   }
-  /* Three Markdown modes plus Close do not fit beside a useful filename on a
-     narrow phone, so the controls get their own row. */
-  .diff-modal .modal-title {
-    align-items: flex-start;
-    flex-wrap: wrap;
+  /* A landscape phone has less height than 65vh and the title row need. */
+  .image-diff .diff-image {
+    max-height: min(65vh, calc(92dvh - 120px - env(safe-area-inset-bottom)));
   }
-  .diff-modal-actions {
-    width: 100%;
-    justify-content: space-between;
+  .image-diff .preview-video {
+    max-height: calc(92dvh - 120px - env(safe-area-inset-bottom));
   }
   .diff-view {
     font-size: 11px;
@@ -4040,6 +4058,36 @@ body.col-resizing iframe {
   }
   .commit-files {
     max-height: 40dvh;
+  }
+}
+
+/* A phone held upright. (Sideways it has width to spare and no height.) */
+@media (max-width: 599px) {
+  .video-diff {
+    flex-direction: column;
+    align-items: center;
+  }
+  /* Two versions share the height. */
+  .video-diff .preview-video {
+    max-height: calc(92dvh - 170px);
+  }
+  /* Three Markdown modes plus Close do not fit beside a useful filename, so the
+     controls get their own row. */
+  .diff-modal .modal-title {
+    align-items: flex-start;
+    flex-wrap: wrap;
+  }
+  .diff-modal-actions {
+    width: 100%;
+    justify-content: space-between;
+  }
+  /* Close alone does fit. */
+  .diff-modal .modal-title:has(.diff-modal-actions > :only-child) {
+    align-items: center;
+    flex-wrap: nowrap;
+  }
+  .diff-modal-actions:has(> :only-child) {
+    width: auto;
   }
 }
 

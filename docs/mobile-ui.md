@@ -344,6 +344,12 @@ inset respects the notch. Specifics:
 - **DiffModal / CommitModal** — full-height; `.diff-view` keeps `pre`
   whitespace and scrolls horizontally inside itself (never the page), font
   drops to 11 px.
+  Held upright, the view tabs get a row under the filename, and a changed
+  video's versions stack; sideways, where height is scarce, both sit side by
+  side.
+- **Forms** — text fields are 16 px (iOS Safari zooms in on smaller ones), and a
+  focused field scrolls to above the sticky actions, not behind them.
+- **Sideways** — sheets stay clear of the notch (`safe-area-inset-left/right`).
 - **ConnectionDialog / UsageModal / NewWorkspaceDialog** — sheet, no other
   change.
 
