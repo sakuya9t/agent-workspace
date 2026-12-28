@@ -14,9 +14,10 @@
 //!   created, status, attention state, title, workspace instance, workspaces,
 //!   copilot pairings.
 //!   The list itself is not pushed: it is large and already has an endpoint.
-//! - `{"t":"jobs","running":n,"waiting":n,"needs":n,"sessions":{…}}` — the host's
-//!   job queue at a glance, and by session id what its row shows, sent on connect and when a job, or what one waits for, changed:
-//!   an open Jobs view fetches again. `{"t":"jobs","elsewhere":true}`: another
+//! - `{"t":"jobs","running":n,"waiting":n,"needs":n,"asks":[…],"sessions":{…}}` —
+//!   the host's job queue at a glance, what in it waits for the user, and by
+//!   session id what its row shows. Sent on connect and when a job, or what one
+//!   waits for, changed: an open Jobs view fetches again. `{"t":"jobs","elsewhere":true}`: another
 //!   daemon keeps the queue, so ask instead of waiting. Never sent on a host
 //!   without a queue.
 //!

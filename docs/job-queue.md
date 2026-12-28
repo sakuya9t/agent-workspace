@@ -1534,6 +1534,19 @@ usage dialogs do.
    systemd manager is down, a stuck queue, a job blocked by memory held outside the queue, a review that
    nobody has answered, a service job whose client is gone with a prompt
    unconfirmed, and a restart that needs confirming.
+
+   The same is said outside the view, since nobody has it open all day:
+
+   - A notice pops up over whatever is open, on a phone too, and says which job
+     and what about. "Show" opens the view, "Later" puts it off until something
+     new comes up.
+   - The session whose job it is shows "needs you" on its row, and "blocked"
+     unless its agent is at work.
+   - The browser tab blinks in the background, as for a blocked session.
+
+   The row and the Jobs button stay marked after "Later". None of this changes
+   the session's own attention state: its agent isn't at a prompt, and stopping
+   it or typing into it is as safe as before.
 3. **Running.** Each job with its owning session (a click opens the
    session), name, why, command, how long it has run, and a bar of what it
    holds against its reservation and its ceiling, when its TTL runs out and

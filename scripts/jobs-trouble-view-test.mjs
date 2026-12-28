@@ -116,6 +116,9 @@ async function main() {
   const j2 = await go("two");
   check("the view opens on the jobs that all wait for each other", await text("/Every running job waits for memory that another one holds[^]*The queue decides by itself in (20|19) min/"), await evalJs("J.text().slice(0, 500)"));
   check("…and the button is marked", await until(() => evalJs("document.querySelector('.jobs-btn').classList.contains('needs')")));
+  await click(MODAL, "close");
+  check("…and it pops up outside the view", await waitFor(`/The job queue needs you[^]*Every running job waits for memory/.test(document.querySelector('.job-notice')?.innerText)`));
+  await click("document.querySelector('.job-notice')", "Show");
   check("it says which one the queue would stop", (await waitFor(`${way(j2.num)}?.innerText.includes('the one the queue would stop')`)) && !(await evalJs(`${way(j1.num)}.innerText.includes('would stop')`)));
   await click(way(j2.num), /^Stop this one: frees 1\d\d(\.\d)? MB…$/);
   check("a choice says what follows from it", await waitFor(`/It frees 1\\d\\d(\\.\\d)? MB, which alone is still too little for job \\d+ one\\. It saves first and goes on from there later\\./.test(${way(j2.num)}?.innerText)`), await evalJs(`${way(j2.num)}?.innerText`));

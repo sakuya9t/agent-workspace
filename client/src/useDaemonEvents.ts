@@ -1,7 +1,7 @@
 import { useEffect } from "react";
 import { create } from "zustand";
 import { QueryClient, useQueryClient } from "@tanstack/react-query";
-import { eventsUrl } from "./api";
+import { eventsUrl, JobNeed } from "./api";
 import { DaemonConn, targetOf, useConnStore } from "./connectionStore";
 
 /**
@@ -16,7 +16,8 @@ import { DaemonConn, targetOf, useConnStore } from "./connectionStore";
  * - a `sessions` frame means the list changed (created, status, attention,
  *   title, workspaces); the list is re-fetched at once.
  * - a `jobs` frame says how full the host's job queue is, for the Jobs button,
- *   and which sessions have jobs in it; an open Jobs view fetches again.
+ *   which sessions have jobs in it, and what in it waits for the user; an open
+ *   Jobs view fetches again.
  *
  * While a daemon's socket is open its poll drops to a slow fallback; when the
  * socket is down (or the daemon predates it) the 1.5 s poll is back in charge.
@@ -36,8 +37,23 @@ export interface JobsSummary {
   waiting: number;
   /** What waits for the user. */
   needs: number;
+  /** The same, one by one. */
+  asks: JobAsk[];
   /** By session id. Only sessions that have jobs. */
   sessions: Record<string, SessionJobs>;
+}
+
+/** Something in a job queue that waits for the user. */
+export interface JobAsk {
+  /** `other`: from a daemon that only counts them. */
+  kind: JobNeed["kind"] | "other";
+  /** The job's number, or that of the stuck state. */
+  num?: number;
+  /** What to call the job. */
+  job?: string | null;
+  service?: string | null;
+  /** The session whose job it is. */
+  session?: string | null;
 }
 
 /** One session's jobs. Sizes in bytes. */
@@ -148,7 +164,8 @@ function listen(d: DaemonConn, qc: QueryClient): () => void {
       } else if (m.t === "jobs") {
         // Without numbers when another daemon keeps the queue.
         const { running = 0, waiting = 0, needs = 0, sessions = {} } = m;
-        store().setJobs(d.id, { running, waiting, needs, sessions });
+        const asks: JobAsk[] = m.asks ?? (needs ? [{ kind: "other" }] : []);
+        store().setJobs(d.id, { running, waiting, needs, asks, sessions });
         void qc.invalidateQueries({ queryKey: jobsQueryKey(d.id) });
       }
       // Any other `t` is from a newer daemon: ignore it.

@@ -1030,6 +1030,10 @@ fn what_needs_the_user_is_counted_and_a_watcher_hears_of_it() {
     r.pass(OUTSIDE_MS);
     assert!(watch.has_changed().unwrap());
     assert_eq!(r.q.list().unwrap()["needs"], json!([{ "kind": "outside", "num": n }]));
+    let asks = || json!(r.q.summary().unwrap().asks);
+    let job = r.q.summary().unwrap().asks[0].job.clone().unwrap();
+    assert!(job.starts_with(&n.to_string()), "{job}");
+    assert_eq!(asks(), json!([{ "kind": "outside", "num": n, "job": job, "service": null, "session": "a" }]));
 
     r.host.0.lock().free = 60 * GB;
     r.pass(1000);
@@ -1038,6 +1042,7 @@ fn what_needs_the_user_is_counted_and_a_watcher_hears_of_it() {
     r.submit(&a, ask(1));
     r.pass(3000);
     assert_eq!(r.q.list().unwrap()["needs"][0], json!({ "kind": "manager" }));
+    assert_eq!(asks()[0], json!({ "kind": "manager", "job": null, "service": null, "session": null }));
 }
 
 #[test]

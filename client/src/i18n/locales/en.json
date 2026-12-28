@@ -7,6 +7,8 @@
     "config": "config",
     "blockedTab_one": "🔴 {{count}} session needs attention",
     "blockedTab_other": "🔴 {{count}} sessions need attention",
+    "needsTab_one": "🔴 {{count}} thing needs you",
+    "needsTab_other": "🔴 {{count}} things need you",
     "terminal": "Terminal",
     "viewUsage": "view usage",
     "viewUsageTitle": "Token & context usage for this session",
@@ -862,7 +864,18 @@
     "badge": {
       "running": "running {{size}}",
       "queued": "queued {{size}}",
-      "paused": "paused"
+      "paused": "paused",
+      "needs": "needs you"
+    },
+    "notice": {
+      "title": "The job queue needs you",
+      "show": "Show",
+      "later": "Later",
+      "manager": "No job can start: your systemd manager is down.",
+      "stuck": "Every running job waits for memory that another one holds, so none of them can go on.",
+      "client": "Job {{job}} is over, but what it was to send never turned up in {{service}}. It keeps what it reserved until you decide.",
+      "allow": "Job {{job}} wants to take {{service}} out of use, which only you may allow.",
+      "other": "Something in it waits for your word."
     },
     "badgeRunning_one": "{{count}} job runs with {{size}} of RAM reserved",
     "badgeRunning_other": "{{count}} jobs run with {{size}} of RAM reserved",

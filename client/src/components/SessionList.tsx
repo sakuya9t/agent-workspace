@@ -6,6 +6,7 @@ import { daemonLabel, Target, targetOf, useConnStore } from "../connectionStore"
 import { useUiStore } from "../store";
 import { triggerDownload } from "../download";
 import { useIsPhone } from "../useIsPhone";
+import { askText, useSessionAsk } from "../useJobAsks";
 import { ConfigButton, JobsButton, ManageButton, SessionJobsBadge } from "./HostButtons";
 import { HostSignIn } from "./HostSignIn";
 import { DaemonState, useDaemonPlugins, useDaemonStates } from "../useDaemons";
@@ -36,6 +37,27 @@ const ATTENTION_COLOR: Partial<Record<AttentionState, string>> = {
   error: "#f7768e",
   failed: "#f7768e",
 };
+
+/**
+ * What the session's agent is at. A quiet one is also blocked while the job
+ * queue waits for the user's word on a job of it; what about is on the job chip.
+ */
+function AttentionBadge({ daemonId, s }: { daemonId: string; s: Session }) {
+  const { t } = useTranslation();
+  const ask = useSessionAsk(daemonId, s.id);
+  const quiet = s.attention_state === "none" || s.attention_state === "idle";
+  const state = ask && quiet && isLive(s.status) ? "likely_blocked" : s.attention_state;
+  if (state === "none") return null;
+  return (
+    <span
+      className="attn-badge"
+      style={{ background: ATTENTION_COLOR[state] }}
+      title={state !== s.attention_state && ask ? askText(t, ask) : undefined}
+    >
+      {attentionLabel(state)}
+    </span>
+  );
+}
 
 type MutArgs = { target: Target; id: string };
 
@@ -267,14 +289,7 @@ export function SessionList() {
               {t("sessionList.inUse")}
             </span>
           )}
-          {s.attention_state !== "none" && (
-            <span
-              className="attn-badge"
-              style={{ background: ATTENTION_COLOR[s.attention_state] }}
-            >
-              {attentionLabel(s.attention_state)}
-            </span>
-          )}
+          <AttentionBadge daemonId={daemonId} s={s} />
         </div>
         <div className="session-sub">
           <span>

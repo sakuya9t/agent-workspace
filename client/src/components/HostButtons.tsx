@@ -2,6 +2,7 @@ import { useTranslation } from "react-i18next";
 import { useUiStore } from "../store";
 import { useEventsStore } from "../useDaemonEvents";
 import { formatSize } from "../format";
+import { askText, useSessionAsk } from "../useJobAsks";
 import { JobsIcon, ServersIcon, SlidersIcon } from "./icons";
 
 // The two host-level actions, as the same icon-only buttons wherever they
@@ -81,11 +82,13 @@ export function SessionJobsBadge({ daemonId, sessionId }: { daemonId: string; se
   const { t } = useTranslation();
   const open = useUiStore((s) => s.setJobsDaemon);
   const jobs = useEventsStore((s) => s.jobs[daemonId]?.sessions[sessionId]);
+  const ask = useSessionAsk(daemonId, sessionId);
   if (!jobs) return null;
   const { running, paused, waiting } = jobs;
   // What holds the session up comes first.
-  const state = paused ? "paused" : running ? "running" : "queued";
+  const state = ask ? "needs" : paused ? "paused" : running ? "running" : "queued";
   const title = [
+    ask && askText(t, ask),
     running && t("jobs.badgeRunning", { count: running, size: formatSize(jobs.ram) }),
     paused && t("jobs.badgePaused", { count: paused }),
     waiting && t("jobs.badgeWaiting", { count: waiting, size: formatSize(jobs.ram_asked) }),

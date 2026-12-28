@@ -211,8 +211,20 @@ pub struct Summary {
     pub running: usize,
     pub waiting: usize,
     pub needs: usize,
+    /// The same, one by one. A job is there once, however much it needs.
+    pub asks: Vec<Wanted>,
     /// Of each session that has jobs.
     pub sessions: BTreeMap<String, SessionJobs>,
+}
+
+/// What waits for the user, in enough words to say so outside the Jobs view.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Wanted {
+    #[serde(flatten)]
+    pub needs: Needs,
+    pub job: Option<String>,
+    pub service: Option<String>,
+    pub session: Option<String>,
 }
 
 /// One session's jobs, for its row in the session list.
@@ -841,10 +853,28 @@ impl JobQueue {
                     s.ram += j.ram;
                 }
             }
+            let mut asks: Vec<Wanted> = Vec::new();
+            for &needs in &o.needs {
+                let num = match needs {
+                    Needs::Review(n) | Needs::Outside(n) | Needs::Client(n) | Needs::Allow(n) => Some(n),
+                    Needs::Manager | Needs::Stuck(_) => None,
+                };
+                let job = num.and_then(|n| o.jobs.iter().find(|j| j.num == n));
+                let title = job.map(Job::title);
+                if title.is_none() || asks.iter().all(|a| a.job != title) {
+                    asks.push(Wanted {
+                        needs,
+                        job: title,
+                        service: job.and_then(|j| j.request.service.clone()),
+                        session: job.and_then(|j| j.session.clone()),
+                    });
+                }
+            }
             Ok(Summary {
                 running: o.jobs.len() - waiting,
                 waiting,
                 needs: o.needs.len(),
+                asks,
                 sessions,
             })
         })

@@ -191,6 +191,56 @@ async function main() {
   check("`job release all` too", shell("release", "all").status === 0 && (await waitFor("!/You hold the whole queue/.test(J.text())")));
   check("`job move auto` is understood", shell("move", "auto").status === 0);
 
+  // ---- what needs the user is said outside the view too ----
+  const notice = "document.querySelector('.job-notice')";
+  const row = "[...document.querySelectorAll('.session-row')].find((r) => r.querySelector('.job-chip.needs'))";
+  await click(MODAL, "close");
+  check("nothing pops up while nothing needs the user", await waitFor(`!${MODAL}`) && !(await evalJs(`!!${notice}`)));
+  const { session: asker } = await sb.api("/api/sessions", {
+    method: "POST",
+    body: JSON.stringify({
+      agent_plugin_id: "custom_command",
+      cwd: sb.cwd,
+      command: "/bin/bash",
+      args: ["-c", `'${DAEMON_BIN}' job run --ram 100M --ttl 1s --name unsure -- sleep 600; sleep 600`],
+      approve_custom: true,
+    }),
+  });
+  check("it pops up when a job needs the user", await waitFor(`/The job queue needs you[^]*Nobody said whether job \\d+ \\(unsure\\) is still needed/.test(${notice}?.innerText)`, 12000), await evalJs(`${notice}?.innerText`));
+  // It shows as working for a moment after its last output.
+  check("…and the job's session is blocked", await waitFor(`${row}?.querySelector('.job-chip').innerText.trim() + '|' + ${row}?.querySelector('.attn-badge')?.innerText.toLowerCase() === 'needs you|blocked'`, 15000), await evalJs(`${row}?.innerText`));
+  check("…and no other", (await evalJs("document.querySelectorAll('.job-chip.needs').length")) === 1);
+  await shot("3-notice");
+  const hide = (is) => evalJs(`Object.defineProperty(document, 'hidden', { configurable: true, get: () => ${is} }), document.dispatchEvent(new Event('visibilitychange')), 1`);
+  await hide(true);
+  check("the tab says so in the background", await waitFor("document.title === '🔴 1 thing needs you'"), await evalJs("document.title"));
+  await hide(false);
+  await S("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+  await sleep(300);
+  check("on a phone it is there too, within the width", await evalJs(`(() => { const r = ${notice}?.getBoundingClientRect(); return !!r && r.left >= 0 && r.right <= innerWidth && r.top >= 0; })()`));
+  await shot("3-notice-phone");
+  await S("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+  await click(notice, "Later");
+  check("Later puts it off", await waitFor(`!${notice}`));
+  await hide(true);
+  await sleep(1200);
+  check("…for the tab too", (await evalJs("document.title")) === "Agent Session Manager", await evalJs("document.title"));
+  await hide(false);
+  check("…and the session stays marked", await evalJs(`!!${row}`));
+  const again = String((await jobNamed("unsure")).num);
+  shell("keep", again, "--ttl", "2s");
+  check("an answer unmarks it", await waitFor(`!${row}`));
+  check("…and the next question pops up again", await waitFor(`/\\(unsure\\)/.test(${notice}?.innerText)`, 12000));
+  await click(notice, "Later");
+  const second = run("unsure-too", ["--ttl", "1s"], ["sleep", "600"]);
+  check("something new pops up, without what was put off", (await waitFor(`/unsure-too/.test(${notice}?.innerText)`, 12000)) && !(await evalJs(`/\\(unsure\\)/.test(${notice}.innerText)`)), await evalJs(`${notice}?.innerText`));
+  await click(notice, "Show");
+  check("Show opens the Jobs view, and the popup makes room", await waitFor(`!!${MODAL} && /unsure-too is still needed/.test(J.text()) && !${notice}`));
+  for (const name of ["unsure", "unsure-too"]) spawnSync(DAEMON_BIN, ["job", "cancel", String((await jobNamed(name)).num), "--now"], { env: sb.env({ ...RUNTIME, ASM_BIND: sb.base }) });
+  await second.done;
+  check("all of it is gone once it is settled", await waitFor(`!document.querySelector('.jobs-needs') && !document.querySelector('.jobs-btn.needs') && !document.querySelector('.job-chip.needs')`));
+  await sb.api(`/api/sessions/${asker.id}/stop?force=true`, { method: "POST" });
+
   // ---- what needs the user ----
   const forgotten = run("forgotten", ["--ttl", "1s"], ["sleep", "600"]);
   check("the button is marked when a job needs the user", await waitFor("document.querySelector('.jobs-btn').classList.contains('needs')", 12000));

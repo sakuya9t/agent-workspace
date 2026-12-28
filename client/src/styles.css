@@ -4691,6 +4691,48 @@ body.col-resizing iframe {
 .job-chip.paused {
   color: #e0af68;
 }
+.job-chip.needs {
+  color: #ff9e64;
+}
+/* What a job queue wants to know, over whatever is open but not over dialogs. */
+.job-notices {
+  position: fixed;
+  z-index: 9;
+  top: calc(env(safe-area-inset-top) + 50px);
+  right: calc(env(safe-area-inset-right) + 12px);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(380px, calc(100vw - 24px));
+}
+.job-notice {
+  padding: 10px 12px;
+  border: 1px solid #ff9e64;
+  border-radius: 8px;
+  background: var(--panel);
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.5);
+  font-size: 12.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.job-notice > * + * {
+  margin-top: 6px;
+}
+.job-notice-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+}
+.job-notice .jobs-actions {
+  justify-content: flex-end;
+}
+.job-notice-head svg {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  color: #ff9e64;
+}
 .jobs-modal {
   --jobs: #3987e5;
   --outside: #199e70;
