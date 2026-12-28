@@ -380,13 +380,23 @@ pick it up**.
   running guess into xterm's hidden textarea and replaces the previous guess in
   place (it selects the old text and fires a plain `insertText` over it, with
   no composition events). xterm forwards each `insertText`'s `data` as newly
-  typed text. `Terminal.tsx` now compares the textarea before and after an
+  typed text. `terminalTextInput.ts` now compares the textarea before and after an
   insertion. A plain append still goes through xterm; a replacement sends one
   DEL per replaced character past the common prefix, then the new tail. Run with
-  `?gesturelog=1`, the on-device overlay logs each replacement as `▸replace`.
+  `?gesturelog=1`, the on-device overlay logs each replacement as `▸text`.
   `scripts/dictation-input-test.mjs` reproduces WebKit's sequence in Chrome
   (setSelectionRange over the last guess + `Input.insertText`) and checks the
   frames and the line the shell received.
+- **Chinese phone keyboards lost punctuation, digits and spaces** (2026-12-28,
+  client-only): only composed characters and those picked from the candidate
+  bar reached the pty. The other keys come as a keydown with keyCode 229 and the
+  text about 10 ms later. xterm looks at its textarea once, before the text is
+  there, and then ignores it because a key is down (xtermjs/xterm.js#5835, open).
+  `terminalTextInput.ts` now keeps those keydowns from xterm and sends what
+  changed in the textarea, once; the dictation fix above moved there too. Run
+  with `?gesturelog=1`, the on-device overlay logs `▸keydown` and `▸text`.
+  `scripts/ime-key-test.mjs` plays back a real iOS device's event order, and those of
+  Android and macOS input methods. Not yet tried on a phone.
 - **A session left scrolled back opened in the middle** (2026-12-05, daemon +
   client): a claude session left scrolled back opened mid-history with no ↓
   pill. The pill appeared once you scrolled further up, but then went back only

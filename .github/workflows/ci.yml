@@ -80,6 +80,11 @@ jobs:
           CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}
         run: node scripts/scm-preview-test.mjs
 
+      - name: Test typing with a Chinese input method
+        env:
+          CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}
+        run: node scripts/ime-key-test.mjs
+
       - name: Test workspace forum
         env:
           CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}
