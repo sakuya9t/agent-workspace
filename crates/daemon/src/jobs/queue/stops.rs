@@ -273,6 +273,7 @@ pub(super) fn requeue(job: &mut Job, after: Option<After>, now: i64) {
     job.at_service = None;
     job.started_at = None;
     job.main_exited_at = None;
+    job.told = None;
     job.exit = None;
     job.ttl_due = None;
     job.review = None;

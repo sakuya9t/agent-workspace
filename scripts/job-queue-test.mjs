@@ -56,6 +56,26 @@ async function transparent() {
   const j = await show(num(r));
   check("the queue knows how it ended", j.state === "failed" && j.reason.includes("7"), j.reason);
 
+  // Stopped by its owner, not by `job cancel`.
+  const say = (more) => ["bash", "-c", `echo $$; ${more}`];
+  const told = run(["--name", "told"], say("exec sleep 300"));
+  const direct = run(["--name", "direct"], say("exec sleep 300"));
+  const caught = run(["--name", "caught"], say("trap 'kill $!; exit 3' TERM; sleep 300 & wait"));
+  const shot = run(["--name", "shot"], say("exec sleep 300"));
+  const pid = async (x) => Number(await until(() => x.out.trim()));
+  await Promise.all([told, direct, caught, shot].map(pid));
+  await sleep(300); // for the trap
+  told.child.kill("SIGTERM");
+  caught.child.kill("SIGTERM");
+  process.kill(await pid(direct), "SIGTERM");
+  process.kill(await pid(shot), "SIGKILL");
+  const codes = (await Promise.all([told, direct, caught, shot].map((x) => x.done))).map((x) => x.code);
+  check("a signal still gives the command's own exit code", codes.join() === "143,143,3,137", codes.join());
+  const ends = await Promise.all([told, direct, caught, shot].map((x) => show(num(x))));
+  check("a job told to stop by a signal is cancelled", ends.slice(0, 3).every((e) => e.state === "cancelled" && e.reason.includes("told to stop by SIGTERM")), JSON.stringify(ends.map((e) => [e.state, e.reason])));
+  check("…its last line says so", told.err.includes("cancelled after") && caught.err.includes("exited with 3"), told.err + caught.err);
+  check("one that was killed outright has failed", ends[3].state === "failed" && ends[3].reason.includes("signal 9"), ends[3].reason);
+
   const max = await run([], ["bash", "-c", "cat /sys/fs/cgroup$(sed -n s/^0:://p /proc/self/cgroup)/memory.max; test -z $ASM_JOB_GRANT"]).done;
   check("it has a hard ceiling: 100M and the margin", Number(max.out) === 612 * 2 ** 20 && max.code === 0, max.out.trim());
 }

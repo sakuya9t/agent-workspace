@@ -654,9 +654,10 @@ fn follow_through(
         child_pid.store(0, Ordering::SeqCst);
         started.set(true);
         let (exit, code) = how(status);
+        let told_to_end = Some(SIGNAL.load(Ordering::SeqCst)).filter(|n| *n != 0);
         let told = Instant::now();
         let tell = client.patiently(
-            |c| c.post(&format!("/{num}/exited"), json!({ "exit": exit, "attempt": attempt })),
+            |c| c.post(&format!("/{num}/exited"), json!({ "exit": exit, "attempt": attempt, "told": told_to_end })),
             // The command is over. Its exit code is owed to the caller soon.
             || told.elapsed() > Duration::from_secs(20),
         );

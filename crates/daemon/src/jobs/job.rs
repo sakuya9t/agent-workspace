@@ -365,6 +365,9 @@ pub struct Job {
     pub main_exited_at: Option<i64>,
     #[serde(default)]
     pub exit: Option<Exit>,
+    /// The signal that told its `job run`, and so the command, to end.
+    #[serde(default)]
+    pub told: Option<i32>,
     #[serde(default)]
     pub ended_at: Option<i64>,
     /// Why it ended as it did, when the state alone doesn't say.
@@ -565,6 +568,7 @@ pub(super) fn sample(num: i64, ram: u64) -> Job {
         manager: None,
         started_at: None,
         main_exited_at: None,
+        told: None,
         exit: None,
         ended_at: None,
         reason: None,

@@ -663,6 +663,7 @@ impl JobQueue {
                 manager: None,
                 started_at: None,
                 main_exited_at: None,
+                told: None,
                 exit: None,
                 ended_at: None,
                 reason: None,
@@ -959,8 +960,9 @@ impl JobQueue {
     /// `job run` says how the command ended, or that it never started, and at
     /// which start. The queue may have seen the end first and be starting the
     /// job again by now: that this one is over says nothing about the next.
-    /// A `job run` from before starts were told apart names none.
-    pub fn exited(&self, caller: &Caller, num: i64, attempt: Option<u32>, exit: Exit) -> Answer<()> {
+    /// A `job run` from before starts were told apart names none. `told` is the
+    /// signal by which `job run` itself was told to end.
+    pub fn exited(&self, caller: &Caller, num: i64, attempt: Option<u32>, exit: Exit, told: Option<i32>) -> Answer<()> {
         let up = self.host()?.manager().up;
         self.change(|o, _| {
             let Ok(job) = o.own_mut(caller, num) else {
@@ -974,6 +976,7 @@ impl JobQueue {
             match job.state {
                 State::Running => {
                     job.exit.get_or_insert(exit);
+                    job.told = job.told.or(told);
                     job.main_exited_at.get_or_insert(self.now());
                 }
                 State::Granted if up => {
@@ -2584,15 +2587,35 @@ fn finish(
         end(job, State::Killed, Some(why), now);
         return Ending::Over;
     }
-    let why = match job.exit {
-        Some(Exit::Code(c)) => format!("its command exited with {c}"),
-        Some(Exit::Signal(s)) => format!("its command was killed by signal {s}"),
+    // Whoever sent that wanted it to end, as with `job cancel`.
+    let asked = job.told.and_then(asks_to_end).or(match job.exit {
+        Some(Exit::Signal(s)) => asks_to_end(s),
+        _ => None,
+    });
+    let why = match (asked, job.exit) {
+        (Some(name), Some(Exit::Code(c))) => {
+            format!("it was told to stop by {name}, not by the queue, and exited with {c}")
+        }
+        (Some(name), _) => format!("it was told to stop by {name}, not by the queue"),
+        (None, Some(Exit::Code(c))) => format!("its command exited with {c}"),
+        (None, Some(Exit::Signal(s))) => format!("its command was killed by signal {s}"),
         // Never `done` on a guess.
-        None => "its `job run` was gone, so how the command ended isn't known".to_string(),
+        (None, None) => "its `job run` was gone, so how the command ended isn't known".to_string(),
     };
     let why = shared::verdict(job).map_or(why.clone(), |how| format!("{why}, and {how}"));
-    end(job, State::Failed, Some(why), now);
+    end(job, if asked.is_some() { State::Cancelled } else { State::Failed }, Some(why), now);
     Ending::Over
+}
+
+/// The signals that ask a program to end. `SIGKILL` isn't one: the kernel sends
+/// it too, and what a crash sends says nothing of anybody's wish.
+fn asks_to_end(signal: i32) -> Option<&'static str> {
+    match signal {
+        1 => Some("SIGHUP"),
+        2 => Some("SIGINT"),
+        15 => Some("SIGTERM"),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

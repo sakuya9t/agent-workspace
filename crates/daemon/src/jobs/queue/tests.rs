@@ -369,7 +369,7 @@ fn a_job_runs_and_what_it_held_is_free_for_the_next() {
     assert_eq!(r.state(next), "queued", "a new job queues again");
     assert!(r.q.show(next).unwrap()["waits"]["text"].as_str().unwrap().contains("running: job 1"));
 
-    r.q.exited(&a, n, None, Exit::Code(0)).unwrap();
+    r.q.exited(&a, n, None, Exit::Code(0), None).unwrap();
     r.gone(pid);
     r.host.0.lock().free = 60 * GB;
     r.pass(1000);
@@ -491,7 +491,7 @@ fn what_a_command_leaves_behind_is_reviewed_and_keeps_its_reservation() {
     let a = session("a");
     let (n, cgroup, pid) = r.running(&a, ask(20));
     let left = r.pid(&cgroup);
-    r.q.exited(&a, n, None, Exit::Code(3)).unwrap();
+    r.q.exited(&a, n, None, Exit::Code(3), None).unwrap();
     r.gone(pid);
     r.pass(1000);
     assert!(r.q.to_type().is_empty(), "processes may take a moment to go");
@@ -540,7 +540,7 @@ fn a_job_that_ends_says_how_many_cpus_it_kept_busy() {
         (n, pid)
     };
     let finish = |r: &Rig, n, pid| {
-        r.q.exited(&a, n, None, Exit::Code(0)).unwrap();
+        r.q.exited(&a, n, None, Exit::Code(0), None).unwrap();
         r.gone(pid);
         r.pass(1000);
         r.q.show(n).unwrap()
@@ -571,7 +571,7 @@ fn a_detached_job_is_not_asked_about_its_command_leaving() {
     j.detach = true;
     let (n, cgroup, pid) = r.running(&a, j);
     r.pid(&cgroup);
-    r.q.exited(&a, n, None, Exit::Code(0)).unwrap();
+    r.q.exited(&a, n, None, Exit::Code(0), None).unwrap();
     r.gone(pid);
     r.pass(MIN);
     assert!(r.q.to_type().is_empty());
@@ -650,7 +650,7 @@ fn no_job_leaves_a_failed_scope_behind() {
     // A child of each was killed for want of memory; the job itself went on.
     r.host.0.lock().oom = true;
     let (done, _, pid) = r.running(&a, ask(1));
-    r.q.exited(&a, done, None, Exit::Code(0)).unwrap();
+    r.q.exited(&a, done, None, Exit::Code(0), None).unwrap();
     r.gone(pid);
     let (stopped, _, _) = r.running(&a, ask(1));
     r.cancel(&a, stopped, true);
@@ -715,7 +715,7 @@ fn jobs_that_died_with_the_systemd_manager_are_lost_and_never_done() {
             m.procs.remove(pid);
         }
     }
-    r.q.exited(&a, jobs[0].0, None, Exit::Signal(9)).unwrap();
+    r.q.exited(&a, jobs[0].0, None, Exit::Signal(9), None).unwrap();
     r.pass(1000);
     assert_eq!(r.state(jobs[0].0), "running", "not settled on a guess");
     // The daemon was restarted in between, too.
@@ -749,7 +749,7 @@ fn a_new_start_of_the_manager_gives_the_loss_away_too() {
     let a = session("a");
     let (n, _, pid) = r.running(&a, ask(1));
     let (ok, _, pid_ok) = r.running(&a, ask(1));
-    r.q.exited(&a, ok, None, Exit::Code(0)).unwrap();
+    r.q.exited(&a, ok, None, Exit::Code(0), None).unwrap();
     r.gone(pid);
     r.gone(pid_ok);
     r.host.0.lock().manager.id = "m2".into();
@@ -768,7 +768,7 @@ fn a_job_past_its_ceiling_is_killed_and_told_what_to_ask_for() {
     r.host.0.lock().held.insert(cgroup, GB);
     r.pass(1000);
     r.host.0.lock().oom = true;
-    r.q.exited(&a, n, None, Exit::Signal(9)).unwrap();
+    r.q.exited(&a, n, None, Exit::Signal(9), None).unwrap();
     r.gone(pid);
     r.pass(1000);
     r.pass(3000);
@@ -794,18 +794,46 @@ fn how_a_job_ended_is_never_guessed_to_be_success() {
 }
 
 #[test]
+fn a_job_told_to_end_from_outside_was_cancelled_and_did_not_fail() {
+    let r = Rig::new();
+    let a = session("a");
+    for (exit, told, state, reason) in [
+        // The command alone, by `kill`.
+        (Exit::Signal(15), None, "cancelled", "it was told to stop by SIGTERM, not by the queue"),
+        // Its `job run`, which passed it on: Ctrl-C, or an agent's tool that
+        // stops what it runs. A command may catch that and exit by itself.
+        (Exit::Signal(2), Some(2), "cancelled", "it was told to stop by SIGINT, not by the queue"),
+        (Exit::Code(1), Some(15), "cancelled", "it was told to stop by SIGTERM, not by the queue, and exited with 1"),
+        (Exit::Code(0), Some(15), "done", ""),
+        // Nobody asked for these.
+        (Exit::Signal(9), None, "failed", "its command was killed by signal 9"),
+        (Exit::Signal(11), None, "failed", "its command was killed by signal 11"),
+        (Exit::Code(143), None, "failed", "its command exited with 143"),
+    ] {
+        let (n, _, pid) = r.running(&a, ask(1));
+        r.q.exited(&a, n, None, exit, told).unwrap();
+        r.gone(pid);
+        r.pass(1000);
+        r.pass(3000);
+        let v = r.q.show(n).unwrap();
+        assert_eq!((r.state(n).as_str(), v["reason"].as_str().unwrap_or("")), (state, reason));
+    }
+    assert!(r.typed_texts().is_empty(), "it was somebody's wish");
+}
+
+#[test]
 fn a_scope_that_could_not_be_made_fails_the_job_or_puts_it_back() {
     let r = Rig::new();
     let a = session("a");
     let n = r.submit(&a, ask(1));
     r.q.tick();
     r.host.0.lock().manager.up = false;
-    r.q.exited(&a, n, None, Exit::Code(1)).unwrap();
+    r.q.exited(&a, n, None, Exit::Code(1), None).unwrap();
     assert_eq!(r.state(n), "queued", "the manager is down: it keeps its place");
     r.host.0.lock().manager.up = true;
     r.pass(1000);
     assert_eq!(r.state(n), "starting");
-    r.q.exited(&a, n, None, Exit::Code(1)).unwrap();
+    r.q.exited(&a, n, None, Exit::Code(1), None).unwrap();
     assert_eq!(r.state(n), "failed");
 }
 
@@ -824,7 +852,7 @@ fn one_daemon_keeps_the_queue_and_the_next_takes_over_what_runs() {
     r.restart();
     assert_eq!(r.state(n), "running");
     assert_eq!(r.q.list().unwrap()["host"]["ram_owed"], 22 * GB);
-    r.q.exited(&a, n, None, Exit::Code(0)).unwrap();
+    r.q.exited(&a, n, None, Exit::Code(0), None).unwrap();
     r.gone(pid);
     r.pass(1000);
     assert_eq!(r.state(n), "done");
@@ -1085,7 +1113,7 @@ impl Rig {
     }
 
     fn ends(&self, who: &Caller, j: &Runs, code: i32) {
-        self.q.exited(who, j.n, None, Exit::Code(code)).unwrap();
+        self.q.exited(who, j.n, None, Exit::Code(code), None).unwrap();
         self.gone(j.pid);
     }
 
@@ -1497,12 +1525,12 @@ fn the_end_of_one_start_told_late_is_not_the_end_of_the_next() {
     r.pass(1000);
     r.pass(1000);
     assert_eq!((r.state(j.n).as_str(), r.view(j.n)["attempt"].as_i64()), ("starting", Some(2)));
-    r.q.exited(&a, j.n, Some(1), Exit::Code(0)).unwrap();
+    r.q.exited(&a, j.n, Some(1), Exit::Code(0), None).unwrap();
     assert_eq!(r.state(j.n), "starting");
     let (cgroup, token) = r.cgroup(&a, j.n);
     let pid = r.pid(&cgroup);
     r.q.redeem(&a, j.n, &token, pid).unwrap();
-    r.q.exited(&a, j.n, Some(2), Exit::Code(0)).unwrap();
+    r.q.exited(&a, j.n, Some(2), Exit::Code(0), None).unwrap();
     r.gone(pid);
     r.pass(1000);
     assert_eq!(r.state(j.n), "done");
@@ -1623,7 +1651,7 @@ fn a_job_lost_with_the_manager_runs_again_once_if_it_may() {
     let lose = |j: &Runs, id: &str| {
         r.gone(j.pid);
         r.host.0.lock().manager.id = id.into();
-        r.q.exited(&a, j.n, None, Exit::Signal(9)).unwrap();
+        r.q.exited(&a, j.n, None, Exit::Signal(9), None).unwrap();
         r.pass(1000);
         r.pass(3000);
     };

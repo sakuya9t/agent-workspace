@@ -72,7 +72,7 @@ every session's needs at once.
   | --- | --- |
   | `done` | the command exited with success |
   | `failed` | the command failed, or its work was lost |
-  | `cancelled` | its owner or the user ended it |
+  | `cancelled` | its owner or the user ended it, with `job cancel` or a signal |
   | `killed` | it passed its hard ceiling |
   | `stopped` | the daemon ended it to free memory for another job |
 
@@ -2107,6 +2107,13 @@ code is `crates/daemon/src/jobs/` and `client/src/components/JobsDialog.tsx`.
   was killed. Jobs are measured once a second, and one that took 100 MB for a
   moment was reported at 7 MB. A job killed at its ceiling counts as having
   reached it, whatever the last measurement said.
+- **A job told to stop by a signal is `cancelled`,** as one is that was still
+  waiting. Agents stop their work by stopping the tool call it runs in, or
+  with `kill`, and on the first day 16 of the 57 jobs listed as `failed` had
+  ended that way. It counts when `SIGTERM`, `SIGINT` or `SIGHUP` ended the
+  command, or reached its `job run` and the command then exited with an
+  error. The reason names the signal. `SIGKILL` isn't among them: the kernel
+  sends it too. A command that exits with 0 is `done` all the same.
 - **The daemon's log** has a line when a job is queued, starts, goes back in
   line, is up for review and ends. Never its command, which may hold a
   password.

@@ -318,6 +318,7 @@ async fn redeem(
 struct Exited {
     exit: Exit,
     attempt: Option<u32>,
+    told: Option<i32>,
 }
 
 async fn exited(
@@ -327,7 +328,7 @@ async fn exited(
     Json(body): Json<Exited>,
 ) -> Result<Json<Value>, AppError> {
     let jobs = state.jobs.clone();
-    off(move || jobs.exited(&who, num, body.attempt, body.exit)).await?;
+    off(move || jobs.exited(&who, num, body.attempt, body.exit, body.told)).await?;
     Ok(Json(json!({})))
 }
 
