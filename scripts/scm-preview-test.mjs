@@ -213,6 +213,10 @@ async function main() {
   await close();
   await openChange("plain.txt");
   check("plain text has none", (await tabs()) === "Diff,Whole file", await tabs());
+  const [, , width] = (await dialogSize()).split(",").map(Number);
+  const flush = await evalJs("(() => { const v = document.querySelector('.diff-view').getBoundingClientRect(), d = document.querySelector('.diff-modal').getBoundingClientRect(); return v.width > d.width - 4 && d.bottom - v.bottom < 4; })()");
+  check("a diff gets a wide dialog, and all of it", width === 900 && flush, `${width}px, ${flush ? "flush" : "padded"}`);
+  await shoot("diff");
   await close();
 }
 

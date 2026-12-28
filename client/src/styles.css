@@ -2420,8 +2420,8 @@ body.col-resizing iframe {
   white-space: nowrap;
 }
 
-/* diff viewer */
-.diff-modal {
+/* diff viewer. Two classes, to outrank .modal further down. */
+.modal.diff-modal {
   width: 900px;
   min-width: 360px;
   max-width: calc(100vw - 40px);
@@ -3988,8 +3988,9 @@ body.col-resizing iframe {
   }
   /* Diff sheet: full height, flush (keeps its own internal scroll — don't let
      the generic .modal padding/overflow above re-wrap it), no resize grip. */
-  .diff-modal {
+  .modal.diff-modal {
     width: 100vw;
+    max-width: none;
     height: 92dvh;
     max-height: 92dvh;
     resize: none;
