@@ -8,6 +8,7 @@ use anyhow::Result;
 use serde_json::Value;
 
 use super::admit::GpuNow;
+use super::docker::{Container, DockerCommand, Tell};
 
 /// The user's systemd manager, which every job's cgroup is under. When it
 /// dies, they all do (docs/job-queue.md → When the user's systemd manager dies).
@@ -87,6 +88,13 @@ pub trait Host: Send + Sync {
     fn unit(&self, name: &str) -> Result<Option<Unit>>;
     /// Returns once it has started again.
     fn restart_unit(&self, name: &str) -> Result<()>;
+    /// Those of these processes, or of all, that are `docker` commands.
+    fn docker_commands(&self, pids: Option<&[u32]>) -> Vec<DockerCommand>;
+    /// The id and the cgroup of every container of Docker's. Cheap.
+    fn containers_there(&self) -> Vec<(String, String)>;
+    /// The containers that run, as Docker describes them.
+    fn containers(&self) -> Result<Vec<Container>>;
+    fn tell_container(&self, id: &str, what: Tell) -> Result<()>;
     /// The status and the body of the answer.
     fn http(&self, method: &str, url: &str, body: Option<&Value>) -> Result<(u16, Vec<u8>)>;
 }
@@ -96,8 +104,9 @@ pub use linux::LinuxHost;
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::io::Read;
+    use std::io::{ErrorKind, Read, Write};
     use std::os::unix::fs::MetadataExt;
+    use std::os::unix::net::UnixStream;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
@@ -122,6 +131,9 @@ mod linux {
     const ANSWER: Duration = Duration::from_secs(4);
     /// Its queue lists whole workflows.
     const MOST_BODY: u64 = 64 << 20;
+    /// Only members of its group may ask it.
+    const DOCKER: &str = "/var/run/docker.sock";
+    const DOCKER_ANSWERS: Duration = Duration::from_secs(3);
 
     impl LinuxHost {
         /// Refused where the queue couldn't hold a job to its size.
@@ -312,6 +324,62 @@ mod linux {
             run("systemctl", &["--user", "restart", name], Duration::from_secs(120)).map(|_| ())
         }
 
+        fn docker_commands(&self, pids: Option<&[u32]>) -> Vec<DockerCommand> {
+            let read = |pid: u32| {
+                let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+                if !matches!(name.trim(), "docker" | "docker-compose") {
+                    return None;
+                }
+                let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+                let text = String::from_utf8_lossy(&raw);
+                let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).unwrap_or_default();
+                Some(DockerCommand {
+                    pid,
+                    args: text.trim_end_matches('\0').split('\0').map(str::to_owned).collect(),
+                    cwd: cwd.to_string_lossy().into_owned(),
+                    since_ms: crate::util::now_millis() - self.process(pid)?.age_ms,
+                })
+            };
+            match pids {
+                Some(pids) => pids.iter().filter_map(|&pid| read(pid)).collect(),
+                None => names_in("/proc").iter().filter_map(|n| read(n.parse().ok()?)).collect(),
+            }
+        }
+
+        fn containers_there(&self) -> Vec<(String, String)> {
+            // Where Docker puts them with systemd, and without.
+            let by_systemd = names_in(&format!("{CGROUPS}/system.slice")).into_iter().filter_map(|n| {
+                let id = n.strip_prefix("docker-")?.strip_suffix(".scope")?;
+                Some((id.to_owned(), format!("/system.slice/{n}")))
+            });
+            let by_itself = names_in(&format!("{CGROUPS}/docker")).into_iter().map(|n| (n.clone(), format!("/docker/{n}")));
+            by_systemd
+                .chain(by_itself)
+                .filter(|(id, _)| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+                .collect()
+        }
+
+        fn containers(&self) -> Result<Vec<Container>> {
+            match docker("GET", "/containers/json").context("asking Docker")? {
+                (200, body) => super::super::docker::parse(&body).context("reading Docker's list"),
+                (status, _) => bail!("Docker answered {status}"),
+            }
+        }
+
+        fn tell_container(&self, id: &str, what: Tell) -> Result<()> {
+            let act = match what {
+                Tell::End => "kill?signal=SIGTERM",
+                Tell::Kill => "kill?signal=SIGKILL",
+                Tell::Pause => "pause",
+                Tell::GoOn => "unpause",
+            };
+            match docker("POST", &format!("/containers/{id}/{act}"))? {
+                // It is gone, or as it was told to be.
+                (200..=299 | 304 | 404 | 409, _) => Ok(()),
+                (status, body) => bail!("Docker answered {status}: {}", String::from_utf8_lossy(&body).trim()),
+            }
+        }
+
         fn http(&self, method: &str, url: &str, body: Option<&Value>) -> Result<(u16, Vec<u8>)> {
             let req = self.web.request(method, url);
             let res = match body {
@@ -356,6 +424,29 @@ mod linux {
     fn any_dir(cgroup: &str) -> Option<PathBuf> {
         (cgroup.len() > 1 && cgroup.starts_with('/') && !cgroup.contains(".."))
             .then(|| PathBuf::from(format!("{CGROUPS}{cgroup}")))
+    }
+
+    fn names_in(dir: &str) -> Vec<String> {
+        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        entries.filter_map(|e| e.file_name().into_string().ok()).collect()
+    }
+
+    /// One request to Docker. In HTTP/1.0, so that the answer ends where the
+    /// connection does.
+    fn docker(method: &str, path: &str) -> std::io::Result<(u16, Vec<u8>)> {
+        let mut s = UnixStream::connect(DOCKER)?;
+        s.set_read_timeout(Some(DOCKER_ANSWERS))?;
+        s.set_write_timeout(Some(DOCKER_ANSWERS))?;
+        write!(s, "{method} {path} HTTP/1.0\r\nHost: docker\r\nContent-Length: 0\r\n\r\n")?;
+        let mut out = Vec::new();
+        s.take(MOST_BODY).read_to_end(&mut out)?;
+        parse_answer(&out).ok_or_else(|| ErrorKind::InvalidData.into())
+    }
+
+    fn parse_answer(out: &[u8]) -> Option<(u16, Vec<u8>)> {
+        let end = out.windows(4).position(|w| w == b"\r\n\r\n")?;
+        let status = std::str::from_utf8(&out[..end]).ok()?.split_whitespace().nth(1)?.parse().ok()?;
+        Some((status, out[end + 4..].to_vec()))
     }
 
     fn parse_unit(out: &str) -> Option<Unit> {
@@ -495,6 +586,11 @@ mod linux {
                 })
             );
             assert_eq!(parse_gpu_use("77, [N/A], GPU-1"), None);
+            assert_eq!(
+                parse_answer(b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n[]\n"),
+                Some((200, b"[]\n".to_vec()))
+            );
+            assert_eq!(parse_answer(b"HTTP/1.0 200 OK\r\n"), None);
             let u = parse_unit("ControlGroup=/a/x.service\nInvocationID=i1\nActiveState=active\n").unwrap();
             assert_eq!((u.cgroup.as_str(), u.run.as_str()), ("/a/x.service", "i1"));
             assert_eq!(parse_unit("ControlGroup=/a/x.service\nInvocationID=i1\nActiveState=activating\n"), None);

@@ -727,6 +727,7 @@ node scripts/worktree-test.mjs          # per-session git worktrees + cleanup gu
 node scripts/paste-test.mjs             # image paste into the session cwd
 node scripts/relay-test.mjs             # a NAT'd daemon driven through the relay
 node scripts/job-queue-test.mjs         # the job queue: real systemd scopes, waiting, reviews, a second daemon
+node scripts/job-docker-test.mjs        # the Docker containers jobs start (needs Docker and alpine:latest)
 node scripts/gateway-test.mjs           # an egress-less downstream through a gateway
 node scripts/termscroll-test.mjs        # attach scrollback / alt-screen
 node scripts/startup-config-test.mjs    # saved startup config through the real start/restart/stop scripts

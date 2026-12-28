@@ -281,7 +281,7 @@ exit code of its own. It never waits in the queue. The same check answers
   that detaches from the shell stays reserved for as long as it lives, and a
   CLI that is killed can't leave a reservation behind. A job sent to a
   service has a second condition, because its work isn't in its cgroup
-  ([Services](#services)).
+  ([Services](#services)). So has one with [containers](#containers).
 
 **Leaving the queue.** Ctrl-C or a dropped connection while `queued` cancels
 the job. `--max-wait <duration>` gives up after that long, with exit code 75.
@@ -292,6 +292,7 @@ nowhere else:
 | Variable | For |
 | --- | --- |
 | `ASM_JOB_ID`, `ASM_JOB_ATTEMPT` | which job this is, and which run of it |
+| `ASM_JOB_LABEL` | `docker run -d --label $ASM_JOB_LABEL`: the container is this job's ([Containers](#containers)) |
 | `ASM_JOB_STOP_FILE`, `ASM_JOB_SAVED_FILE` | being asked to stop, and confirming a checkpoint ([Stopping](#stopping-a-job-so-that-it-can-save)) |
 | `CUDA_VISIBLE_DEVICES` | the GPUs the job was given, by UUID |
 | `ASM_SERVICE_URL`, `ASM_SERVICE_CLIENT_ID` | a service job: where the service is, and the name its prompts carry |
@@ -308,6 +309,45 @@ recognises the case from the caller's cgroup, with `ASM_JOB_ID` as the hint.
 | Asks for more, or for something else | Refused at once, with the advice to reserve once at the outer boundary |
 
 The inner job has no TTL of its own. The outer job's counts for both.
+
+### Containers
+
+`docker run` only asks Docker's service for a container, which runs in a cgroup
+under `/system.slice`, outside the job's. On 2026-12-28 a job that reserved 24 GB
+had twelve of them holding 19 GB, and was measured at 0.2 GB. What it had
+reserved was still owed to it, and what its containers held was gone as well, so
+the same memory was missing twice and other jobs waited for it. So the queue
+looks for the containers of its jobs:
+
+| How it knows | Counted | Paused and stopped with the job |
+| --- | --- | --- |
+| The job runs `docker run --name x`, or `docker compose up` in the project's folder, and the container has that name or project | yes | yes |
+| The label from `$ASM_JOB_LABEL`, for `docker run -d` | yes | yes |
+| The job runs `docker run` without a name, and a container with that image and command appeared just after | yes, while that command runs | no: it could be another's |
+| `docker run -d` without the label | no: the command is gone before anyone can look | no |
+
+- **Counted** are memory, CPU time and GPU memory. A container that outgrows the
+  job's reservation is an [overrun](#when-a-job-grows-past-its-reservation) like
+  any: the job gets more, or is paused with its containers. There is no hard
+  ceiling for it, because its cgroup belongs to root. `docker run --memory` sets
+  one.
+- **The job isn't over while a container that is surely its own runs.** That is
+  what a `docker run` leaves that was killed outright. Like processes left behind
+  it is [reviewed](#what-starts-a-review), and nothing is stopped for it.
+- **A stop** goes to the `docker` command, which passes `SIGTERM` on. A container
+  without one gets it from the queue. When the time to save is over, the container
+  is killed with the job.
+- **Docker is asked only about containers that are new** while a job runs. Whether
+  there are new ones shows in the cgroup tree. If it doesn't answer, it is left
+  alone for 30 s.
+- **`job who`** names the job. For a container of no job it names the session
+  whose `docker run` started it, or else, as probable, the session whose folder is
+  mounted in it.
+
+Not covered: what `docker build` uses, Podman, a Docker whose containers aren't
+under `/system.slice` or `/docker` in the cgroup tree, and one that the daemon's
+user may not ask. Containers outside every job aren't in the
+[nudge](#unqueued-work-and-limits-per-session) either.
 
 ## When a job's TTL runs out
 
@@ -1173,7 +1213,7 @@ capability.
 | `run [--ram S] [--vram S] [--gpus N] [--gpu-device NAME] [--cpus N] [--gpu shared\|exclusive] [--service X] [--name N] [--why T] [--priority N] [--max-wait D] [--rerun] [--resumable] [--resume-with CMD] [--stop-by file\|signal] [--on-stop CMD] [--on-stop-ram S] [--stop-grace D] [--ttl D] [--detach] [--as-declared] [--guess] [--maintenance] [--for SESSION] -- <command>` | queue, run, and report on a job |
 | `help` | what the note leaves out: sizes, saving when asked to stop, services |
 | `list [--mine]` | running, paused and queued jobs: owner, declared, measured, and what each queued job waits for |
-| `who <pid>` | which job and session a process belongs to |
+| `who <pid>` | which job and session a process belongs to, also one in a container |
 | `prompt-id` | inside a service job: a new prompt id, recorded against the job before it is used |
 | `service [name]` | a service's state and who holds it |
 | `service restart <instance>` | restart a service when nobody's work is in it |
@@ -2263,6 +2303,13 @@ Tests: `scripts/job-overrun-test.mjs` (jobs that grow, stop, save and go on),
 
 Tests: `scripts/unqueued-work-test.mjs`, and the badge in
 `scripts/jobs-view-test.mjs`.
+
+**Containers** (`jobs/docker.rs` says whose they are, `jobs/queue/containers.rs`
+does the rest): as in [Containers](#containers). A job's record keeps its
+containers, so a daemon that takes over knows them. Pausing and stopping go
+through Docker's socket, and a job that is paused has its containers paused at
+the next look, a second later. Test: `scripts/job-docker-test.mjs`, with real
+containers.
 
 ## Open decisions
 

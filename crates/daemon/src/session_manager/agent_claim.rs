@@ -75,6 +75,23 @@ impl SessionManager {
         }
     }
 
+    /// The session that works in the folder that one of these is in. `None` if
+    /// more than one does.
+    pub fn session_by_folders(&self, folders: &[String]) -> Result<Option<Session>> {
+        let mut all = self.db.list_sessions()?;
+        all.retain(|s| {
+            let root = Path::new(&s.working_directory);
+            root.components().count() > 1 && folders.iter().any(|f| Path::new(f).starts_with(root))
+        });
+        let deepest = all.iter().map(|s| s.working_directory.len()).max();
+        all.retain(|s| Some(s.working_directory.len()) == deepest);
+        // Of those that share it, only one may still run.
+        if all.len() > 1 {
+            all.retain(|s| matches!(s.status, SessionStatus::Starting | SessionStatus::Running));
+        }
+        Ok(if all.len() == 1 { all.pop() } else { None })
+    }
+
     /// The root process of every live session, by pid. An in-process session
     /// knows its own; a holder's sessions are listed by the holder, asked only
     /// when some live session needs it.

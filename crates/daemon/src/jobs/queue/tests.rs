@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
+use super::super::docker::{Container, DockerCommand, Tell};
 use super::super::host::{ProcInfo, Unit};
 use super::*;
 
@@ -40,6 +41,12 @@ struct Machine {
     /// The ComfyUI at `c.service`, if it runs.
     comfy: Option<Comfy>,
     restarts: u32,
+    /// Docker's, in `/docker/<id>`.
+    containers: Vec<Container>,
+    commands: Vec<DockerCommand>,
+    told: Vec<(String, Tell)>,
+    docker_asked: u32,
+    docker_silent: bool,
 }
 
 #[derive(Default)]
@@ -144,6 +151,29 @@ impl Host for Fake {
         let mut m = self.0.lock();
         m.restarts += 1;
         m.comfy = Some(Comfy { run: format!("again{}", m.restarts), silent: true, ..Default::default() });
+        Ok(())
+    }
+    fn docker_commands(&self, pids: Option<&[u32]>) -> Vec<DockerCommand> {
+        let m = self.0.lock();
+        let there = m.commands.iter().filter(|c| m.procs.contains_key(&c.pid));
+        there.filter(|c| pids.is_none_or(|p| p.contains(&c.pid))).cloned().collect()
+    }
+    fn containers_there(&self) -> Vec<(String, String)> {
+        self.0.lock().containers.iter().map(|c| (c.id.clone(), format!("/docker/{}", c.id))).collect()
+    }
+    fn containers(&self) -> Result<Vec<Container>> {
+        let mut m = self.0.lock();
+        m.docker_asked += 1;
+        anyhow::ensure!(!m.docker_silent, "timed out");
+        Ok(m.containers.clone())
+    }
+    fn tell_container(&self, id: &str, what: Tell) -> Result<()> {
+        let mut m = self.0.lock();
+        m.told.push((id.into(), what));
+        if what == Tell::Kill {
+            m.containers.retain(|c| c.id != id);
+            m.procs.retain(|_, c| *c != format!("/docker/{id}"));
+        }
         Ok(())
     }
     fn http(&self, method: &str, url: &str, body: Option<&Value>) -> Result<(u16, Vec<u8>)> {
@@ -1076,12 +1106,12 @@ fn a_daemon_that_may_not_keep_the_queue_never_takes_it() {
 fn a_process_is_told_by_its_job_or_its_service() {
     let r = Rig::new();
     let (n, _, pid) = r.running(&session("a"), ask(1));
-    let (job, _) = r.q.who(pid).unwrap();
+    let (job, _, _) = r.q.who(pid).unwrap();
     assert_eq!(job.unwrap()["num"], n);
     let svc = r.pid("/user.slice/user@1000.service/app.slice/voice.service");
     assert_eq!(r.q.who(svc).unwrap().1.as_deref(), Some("voice.service"));
     let loose = r.pid("/user.slice/user@1000.service/init.scope");
-    let (job, unit) = r.q.who(loose).unwrap();
+    let (job, unit, _) = r.q.who(loose).unwrap();
     assert!(job.is_none() && unit.is_none());
 }
 
@@ -2146,4 +2176,273 @@ fn a_broken_jobs_toml_leaves_the_services_as_they_were() {
     r.look(1000);
     assert_eq!(r.q.list().unwrap()["services"], json!([]));
     assert!(r.waits(1).contains("isn't in jobs.toml any more"));
+}
+
+/// Has a job's `docker` command start a container that holds `gb`. Returns the
+/// command's pid and a process in the container.
+fn docker_run(r: &Rig, cgroup: &str, args: &str, id: &str, gb: u64) -> (u32, u32) {
+    let by = r.pid(cgroup);
+    let inside = r.pid(&format!("/docker/{id}"));
+    let mut m = r.host.0.lock();
+    m.commands.push(DockerCommand {
+        pid: by,
+        args: args.split(' ').map(str::to_owned).collect(),
+        cwd: "/".into(),
+        since_ms: clock(),
+    });
+    m.containers.push(Container {
+        id: id.into(),
+        name: id.into(),
+        image: "wine".into(),
+        command: "game".into(),
+        created_ms: clock() / 1000 * 1000,
+        ..Container::default()
+    });
+    m.held.insert(format!("/docker/{id}"), gb * GB);
+    (by, inside)
+}
+
+fn docker_gone(r: &Rig, id: &str) {
+    let mut m = r.host.0.lock();
+    m.containers.retain(|c| c.id != id);
+    m.procs.retain(|_, c| *c != format!("/docker/{id}"));
+}
+
+#[test]
+fn a_jobs_containers_count_as_its_own() {
+    let r = Rig::new();
+    let a = session("a");
+    let (n, cgroup, pid) = r.running(&a, ask(24));
+    r.host.0.lock().held.insert(cgroup.clone(), GB);
+    let (by, inside) = docker_run(&r, &cgroup, "docker run --rm --name box wine game", "box", 19);
+    r.host.0.lock().vram.insert(inside, 2 * GB);
+    r.pass(6000);
+    let v = r.q.show(n).unwrap();
+    assert_eq!((v["held_ram"].as_u64(), v["peak_ram"].as_u64()), (Some(20 * GB), Some(20 * GB)));
+    assert_eq!(v["held_vram"], 2 * GB);
+    assert_eq!(v["containers"], json!([{ "name": "box", "held": 19 * GB, "stopped_with_it": true }]));
+    assert!(!v["pids"].as_array().unwrap().contains(&json!(inside)), "those aren't the queue's to signal");
+    assert_eq!(r.q.who(inside).unwrap().0.unwrap()["num"], n);
+
+    // It ends as its command does, and the job goes on without it.
+    r.gone(by);
+    docker_gone(&r, "box");
+    r.pass(1000);
+    let v = r.q.show(n).unwrap();
+    assert_eq!((v["held_ram"].as_u64(), v["peak_ram"].as_u64()), (Some(GB), Some(20 * GB)));
+    assert_eq!(v["containers"], json!([]));
+    r.q.exited(&a, n, None, Exit::Code(0), None).unwrap();
+    r.gone(pid);
+    r.pass(1000);
+    assert_eq!(r.state(n), "done");
+    assert!(r.host.0.lock().told.is_empty());
+}
+
+#[test]
+fn work_in_a_container_is_the_jobs_work_also_once_it_is_over() {
+    let r = Rig::new();
+    let (n, cgroup, _) = r.running(&session("a"), ask(24));
+    let (by, _) = docker_run(&r, &cgroup, "docker run --name box wine", "box", 1);
+    for _ in 0..4 {
+        r.pass(5 * MIN);
+        r.work("/docker/box");
+    }
+    r.pass(1000);
+    assert!(r.q.show(n).unwrap()["review"].is_null(), "it isn't idle");
+    r.gone(by);
+    docker_gone(&r, "box");
+    r.pass(1000);
+    let job = r.q.read(|o| o.find(n)).unwrap();
+    assert_eq!(job.containers_cpu_us, 4 * 3_600_000_000);
+    assert_eq!(r.q.read(|o| Ok(o.live[&n].cpu_us)).unwrap(), 4 * 3_600_000_000);
+}
+
+#[test]
+fn docker_is_asked_only_about_containers_that_are_new() {
+    let r = Rig::new();
+    docker_run(&r, "/session", "docker run --name db mongo", "db", 1);
+    for _ in 0..3 {
+        r.pass(1000);
+    }
+    assert_eq!(r.host.0.lock().docker_asked, 0, "no job runs");
+    let (n, cgroup, _) = r.running(&session("a"), ask(1));
+    for _ in 0..20 {
+        r.pass(1000);
+    }
+    let asked = r.host.0.lock().docker_asked;
+    assert_eq!(asked, 1, "it was there before the job");
+    docker_run(&r, &cgroup, "docker run --name box wine", "box", 1);
+    for _ in 0..20 {
+        r.pass(1000);
+    }
+    assert_eq!(r.host.0.lock().docker_asked, asked + 1);
+    assert_eq!(r.q.show(n).unwrap()["containers"][0]["name"], "box");
+
+    // One that is nobody's is asked about for some seconds, not at every look.
+    docker_run(&r, "/session", "docker run --name other wine", "other", 1);
+    for _ in 0..100 {
+        r.pass(100);
+    }
+    let more = r.host.0.lock().docker_asked - asked - 1;
+    assert!((4..=7).contains(&more), "{more}");
+    let asked = asked + 1 + more - 1;
+
+    // One that doesn't answer holds everything up for as long as it is waited
+    // for.
+    r.host.0.lock().docker_silent = true;
+    docker_run(&r, &cgroup, "docker run --name late wine", "late", 1);
+    for _ in 0..29 {
+        r.pass(1000);
+    }
+    assert_eq!(r.host.0.lock().docker_asked, asked + 2);
+    r.host.0.lock().docker_silent = false;
+    r.pass(2000);
+    assert_eq!(r.q.show(n).unwrap()["containers"][1]["name"], "late");
+}
+
+#[test]
+fn a_named_container_that_outlives_its_command_keeps_the_job_and_is_stopped_with_it() {
+    let mut r = Rig::new();
+    let a = session("a");
+    let (n, cgroup, pid) = r.running(&a, ask(24));
+    let (by, _) = docker_run(&r, &cgroup, "docker run --name box wine", "box", 19);
+    r.pass(1000);
+    // As a script does that kills its `docker run` for taking too long.
+    r.gone(by);
+    r.gone(pid);
+    r.q.exited(&a, n, None, Exit::Code(1), None).unwrap();
+    r.pass(1000);
+    r.restart();
+    r.pass(6000);
+    assert_eq!(r.state(n), "running");
+    let texts = r.typed_texts();
+    assert!(texts[0].contains("containers it started are still there") && texts[0].contains("in Docker: box (19 GB)"), "{}", texts[0]);
+    assert!(r.host.0.lock().told.is_empty(), "nothing is stopped for it");
+
+    r.cancel(&a, n, false);
+    assert_eq!(r.host.0.lock().told, [("box".to_string(), Tell::End)]);
+    r.pass(11_000);
+    assert_eq!(r.host.0.lock().told.last().unwrap().1, Tell::Kill);
+    r.pass(1000);
+    assert_eq!(r.state(n), "failed");
+}
+
+#[test]
+fn a_stop_leaves_it_to_a_running_docker_command_to_pass_on() {
+    let r = Rig::new();
+    let a = session("a");
+    let (n, cgroup, pid) = r.running(&a, ask(24));
+    let (by, _) = docker_run(&r, &cgroup, "docker run --name box wine", "box", 19);
+    r.pass(1000);
+    r.cancel(&a, n, false);
+    r.gone(pid);
+    r.pass(1000);
+    assert_eq!(r.host.0.lock().terminated, [pid, by]);
+    assert!(r.host.0.lock().told.is_empty(), "a second signal means more to some programs");
+    r.pass(11_000);
+    assert_eq!(r.host.0.lock().told, [("box".to_string(), Tell::Kill)]);
+    r.pass(1000);
+    assert_eq!(r.state(n), "cancelled");
+}
+
+#[test]
+fn one_that_only_looks_like_a_jobs_is_counted_and_never_touched() {
+    let r = Rig::new();
+    let a = session("a");
+    let (n, cgroup, pid) = r.running(&a, ask(24));
+    let (by, _) = docker_run(&r, &cgroup, "docker run wine game", "one", 5);
+    // Another of the same, which nobody's command here stands for.
+    let (other, _) = docker_run(&r, "/elsewhere", "docker run wine game", "two", 7);
+    r.gone(other);
+    r.pass(1000);
+    let v = r.q.show(n).unwrap();
+    assert_eq!(v["containers"].as_array().unwrap().len(), 1, "one command, one container: {v}");
+    assert_eq!(v["containers"][0]["stopped_with_it"], false);
+    r.cancel(&a, n, true);
+    assert_eq!(r.host.0.lock().killed, [cgroup]);
+    r.gone(by);
+    r.gone(pid);
+    r.pass(1000);
+    assert_eq!(r.state(n), "cancelled", "it doesn't wait for a container it may not have");
+    assert!(r.host.0.lock().told.is_empty());
+}
+
+#[test]
+fn a_label_names_the_job_of_a_container_left_in_the_background() {
+    let r = Rig::new();
+    let a = session("a");
+    let n = r.submit(&a, Request { detach: true, ..ask(24) });
+    r.q.tick();
+    let (cgroup, token) = r.cgroup(&a, n);
+    let pid = r.pid(&cgroup);
+    let env = r.q.redeem(&a, n, &token, pid).unwrap()["env"].clone();
+    let label = env.as_array().unwrap().iter().find(|e| e[0] == "ASM_JOB_LABEL").unwrap()[1].clone();
+    let (key, value) = label.as_str().unwrap().split_once('=').unwrap();
+
+    let (by, _) = docker_run(&r, &cgroup, "docker run -d wine", "db", 4);
+    r.host.0.lock().containers[0].labels.insert(key.into(), value.into());
+    docker_run(&r, &cgroup, "docker run -d --name loose wine", "loose", 4);
+    r.gone(by);
+    r.gone(pid);
+    r.q.exited(&a, n, None, Exit::Code(0), None).unwrap();
+    for _ in 0..10 {
+        r.pass(1000);
+    }
+    let v = r.q.show(n).unwrap();
+    assert_eq!(v["containers"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!((v["state"].as_str(), v["review"].is_null()), (Some("running"), true), "it was meant to stay");
+    docker_gone(&r, "db");
+    let left = r.host.0.lock().procs.iter().find(|(_, c)| **c == cgroup).map(|(p, _)| *p).unwrap();
+    r.gone(left);
+    r.pass(1000);
+    assert_eq!(r.state(n), "done");
+}
+
+#[test]
+fn a_job_that_is_paused_has_its_containers_paused() {
+    let r = Rig::new();
+    let (n, cgroup, _) = r.running(&session("a"), ask(10));
+    docker_run(&r, &cgroup, "docker run --name box wine", "box", 5);
+    r.pass(1000);
+    r.q.pause(&user(), n, true).unwrap();
+    r.pass(1000);
+    r.pass(1000);
+    assert_eq!(r.host.0.lock().told, [("box".to_string(), Tell::Pause)]);
+    r.q.pause(&user(), n, false).unwrap();
+    r.pass(1000);
+    assert_eq!(r.host.0.lock().told.last(), Some(&("box".to_string(), Tell::GoOn)));
+
+    // A paused one would get no signal.
+    r.q.pause(&user(), n, true).unwrap();
+    r.pass(1000);
+    r.cancel(&session("a"), n, false);
+    assert_eq!(r.host.0.lock().told.last(), Some(&("box".to_string(), Tell::GoOn)));
+}
+
+#[test]
+fn containers_that_outgrow_a_job_are_an_overrun_like_any() {
+    let r = Rig::new();
+    let (n, cgroup, _) = r.running(&session("a"), ask(10));
+    docker_run(&r, &cgroup, "docker run --name box wine", "box", 12);
+    r.host.0.lock().free = 40 * GB;
+    r.pass(1000);
+    assert!(r.q.show(n).unwrap()["ram"].as_u64().unwrap() > 12 * GB, "there is room");
+    r.host.0.lock().held.insert("/docker/box".into(), 30 * GB);
+    r.host.0.lock().free = GB;
+    r.pass(1000);
+    assert!(r.q.show(n).unwrap()["paused"].is_object());
+    r.pass(1000);
+    assert_eq!(r.host.0.lock().told, [("box".to_string(), Tell::Pause)]);
+}
+
+#[test]
+fn of_a_container_without_a_job_there_is_what_docker_knows() {
+    let r = Rig::new();
+    let (by, inside) = docker_run(&r, "/session", "docker run --name db wine", "db", 1);
+    r.host.0.lock().containers[0].folders = vec!["/work/a".into()];
+    let (job, _, stray) = r.q.who(inside).unwrap();
+    assert!(job.is_none());
+    assert_eq!(stray, Some(Stray { name: "db".into(), by: Some(by), folders: vec!["/work/a".into()] }));
+    r.host.0.lock().docker_silent = true;
+    assert_eq!(r.q.who(inside).unwrap().2, None);
 }

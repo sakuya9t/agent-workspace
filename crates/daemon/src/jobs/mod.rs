@@ -6,6 +6,7 @@
 //! while there isn't.
 //!
 //! - [`admit`]: which job starts next. Pure.
+//! - [`docker`]: which containers of Docker's are a job's. Pure.
 //! - [`host`]: reading the machine, behind a trait.
 //! - [`journal`]: the records, one file for the host.
 //! - [`papers`]: the files by which a job is asked to save, and says it has.
@@ -17,6 +18,7 @@
 mod admit;
 pub mod cli;
 pub mod forward;
+mod docker;
 mod host;
 mod job;
 mod journal;
@@ -30,7 +32,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub use job::{Exit, Request};
-pub use queue::{Caller, JobError, JobQueue, Paths, Submitted, What};
+pub use queue::{Caller, JobError, JobQueue, Paths, Stray, Submitted, What};
 pub use units::size;
 
 use crate::config::Config;

@@ -422,6 +422,12 @@ pub struct Job {
     pub outgrew: bool,
 
     #[serde(default)]
+    pub containers: Vec<JobContainer>,
+    /// CPU time of its containers that are gone.
+    #[serde(default)]
+    pub containers_cpu_us: u64,
+
+    #[serde(default)]
     pub peak_ram: u64,
     #[serde(default)]
     pub peak_vram: u64,
@@ -431,6 +437,21 @@ pub struct Job {
     /// What the CLI prints, in order.
     #[serde(default)]
     pub notices: Vec<String>,
+}
+
+/// A Docker container that a job started.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobContainer {
+    pub id: String,
+    pub name: String,
+    pub cgroup: String,
+    /// The `docker` command that started it, or 0 if its label says whose it is.
+    pub by: u32,
+    /// Its name or its label says it is the job's, so it is stopped with it.
+    pub sure: bool,
+    /// The queue paused it.
+    #[serde(default)]
+    pub paused: bool,
 }
 
 impl Job {
@@ -590,6 +611,8 @@ pub(super) fn sample(num: i64, ram: u64) -> Job {
         lost_before: false,
         gave_way_unsaved: false,
         outgrew: false,
+        containers: Vec::new(),
+        containers_cpu_us: 0,
         peak_ram: 0,
         peak_vram: 0,
         cpu: None,

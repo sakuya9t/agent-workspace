@@ -16,6 +16,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import { join } from "node:path";
+import { spawnSync } from "node:child_process";
 import { createSandbox, checker, sleep, DAEMON_BIN } from "./lib/testenv.mjs";
 import { needSystemd, queueOf, standInAgents, until } from "./lib/jobs.mjs";
 
@@ -116,7 +117,11 @@ async function outgrown() {
     return j?.held_ram > 80 * 2 ** 20 ? j : null;
   });
   const cgroup = fs.readFileSync(`/proc/${held.pids[0]}/cgroup`, "utf8").trim().slice(3);
-  fs.writeFileSync(`/sys/fs/cgroup${cgroup}/memory.max`, String(20 * 2 ** 20));
+  // Without swap, or it is swapped out instead where there is some to spare. And
+  // not written from here: the kernel gives up on the kill when a signal reaches
+  // the writer, and each `job run` that ends sends this process one.
+  const at = `/sys/fs/cgroup${cgroup}`;
+  spawnSync("sh", ["-c", `echo 0 > ${at}/memory.swap.max; echo ${20 * 2 ** 20} > ${at}/memory.max`]);
   await r.done;
   const j = await show(num(r));
   check("a job past its ceiling is killed, alone", r.code === 137 && j.state === "killed", `${r.code} ${j.state}`);

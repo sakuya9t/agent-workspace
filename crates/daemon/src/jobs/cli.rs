@@ -113,6 +113,10 @@ under another name, renames it into place, creates the file named in
 $ASM_JOB_SAVED_FILE, and exits. Creating that file after every checkpoint is
 fine too. $ASM_JOB_ATTEMPT is above 1 when it was started before.
 
+Containers that a job starts with `docker run` count towards its --ram. Give each
+a --name: then it is also paused and stopped with the job. For `docker run -d` add
+--label $ASM_JOB_LABEL (and --detach to `job run`), or it isn't seen as the job's.
+
 Declare the peak, not the average. The last line of a job says what it really
 used: correct the figure where it is written down. Start `run` in the
 background if the wait could outlast a tool timeout. Reserve once, around the
@@ -667,7 +671,8 @@ fn follow_through(
         }
 
         // Its last words: the outcome, or that something was left behind.
-        let until = Instant::now() + Duration::from_secs(9);
+        let exited = Instant::now();
+        let until = exited + Duration::from_secs(9);
         let mut waits_for_service = false;
         loop {
             // Not held open: a Ctrl-C ends the wait for a service.
@@ -700,7 +705,9 @@ fn follow_through(
                 // It is to run again once what it left behind is gone.
                 Some("running") if job["stop"]["again"] == true => {}
                 Some("running") | Some("starting") => {
-                    if !job["review"].is_null() || job["stopping"] == true || Instant::now() >= until {
+                    // Mostly it is over with its command: then that is said.
+                    let stopping = job["stopping"] == true && exited.elapsed() >= Duration::from_secs(1);
+                    if !job["review"].is_null() || stopping || Instant::now() >= until {
                         return Ok(code);
                     }
                 }
@@ -1148,6 +1155,18 @@ fn job_text(j: &Value) -> String {
     if !pids.is_empty() {
         s += &format!("  processes: {}\n", pids.join(" "));
     }
+    let containers: Vec<String> = j["containers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| {
+            let not = if c["stopped_with_it"] == false { ", not stopped with it" } else { "" };
+            format!("{} ({}{not})", c["name"].as_str().unwrap_or(""), bytes(&c["held"]))
+        })
+        .collect();
+    if !containers.is_empty() {
+        s += &format!("  in Docker: {}\n", containers.join(", "));
+    }
     if let Some(text) = j["review"]["text"].as_str() {
         s += &format!("  review:    {text}\n");
     }
@@ -1291,6 +1310,14 @@ fn who(client: &Client, args: &[String]) -> Outcome {
     let v = client.get(&format!("/who?pid={pid}"))?;
     if v["job"].is_object() {
         return Ok(format!("{pid} is part of job {}, of {}.", title(&v["job"]), v["job"]["owner"].as_str().unwrap_or("")));
+    }
+    if let Some(name) = v["container"]["name"].as_str() {
+        let whose = match (v["session"].as_str(), v["probably"].as_str()) {
+            (Some(s), _) => format!("which {s} started outside the queue."),
+            (_, Some(s)) => format!("probably of {s}, outside the queue: it uses that session's folder."),
+            _ => "owner unknown. It may well be another session's, so leave it alone.".into(),
+        };
+        return Ok(format!("{pid} runs in the Docker container {name}, {whose}"));
     }
     if let Some(s) = v["session"].as_str() {
         return Ok(format!("{pid} was started by {s}, outside the queue."));

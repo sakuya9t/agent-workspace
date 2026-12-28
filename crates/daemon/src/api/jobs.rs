@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use super::{AgentSession, AppError, AppState};
 use crate::forum::Author;
 use crate::domain::Session;
-use crate::jobs::{forward, Caller, Exit, JobError, Request, Submitted, What};
+use crate::jobs::{forward, Caller, Exit, JobError, Request, Stray, Submitted, What};
 
 /// How long a request to follow a job is held while nothing changes.
 const HOLD: Duration = Duration::from_secs(20);
@@ -436,14 +436,23 @@ async fn who_is(
         }
         None => {
             let jobs = state.jobs.clone();
-            let (job, unit) = off(move || jobs.who(q.pid)).await?;
-            json!({ "job": job, "unit": unit, "session": null })
+            let (job, unit, container) = off(move || jobs.who(q.pid)).await?;
+            json!({ "job": job, "unit": unit, "container": container, "session": null })
         }
     };
     if v["job"].is_null() && v["session"].is_null() {
         let manager = state.manager.clone();
         let placed = v["unit"].is_string();
+        let stray: Option<Stray> = serde_json::from_value(v["container"].clone()).unwrap_or_default();
         let (session, probably) = off(move || {
+            if let Some(c) = stray {
+                // Its processes are Docker's: only who asked for it tells.
+                let by = c.by.map(|pid| manager.session_of_process(pid)).transpose()?.flatten();
+                return match by {
+                    Some(s) => Ok((Some(s), None)),
+                    None => Ok((None, manager.session_by_folders(&c.folders)?)),
+                };
+            }
             let session = manager.session_of_process(q.pid)?;
             let guess = session.is_none() && !placed;
             Ok((session, if guess { manager.session_by_environment(q.pid)? } else { None }))

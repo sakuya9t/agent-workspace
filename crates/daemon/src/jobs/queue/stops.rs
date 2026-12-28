@@ -123,8 +123,11 @@ pub(super) fn carry_on(
         if live.frozen || job.pause.is_some() {
             thaw(job, live, host, &cgroup, now);
         }
+        // One that is paused gets no signal.
+        containers::follow_pause(job, host, false);
         live.stop_ready = true;
     }
+    let to_end = !main_runs && job.stop.as_ref().is_some_and(|s| !s.asked || !s.swept);
     let by_signal = leftovers || !main_runs || job.request.asked_by() == StopBy::Signal;
     let Some(stop) = &mut job.stop else { return };
     if !stop.asked {
@@ -142,12 +145,18 @@ pub(super) fn carry_on(
         stop.deadline = stop.deadline.min(now + SWEEP_MS);
         host.terminate(&live.pids);
     }
+    let killed = now >= stop.deadline;
     if now >= stop.deadline && !stop.killed {
         stop.killed = true;
         host.kill_group(&cgroup);
         if job.request.on_stop.is_some() {
             host.kill_group(&helper_of(&cgroup));
         }
+    }
+    if killed {
+        containers::kill_containers(job, live, host, now);
+    } else if to_end {
+        containers::end_containers(job, live, host);
     }
 }
 
@@ -284,4 +293,6 @@ pub(super) fn requeue(job: &mut Job, after: Option<After>, now: i64) {
     job.paused_ms = 0;
     job.pause_told = None;
     job.ram_told = 0;
+    job.containers = Vec::new();
+    job.containers_cpu_us = 0;
 }

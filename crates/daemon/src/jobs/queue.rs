@@ -28,10 +28,12 @@ use super::papers::Papers;
 use super::services::{Fate, Maintenance};
 use super::settings::{OnStuck, Settings};
 use super::units::{duration, size};
+pub use containers::Stray;
 use room::{Starving, Stuck};
 use shared::Shared;
 use stops::{begin_stop, carry_on, helper_of, requeue, runs_again, thaw};
 
+mod containers;
 mod room;
 mod shared;
 mod stops;
@@ -165,6 +167,7 @@ struct Owned {
     manager: Manager,
     manager_at: i64,
     gpus_at: i64,
+    containers: containers::Known,
     /// The journal's copy, to write only what changed.
     saved: HashMap<i64, String>,
     /// What needed the user at the last look.
@@ -233,6 +236,11 @@ struct Live {
     /// The GPU it was last seen on.
     gpu: Option<String>,
     frozen: bool,
+    /// By id. What they hold is in `held`; their processes aren't in `pids`.
+    containers: HashMap<String, containers::Measured>,
+    containers_told_at: i64,
+    /// Without its containers.
+    own_cpu_us: u64,
     /// Its command, not only something it left behind.
     main_runs: bool,
     /// The room and the request of its stop are in place.
@@ -255,6 +263,7 @@ struct Look {
     groups: HashMap<i64, Option<Group>>,
     services: HashMap<String, Option<Group>>,
     cgroups: HashMap<i64, String>,
+    containers: containers::Found,
     memory: Option<(u64, u64)>,
     gpus: Option<(Vec<GpuUse>, Vec<admit::GpuNow>)>,
     manager: Option<Manager>,
@@ -409,7 +418,7 @@ impl JobQueue {
             }
             return;
         }
-        let Some((cgroups, services, wants_gpu, wants_manager)) = self.owned.lock().as_ref().and_then(|o| {
+        let Some((cgroups, services, (with_containers, known), wants_gpu, wants_manager)) = self.owned.lock().as_ref().and_then(|o| {
             let active = !o.jobs.is_empty() || !o.untaken.is_empty();
             if !active && !look_anyway {
                 return None;
@@ -430,6 +439,7 @@ impl JobQueue {
                     .iter()
                     .filter_map(|(name, s)| Some((name.clone(), s.unit.as_ref()?.cgroup.clone())))
                     .collect::<Vec<_>>(),
+                o.with_containers(),
                 look_anyway || ((gpu_jobs || running) && ((gpu_jobs && waiting) || now - o.gpus_at >= GPU_EVERY_MS)),
                 look_anyway || waiting || settling || now - o.manager_at >= MANAGER_EVERY_MS,
             ))
@@ -444,6 +454,7 @@ impl JobQueue {
             look.groups.insert(num, host.group(&cgroup));
             look.cgroups.insert(num, cgroup);
         }
+        look.containers = containers::find(host, with_containers, &look.groups, known, now);
         for (name, cgroup) in services {
             look.services.insert(name, host.group(&cgroup));
         }
@@ -555,6 +566,7 @@ impl JobQueue {
             manager: host.manager(),
             manager_at: 0,
             gpus_at: 0,
+            containers: containers::Known::default(),
             saved: HashMap::new(),
             needs: Vec::new(),
             untaken: Vec::new(),
@@ -685,6 +697,8 @@ impl JobQueue {
                 lost_before: false,
                 gave_way_unsaved: false,
                 outgrew: false,
+                containers: Vec::new(),
+                containers_cpu_us: 0,
                 peak_ram: 0,
                 peak_vram: 0,
                 cpu: None,
@@ -946,6 +960,7 @@ impl JobQueue {
             let mut env = vec![
                 json!(["ASM_JOB_ID", num.to_string()]),
                 json!(["ASM_JOB_ATTEMPT", attempt.to_string()]),
+                json!(["ASM_JOB_LABEL", format!("{}={unit}", super::docker::LABEL)]),
                 json!(["ASM_JOB_STOP_FILE", o.papers.stop_file(&unit)]),
                 json!(["ASM_JOB_SAVED_FILE", o.papers.saved_file(&unit)]),
             ];
@@ -1381,9 +1396,11 @@ impl JobQueue {
         })
     }
 
-    /// The job a process belongs to, and the systemd unit it runs in.
-    pub fn who(&self, pid: u32) -> Answer<(Option<Value>, Option<String>)> {
-        let cgroup = self.host()?.cgroup_of(pid).unwrap_or_default();
+    /// The job a process belongs to, the systemd unit it runs in, and the
+    /// container of no job.
+    pub fn who(&self, pid: u32) -> Answer<(Option<Value>, Option<String>, Option<Stray>)> {
+        let host = self.host()?;
+        let cgroup = host.cgroup_of(pid).unwrap_or_default();
         let unit = cgroup
             .split('/')
             .rev()
@@ -1392,10 +1409,14 @@ impl JobQueue {
         let job = self.read(|o| {
             Ok(o.jobs
                 .iter()
-                .find(|j| in_cgroup(&cgroup, j.cgroup.as_deref()))
+                .find(|j| {
+                    let boxes = j.containers.iter().map(|c| c.cgroup.as_str());
+                    boxes.chain(j.cgroup.as_deref()).any(|c| in_cgroup(&cgroup, Some(c)))
+                })
                 .map(|j| o.view(j, self.now())))
         })?;
-        Ok((job, unit))
+        let stray = if job.is_none() { containers::stray(host, &cgroup) } else { None };
+        Ok((job, unit, stray))
     }
 
     /// What should be typed into sessions of this daemon once they are idle.
@@ -1935,7 +1956,7 @@ impl Owned {
 
     /// Move every job on by one look. Returns whether what a job waits for
     /// changed.
-    fn step(&mut self, look: Look, host: &dyn Host, set: &Settings, now: i64) -> bool {
+    fn step(&mut self, mut look: Look, host: &dyn Host, set: &Settings, now: i64) -> bool {
         self.at = now;
         let used = look.gpus.map(|(used, gpus)| {
             self.now.gpus = gpus;
@@ -1955,6 +1976,9 @@ impl Owned {
         }
 
         self.shared.measure(&look.services, used.as_deref());
+        if let Some(known) = look.containers.known() {
+            self.containers = known;
+        }
 
         let waiting = self.jobs.iter().filter(|j| j.state == State::Queued).count();
         let cpus = self.now.cpu_budget(&set.limits);
@@ -1971,7 +1995,8 @@ impl Owned {
                     let with_manager = self.manager.up && job.manager.as_deref() == Some(&self.manager.id);
                     // Its own processes are gone, and its work isn't over.
                     let none = Group::default();
-                    let group = match look.groups.get(&job.num) {
+                    let seen = look.groups.remove(&job.num).map(|own| look.containers.add_to(job, live, own));
+                    let group = match &seen {
                         Some(None) if with_manager && {
                             job.main_exited_at.get_or_insert(now);
                             shared::holds_on(job, service, now)
@@ -2008,6 +2033,9 @@ impl Owned {
                                 if let Some(cgroup) = &job.cgroup {
                                     let _ = host.freeze(cgroup, job.pause.is_some());
                                 }
+                            }
+                            if job.stop.is_none() {
+                                containers::follow_pause(job, host, job.pause.is_some());
                             }
                             if let Some(&other) = yields.get(&job.num) {
                                 begin_stop(job, live.main_runs, StopWhy::GiveWay(other), true, lend, set, now);
@@ -2279,6 +2307,11 @@ impl Owned {
         let more = json!({
             "service": j.request.service,
             "maintenance": j.request.maintenance,
+            "containers": running.then(|| j.containers.iter().map(|c| json!({
+                "name": c.name,
+                "held": live.containers.get(&c.id).map(|m| m.held),
+                "stopped_with_it": c.sure,
+            })).collect::<Vec<_>>()),
             "prompts": j.at_service.as_ref().filter(|_| !j.request.maintenance).map(|a| json!({
                 "done": a.done,
                 "failed": a.count(|f| !f.open()),
@@ -2330,7 +2363,8 @@ fn cpu_use(job: &Job, live: &Live, budget: u32) -> Option<CpuUse> {
 fn measure(job: &mut Job, live: &mut Live, g: &Group, used: Option<&[GpuUse]>, now: i64) {
     live.held = g.held;
     live.frozen = g.frozen;
-    live.pids = g.pids.clone();
+    let elsewhere = |p: &u32| live.containers.values().any(|c| c.pids.contains(p));
+    live.pids = g.pids.iter().copied().filter(|p| !elsewhere(p)).collect();
     live.cpu_us = g.cpu_us;
     live.measured_at = now;
     live.oom |= g.oom_kills > 0;
@@ -2388,7 +2422,8 @@ fn watch_over(
         causes.push(Cause::Ttl);
     }
     let left = job.main_exited_at.is_some_and(|at| now - at >= LEFT_AFTER_MS);
-    if left && !job.request.detach && !job.left_asked && !live.pids.is_empty() {
+    let left = left && (!live.pids.is_empty() || !job.containers.is_empty());
+    if left && !job.request.detach && !job.left_asked {
         job.left_asked = true;
         causes.push(Cause::Left);
     }
@@ -2448,7 +2483,8 @@ fn review_text(
             Some(Exit::Signal(n)) => format!(", killed by signal {n}"),
             None => String::new(),
         };
-        format!("isn't over: its command has exited{how}, and processes it started are still there.")
+        let what = if live.pids.is_empty() { "containers" } else { "processes" };
+        format!("isn't over: its command has exited{how}, and {what} it started are still there.")
     } else if causes.contains(&Cause::Ttl) {
         format!("has run for its TTL of {}.", duration(job.ttl_ms))
     } else {
@@ -2473,7 +2509,7 @@ fn review_text(
             None => format!(" Its command has exited, and {service} doesn't answer."),
         };
     } else if job.main_exited_at.is_some() {
-        let left: Vec<String> = live
+        let mut left: Vec<String> = live
             .pids
             .iter()
             .filter_map(|&p| host.process(p))
@@ -2486,6 +2522,9 @@ fn review_text(
                 format!("{} `{cmd}` ({}, {})", p.pid, duration(p.age_ms), size(p.rss))
             })
             .collect();
+        if !job.containers.is_empty() {
+            left.push(format!("in Docker: {}", containers::listed(job, live)));
+        }
         s += &format!(" Left: {}.", left.join("; "));
     } else {
         let quiet = live.idle_since.map_or(0, |since| now - since);
