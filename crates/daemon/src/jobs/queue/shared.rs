@@ -162,15 +162,24 @@ impl JobQueue {
         })
     }
 
-    /// Start a service anew: for the maintenance job `num` that holds it, or
-    /// because the user says so. `anyway`: whatever it is working on.
-    pub fn restart_service(&self, caller: &Caller, name: &str, num: Option<i64>, anyway: bool) -> Answer<Value> {
+    /// Start a service, anew if it runs: for the maintenance job `num` that
+    /// holds it, or because the user says so. `anyway`: whatever it is working
+    /// on. `if_down`: leave it alone if it runs by now. Several may have seen it
+    /// down, and the second mustn't stop what the first has started.
+    pub fn restart_service(
+        &self,
+        caller: &Caller,
+        name: &str,
+        num: Option<i64>,
+        anyway: bool,
+        if_down: bool,
+    ) -> Answer<Value> {
         if num.is_none() {
             by_user(caller)?;
             self.look_at_services(true);
         }
         let host = self.host()?;
-        let unit = self.change(|o, _| {
+        let entry = self.change(|o, _| {
             if let Some(num) = num {
                 let job = o.own(caller, num)?;
                 let holds = job.state == State::Running && job.request.maintenance && job.stop.is_none();
@@ -181,14 +190,13 @@ impl JobQueue {
                 return Err(JobError::Conflict(taken.text));
             }
             let s = o.shared.known.get_mut(name).ok_or_else(|| unknown(name))?;
-            if s.unit.is_none() {
-                return Err(JobError::Conflict(format!("{name} isn't running, so there is nothing to restart")));
-            }
             s.restarting = true;
-            Ok(s.entry.unit.clone())
+            Ok(s.entry.clone())
         })?;
-        tracing::info!("restarting {name} ({unit}) for {}", caller.label);
-        let done = host.restart_unit(&unit);
+        let done = bring_up(host, &entry, if_down);
+        if let Ok(done) = done {
+            tracing::info!("{name} ({}) {done}, for {}", entry.unit, caller.label);
+        }
         // A look that began before mustn't bring the old one back.
         let _one = self.looking.lock();
         self.change(|o, _| {
@@ -199,8 +207,8 @@ impl JobQueue {
             }
             Ok(())
         })?;
-        done.map_err(|e| JobError::Failed(e.context(format!("restarting {name}"))))?;
-        Ok(json!({ "restarted": name }))
+        let done = done.map_err(|e| JobError::Failed(e.context(format!("starting {name}"))))?;
+        Ok(json!({ "service": name, "done": done }))
     }
 
     /// Have an idle service let go of the models it keeps.
@@ -237,6 +245,29 @@ impl JobQueue {
         let there = entry.queue(host).ok()?;
         (!there.is_empty()).then(|| format!("{name} was given other work just now"))
     }
+}
+
+/// Returns what was done.
+fn bring_up(host: &dyn Host, s: &Service, if_down: bool) -> anyhow::Result<&'static str> {
+    if host.unit(&s.unit)?.is_some() {
+        if if_down {
+            return Ok("runs already");
+        }
+        return host.restart_unit(&s.unit).map(|()| "was restarted");
+    }
+    let Some(command) = &s.start else {
+        host.restart_unit(&s.unit).with_context(|| {
+            format!("jobs.toml has no `start` that says how to start {}, and systemd can't by its name", s.unit)
+        })?;
+        return Ok("was started");
+    };
+    let ran = host.shell(command);
+    // The command may give up on waiting for a service that is on its way.
+    if host.unit(&s.unit)?.is_none() {
+        ran?;
+        anyhow::bail!("`{command}` is over, and {} still isn't running", s.unit);
+    }
+    Ok("was started")
 }
 
 fn unknown(name: &str) -> JobError {
@@ -674,7 +705,10 @@ impl Owned {
             };
         }
         match (&s.unit, &s.queue) {
-            (None, _) => no("down", false, format!("{name} isn't running ({}). Once it is, this goes on", s.entry.unit)),
+            (None, _) => no("down", false, format!(
+                "{name} isn't running ({}). Once it is, this goes on: `job service restart {name}` starts it",
+                s.entry.unit
+            )),
             (_, Err(e)) => no("silent", false, format!("{name} doesn't answer: {e}")),
             _ => None,
         }

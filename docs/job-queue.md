@@ -978,6 +978,17 @@ asm-daemon job service restart comfyui
   an agent can't.
 - **The restart is expected.** The service's invocation id changes during a
   maintenance job, and that isn't reported as a restart under a job.
+- **One that is down is started.** ComfyUI here is a transient unit, which
+  systemd forgets when it ends, so its name doesn't bring it back: after the
+  kernel killed it, nothing in the queue could. The instance's entry can say
+  how, as `start = "…/comfyctl.sh start"`. The daemon runs that command and then
+  looks for the unit, so a command that starts something else is an error.
+  Without `start` systemd is asked to start the unit by name.
+- **Several may see it down at once.** The one that comes second would stop what
+  the first has started, and a render in it. A restart asked for while the
+  service was down is therefore only a start: it does nothing if the service
+  runs by the time its turn comes. The queue never starts one unasked: what
+  killed it may still be there.
 - **The slot is held until the new instance answers.** The job isn't over
   when `systemctl` returns. The daemon waits until the service's idle probe
   answers again, and only then admits the next job.
@@ -1002,6 +1013,7 @@ environment variable of the daemon.
 kind = "comfyui"                     # how it is spoken to; the only kind so far
 unit = "comfyui-headless.service"    # its systemd user unit
 url = "http://127.0.0.1:8188"
+start = "…/comfyctl.sh start"        # for a unit that systemd can't start by name
 gpu = "GPU-…"                        # only on a host with several GPUs
 maintenance = "agents"               # or "user": taking it out of use waits for the user
 # unknown_release = "10m"            # give up a prompt that never turned up after this long
@@ -1216,7 +1228,7 @@ capability.
 | `who <pid>` | which job and session a process belongs to, also one in a container |
 | `prompt-id` | inside a service job: a new prompt id, recorded against the job before it is used |
 | `service [name]` | a service's state and who holds it |
-| `service restart <instance>` | restart a service when nobody's work is in it |
+| `service restart <instance>` | restart a service when nobody's work is in it, or start one that is down |
 | `show <id>` | one job in full |
 | `cancel [--requeue] [--now] <id>` | cancel a queued job, or stop a running one after asking it to save (own jobs only, for an agent) |
 | `keep [--ttl D] [--ram S] [--vram S] <id>` | answer a review: the job is still needed, for another TTL, and with a smaller reservation if one is given (own jobs only, for an agent) |

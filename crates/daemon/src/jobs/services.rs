@@ -8,6 +8,7 @@
 //! kind = "comfyui"
 //! unit = "comfyui-headless.service"   # of the user's systemd manager
 //! url = "http://127.0.0.1:8188"
+//! start = "/path/to/comfyctl.sh start" # when systemd can't start it by name
 //! ```
 
 use std::collections::BTreeMap;
@@ -29,6 +30,10 @@ pub struct Service {
     kind: Kind,
     pub unit: String,
     pub url: String,
+    /// The shell command that starts it. A transient unit is forgotten by
+    /// systemd when it ends, so its name alone doesn't bring it back.
+    #[serde(default)]
+    pub start: Option<String>,
     /// The GPU it uses, by UUID. Only a host with several needs it.
     #[serde(default)]
     pub gpu: Option<String>,
@@ -205,12 +210,12 @@ mod tests {
     fn services_are_read_and_mistakes_are_named() {
         let s = read(
             "[service.comfyui]\nkind = \"comfyui\"\nunit = \"c.service\"\nurl = \"http://127.0.0.1:8188/\"\n\
-             unknown_release = \"10m\"\n",
+             unknown_release = \"10m\"\nstart = \"ctl start\"\n",
         )
         .unwrap();
         let c = &s["comfyui"];
         assert_eq!((c.url.as_str(), c.unknown_release), ("http://127.0.0.1:8188", Some(600_000)));
-        assert_eq!(c.maintenance, Maintenance::Agents);
+        assert_eq!((c.maintenance, c.start.as_deref()), (Maintenance::Agents, Some("ctl start")));
         assert!(read("").unwrap().is_empty());
         for (text, says) in [
             ("[service.x]\nkind = \"comfyui\"\nunit = \"c\"\nurl = \"http://h\"", "unit"),

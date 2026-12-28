@@ -986,6 +986,8 @@
     "serviceHolds": "holds {{what}}",
     "freeService": "Free its memory",
     "freeServiceTitle": "Ask it to drop the models it keeps. The next work there loads them again",
+    "startService": "Start",
+    "startServiceTitle": "Jobs that wait for it go on once it answers",
     "restart": "Restart",
     "restartIdle": "Nothing uses it now. Work sent to it while it restarts fails.",
     "restartBusy": "It is at work: {{inside}}. A restart loses all of that.",

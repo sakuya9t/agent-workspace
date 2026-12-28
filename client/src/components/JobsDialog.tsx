@@ -515,7 +515,21 @@ function Service({ s, c }: { s: JobService; c: Ctx }) {
           </div>
         </div>
       )}
-      {c.panel?.num === s.name && (
+      {!s.up && !s.restarting && (
+        <div className="jobs-foot">
+          <div className="jobs-actions">
+            <button
+              className="btn tiny"
+              disabled={c.busy}
+              title={t("jobs.startServiceTitle")}
+              onClick={() => c.act(() => api.startJobService(c.target, s.name))}
+            >
+              {t("jobs.startService")}
+            </button>
+          </div>
+        </div>
+      )}
+      {s.up && c.panel?.num === s.name && (
         <div className="jobs-panel">
           <div>{busy ? t("jobs.restartBusy", { inside }) : t("jobs.restartIdle")}</div>
           <div className="jobs-actions">

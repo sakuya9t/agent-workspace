@@ -88,6 +88,8 @@ pub trait Host: Send + Sync {
     fn unit(&self, name: &str) -> Result<Option<Unit>>;
     /// Returns once it has started again.
     fn restart_unit(&self, name: &str) -> Result<()>;
+    /// Run a command of the user's to its end, for a minute or two at most.
+    fn shell(&self, command: &str) -> Result<()>;
     /// Those of these processes, or of all, that are `docker` commands.
     fn docker_commands(&self, pids: Option<&[u32]>) -> Vec<DockerCommand>;
     /// The id and the cgroup of every container of Docker's. Cheap.
@@ -108,7 +110,7 @@ mod linux {
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::net::UnixStream;
     use std::path::{Path, PathBuf};
-    use std::process::{Command, Stdio};
+    use std::process::{Child, Command, ExitStatus, Stdio};
     use std::time::{Duration, Instant};
 
     use anyhow::{anyhow, bail, Context, Result};
@@ -324,6 +326,24 @@ mod linux {
             run("systemctl", &["--user", "restart", name], Duration::from_secs(120)).map(|_| ())
         }
 
+        fn shell(&self, command: &str) -> Result<()> {
+            // Into a file: a program it leaves running may hold a pipe open.
+            let path = std::env::temp_dir().join(format!("asm-start-{}", uuid::Uuid::new_v4()));
+            let log = std::fs::File::create(&path)?;
+            let mut sh = Command::new("sh");
+            sh.args(["-c", command]).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
+            let done = sh.spawn().map_err(Into::into).and_then(|mut c| wait(&mut c, Duration::from_secs(120)));
+            let said = std::fs::read(&path).unwrap_or_default();
+            let _ = std::fs::remove_file(&path);
+            let status = done.with_context(|| format!("`{command}`"))?;
+            if !status.success() {
+                let said = String::from_utf8_lossy(&said);
+                let last = said.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("it said nothing");
+                bail!("`{command}` failed ({status}): {}", last.trim());
+            }
+            Ok(())
+        }
+
         fn docker_commands(&self, pids: Option<&[u32]>) -> Vec<DockerCommand> {
             let read = |pid: u32| {
                 let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
@@ -481,18 +501,7 @@ mod linux {
             .stderr(Stdio::null())
             .spawn()
             .with_context(|| format!("running {program}"))?;
-        let until = Instant::now() + limit;
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break status;
-            }
-            if Instant::now() >= until {
-                let _ = child.kill();
-                let _ = child.wait();
-                bail!("{program} didn't answer within {limit:?}");
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        };
+        let status = wait(&mut child, limit).with_context(|| program.to_string())?;
         let mut out = String::new();
         if let Some(mut pipe) = child.stdout.take() {
             pipe.read_to_string(&mut out)?;
@@ -501,6 +510,21 @@ mod linux {
             bail!("{program} {} failed ({status})", args.join(" "));
         }
         Ok(out)
+    }
+
+    fn wait(child: &mut Child, limit: Duration) -> Result<ExitStatus> {
+        let until = Instant::now() + limit;
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(status);
+            }
+            if Instant::now() >= until {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("no answer within {limit:?}");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// The number after `key` at the start of a line.

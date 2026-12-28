@@ -90,14 +90,17 @@ export async function fakeComfy(dir) {
   const unit = `asm-fake-comfy-${process.pid}.service`;
   const systemctl = (...args) => spawnSync("systemctl", ["--user", ...args], { encoding: "utf8" }).stdout.trim();
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(join(dir, "jobs.toml"), `[service.comfyui]\nkind = "comfyui"\nunit = "${unit}"\nurl = "${url}"\n`);
+  // As ComfyUI is started on the development host: a transient unit.
+  const start = ["systemd-run", "--user", "--collect", "--quiet", `--unit=${unit}`, "-p", "MemoryMax=900M", process.execPath, "--expose-gc", join(import.meta.dirname, "fake-comfy.mjs"), String(port)];
+  fs.writeFileSync(
+    join(dir, "jobs.toml"),
+    `[service.comfyui]\nkind = "comfyui"\nunit = "${unit}"\nurl = "${url}"\nstart = "${start.map((w) => `'${w}'`).join(" ")}"\n`,
+  );
   return {
     url,
     unit,
     systemctl,
-    // As ComfyUI is started on the development host: a transient unit.
-    start: () =>
-      spawnSync("systemd-run", ["--user", "--collect", "--quiet", `--unit=${unit}`, "-p", "MemoryMax=900M", process.execPath, "--expose-gc", join(import.meta.dirname, "fake-comfy.mjs"), String(port)]),
+    start: () => spawnSync(start[0], start.slice(1)),
     stop: () => systemctl("stop", unit),
     /** Tells one start of it from another. */
     run: () => systemctl("show", unit, "-p", "InvocationID", "--value"),

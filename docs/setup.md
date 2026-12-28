@@ -492,6 +492,7 @@ came of it. Optional:
 
 | Key | |
 | --- | --- |
+| `start` | the shell command that starts it. `job service restart` and the Start button use it when the service is down. A transient unit needs it, because systemd forgets one that ended; an installed unit is started by its name |
 | `gpu` | the UUID of the GPU it uses, on a host with several |
 | `maintenance` | `"user"`: a session's restart waits until you start it from the Jobs view. Default `"agents"` |
 | `unknown_release` | after this long, stop waiting for a prompt that was announced and never seen. Off by default: its job keeps what it reserved until someone cancels it |

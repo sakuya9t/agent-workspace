@@ -393,6 +393,9 @@ struct Restart {
     /// Whatever the service is working on.
     #[serde(default)]
     anyway: bool,
+    /// Only if it isn't running.
+    #[serde(default)]
+    if_down: bool,
 }
 
 async fn restart_service(
@@ -402,7 +405,7 @@ async fn restart_service(
     Json(body): Json<Restart>,
 ) -> Result<Json<Value>, AppError> {
     let jobs = state.jobs.clone();
-    Ok(Json(off(move || jobs.restart_service(&who, &name, body.job, body.anyway)).await?))
+    Ok(Json(off(move || jobs.restart_service(&who, &name, body.job, body.anyway, body.if_down)).await?))
 }
 
 async fn free_service(

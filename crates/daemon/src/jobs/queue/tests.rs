@@ -41,6 +41,9 @@ struct Machine {
     /// The ComfyUI at `c.service`, if it runs.
     comfy: Option<Comfy>,
     restarts: u32,
+    /// What the user's shell was given, and whether that starts the ComfyUI.
+    shell: Vec<String>,
+    starts: bool,
     /// Docker's, in `/docker/<id>`.
     containers: Vec<Container>,
     commands: Vec<DockerCommand>,
@@ -149,8 +152,17 @@ impl Host for Fake {
     }
     fn restart_unit(&self, _name: &str) -> Result<()> {
         let mut m = self.0.lock();
+        // It is a transient unit: once it has ended, systemd knows none.
+        anyhow::ensure!(m.comfy.is_some(), "Unit c.service not found");
         m.restarts += 1;
         m.comfy = Some(Comfy { run: format!("again{}", m.restarts), silent: true, ..Default::default() });
+        Ok(())
+    }
+    fn shell(&self, command: &str) -> Result<()> {
+        let mut m = self.0.lock();
+        m.shell.push(command.into());
+        anyhow::ensure!(m.starts, "no such file");
+        m.comfy = Some(Comfy { run: "started".into(), silent: true, ..Default::default() });
         Ok(())
     }
     fn docker_commands(&self, pids: Option<&[u32]>) -> Vec<DockerCommand> {
@@ -2112,10 +2124,10 @@ fn a_restart_waits_for_everyones_work_and_holds_the_service_until_it_answers() {
     let pid = r.pid(&cgroup);
     assert_eq!(r.q.redeem(&a, n, &token, pid).unwrap()["restart"], "comfyui");
 
-    assert!(matches!(r.q.restart_service(&b, "comfyui", Some(n), false), Err(JobError::NotYours(_))));
-    refused(r.q.restart_service(&a, "comfyui", None, true));
-    assert!(refused(r.q.restart_service(&user(), "comfyui", None, false)).contains(&format!("job {n}")));
-    r.q.restart_service(&a, "comfyui", Some(n), false).unwrap();
+    assert!(matches!(r.q.restart_service(&b, "comfyui", Some(n), false, false), Err(JobError::NotYours(_))));
+    refused(r.q.restart_service(&a, "comfyui", None, true, false));
+    assert!(refused(r.q.restart_service(&user(), "comfyui", None, false, false)).contains(&format!("job {n}")));
+    r.q.restart_service(&a, "comfyui", Some(n), false, false).unwrap();
     assert_eq!(r.host.0.lock().restarts, 1);
     r.ends(&a, &Runs { n, cgroup, pid }, 0);
     r.look(1000);
@@ -2126,6 +2138,62 @@ fn a_restart_waits_for_everyones_work_and_holds_the_service_until_it_answers() {
     r.look(1000);
     r.look(1000);
     assert_eq!((r.state(n).as_str(), r.state(next).as_str()), ("done", "starting"));
+}
+
+#[test]
+fn a_service_that_is_down_is_started_and_only_once() {
+    let r = Rig::with_comfy_and(1, "start = \"ctl start\"\n", Settings::default());
+    let (a, b) = (session("a"), session("b"));
+    {
+        let mut m = r.host.0.lock();
+        (m.comfy, m.starts) = (None, true);
+    }
+    let next = r.submit(&b, render(10));
+    r.look(1000);
+    assert!(r.waits(next).contains("`job service restart comfyui` starts it"), "{}", r.waits(next));
+
+    // Both saw it down.
+    let (one, two) = (r.submit(&a, Request { restart: true, ..upkeep() }), r.submit(&b, Request { restart: true, ..upkeep() }));
+    r.look(1000);
+    let up = |who: &Caller, n: i64, done: &str| {
+        let (cgroup, token) = r.cgroup(who, n);
+        let pid = r.pid(&cgroup);
+        r.q.redeem(who, n, &token, pid).unwrap();
+        assert_eq!(r.q.restart_service(who, "comfyui", Some(n), false, true).unwrap()["done"], done);
+        r.ends(who, &Runs { n, cgroup, pid }, 0);
+        r.look(1000);
+    };
+    up(&a, one, "was started");
+    assert_eq!((r.state(one).as_str(), r.state(two).as_str()), ("running", "queued"), "it doesn't answer yet");
+    r.comfy(|c| c.silent = false);
+    r.look(1000);
+    r.look(1000);
+    assert_eq!((r.state(one).as_str(), r.state(next).as_str()), ("done", "starting"), "it came first");
+    r.cancel(&b, next, false);
+    r.look(1000);
+    r.look(1000);
+    up(&b, two, "runs already");
+    let m = r.host.0.lock();
+    assert_eq!((m.shell.clone(), m.restarts), (vec!["ctl start".to_string()], 0));
+}
+
+#[test]
+fn a_service_that_cannot_be_started_says_why() {
+    let failed = |r: &Rig| {
+        r.host.0.lock().comfy = None;
+        match r.q.restart_service(&user(), "comfyui", None, false, false) {
+            Err(JobError::Failed(e)) => format!("{e:#}"),
+            other => panic!("{other:?}"),
+        }
+    };
+    let r = Rig::with_comfy(1);
+    let why = failed(&r);
+    assert!(why.contains("jobs.toml has no `start`") && why.contains("not found"), "{why}");
+    let r = Rig::with_comfy_and(1, "start = \"ctl start\"\n", Settings::default());
+    assert!(failed(&r).contains("no such file"));
+    // It can be tried again.
+    r.host.0.lock().starts = true;
+    r.q.restart_service(&user(), "comfyui", None, false, false).unwrap();
 }
 
 #[test]

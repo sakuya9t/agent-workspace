@@ -68,6 +68,11 @@ async function main() {
   const before = comfy.run();
   await click(service, "Restart anyway");
   check("…and is done when the user insists", (await until(() => comfy.run() !== before && comfy.run() !== "")) && (await inService("/\\bfree\\b/")));
+  comfy.stop();
+  check("one that is down can be started, not restarted", (await inService("/not running/")) && (await waitFor(`!!J.button(${service}, 'Start') && !J.button(${service}, 'Restart')`)));
+  await shot("1-service-down");
+  await click(service, "Start");
+  check("…and then is there again", (await inService("/\\bfree\\b/")) && comfy.run() !== "" && (await comfy.queue()).queue_running.length === 0);
   const render = q.job(["run", "--ram", "100M", "--service", "comfyui", "--name", "render", "--", "sh", "-c",
     `id=$(${JSON.stringify(DAEMON_BIN)} job prompt-id) && curl -s -o /dev/null -d "{\\"prompt\\":{\\"ms\\":60000},\\"prompt_id\\":\\"$id\\",\\"client_id\\":\\"$ASM_SERVICE_CLIENT_ID\\"}" $ASM_SERVICE_URL/prompt`]);
   check("a waiting job says which service it needs", await says("render", "in comfyui"));

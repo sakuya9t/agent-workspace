@@ -40,7 +40,7 @@ job when what it needs is free, so jobs don't get each other killed.
   who <pid>            whose a process is
   service [name]       the shared services jobs can use, and what they do now
   service restart <name>
-                       restart one, once nobody uses it
+                       restart one, once nobody uses it, or start one that is down
   prompt-id            inside a job: an id for a prompt it is about to send
   help                 this text
 
@@ -542,16 +542,19 @@ fn rerun(client: &Client, args: &[String]) -> Result<i32, Failure> {
     follow_through(client, request, None, &command, None)
 }
 
-/// Restart a service as a job of its own: it waits until nobody uses it, and
-/// holds it until it answers again.
+/// Restart a service, or start it when it is down, as a job of its own: it waits
+/// until nobody uses it, and holds it until it answers again.
 fn restart(client: &Client, args: &[String]) -> Result<i32, Failure> {
     let f = Flags::parse(args, &["why", "max-wait"], &[])?;
     let [name] = &f.words[..] else {
         return Err(Failure::usage("name the service: job service restart <name>"));
     };
-    let command = vec!["restart".to_string(), name.clone()];
+    let seen = client.get("/services")?;
+    let down = seen["services"].as_array().into_iter().flatten().any(|s| s["name"] == **name && s["up"] == false);
+    let verb = if down { START } else { "restart" };
+    let command = vec![verb.to_string(), name.clone()];
     let request = json!({
-        "name": format!("restart-{name}"),
+        "name": format!("{verb}-{name}"),
         "why": f.get("why"),
         "command": command,
         "cwd": here(),
@@ -839,6 +842,8 @@ fn on_stop(args: &[String]) -> Result<i32, Failure> {
 }
 
 const ENV_GRANT: &str = "ASM_JOB_GRANT";
+/// What a restart of a service that is down amounts to.
+const START: &str = "start";
 
 /// Inside the scope: ask whether the grant still holds, then become the
 /// command. A `job run` that slept past its grant gets no further than this.
@@ -865,7 +870,8 @@ fn start(client: &Client, args: &[String]) -> Result<i32, Failure> {
             base: client.base.clone(),
             token: client.token.clone(),
         };
-        slow.post(&format!("/services/{service}/restart"), json!({ "job": num }))?;
+        let if_down = flags.command.first().is_some_and(|w| w == START);
+        slow.post(&format!("/services/{service}/restart"), json!({ "job": num, "if_down": if_down }))?;
         return Ok(0);
     }
     exec(&flags.command, &env)

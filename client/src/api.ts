@@ -898,6 +898,8 @@ export const api = {
   /** `anyway`: whatever it is working on. */
   restartJobService: (t: Target, name: string, anyway: boolean) =>
     jobPost(t, `services/${name}/restart`, { anyway }),
+  /** Leaves it alone if it runs by now. */
+  startJobService: (t: Target, name: string) => jobPost(t, `services/${name}/restart`, { if_down: true }),
   freeJobService: (t: Target, name: string) => jobPost(t, `services/${name}/free`),
   holdAllJobs: (t: Target, held: boolean) => jobPost(t, held ? "hold-all" : "release-all"),
   jobsAutomaticOrder: (t: Target) => jobPost(t, "order/reset"),

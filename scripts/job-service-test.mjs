@@ -159,6 +159,18 @@ try {
   await doomed.done;
   check("what a service that died had is lost, and so is the job", doomed.code === 1 && /restarted or died/.test(doomed.err), doomed.err);
 
+  // Its transient unit is gone with it, so systemd can't bring it back by name.
+  const waits = render("waits", [{ ms: 100 }]);
+  await until(async () => /starts it/.test((await q.named("waits"))?.waits?.text ?? ""));
+  check("systemd no longer knows the service that died", id() === "" && comfy.systemctl("show", comfy.unit, "-p", "LoadState", "--value") === "not-found");
+  const both = [q.job(["service", "restart", "comfyui"]), q.job(["service", "restart", "comfyui"])];
+  await both[0].done;
+  const since = id();
+  await Promise.all([both[1].done, waits.done]);
+  check("a restart starts one that is down", both[0].code === 0 && since !== "" && since !== was, both[0].err);
+  check("…and a second one asked for meanwhile leaves it alone", both[1].code === 0 && id() === since, both[1].err);
+  check("…so the job that waited for it runs", waits.code === 0, waits.err);
+
   const told = await until(() => agents.typed(before)[0], 40000);
   check("the one that ran before is told of the service, and not of all the rest again", /takes work for shared services too/.test(told ?? "") && !told.includes("4 GB"), told);
   check("…once, and the other one not at all", agents.typed(before).length === 1 && agents.typed(newer).length === 0);
