@@ -7,8 +7,8 @@
 
 use std::io::Write;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -213,6 +213,7 @@ type Outcome = Result<String, Failure>;
 
 // ---------- the daemon ----------
 
+#[derive(Clone)]
 struct Client {
     agent: ureq::Agent,
     /// `http://127.0.0.1:4600/api/agent/jobs`, or `/api/jobs` for the user.
@@ -308,6 +309,39 @@ impl Client {
                     pause = (pause * 2).min(Duration::from_secs(5));
                 }
                 out => return out,
+            }
+        }
+    }
+
+    /// [`Self::patiently`] for a request that the daemon holds open while
+    /// nothing changes. `None` as soon as `stop` says so, answer or not: this
+    /// thread is woken by the answer, by a signal ([`catch_signals`]), and
+    /// when the time `left` is up.
+    fn until(
+        &self,
+        path: String,
+        stop: impl Fn() -> bool,
+        left: impl Fn() -> Option<Duration>,
+    ) -> Result<Option<Value>, Failure> {
+        let (answer, answered) = mpsc::channel();
+        let given_up = Arc::new(AtomicBool::new(false));
+        let (client, over, waiting) = (self.clone(), given_up.clone(), std::thread::current());
+        std::thread::spawn(move || {
+            let _ = answer.send(client.patiently(|c| c.get(&path), || over.load(Ordering::SeqCst)));
+            waiting.unpark();
+        });
+        loop {
+            match answered.try_recv() {
+                Ok(out) => return out.map(Some),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    return Err(Failure::new(1, "the request to the daemon broke off"));
+                }
+                Err(mpsc::TryRecvError::Empty) if stop() => {
+                    given_up.store(true, Ordering::SeqCst);
+                    return Ok(None);
+                }
+                // A wake-up that comes before this isn't lost: it returns at once.
+                Err(mpsc::TryRecvError::Empty) => std::thread::park_timeout(left().unwrap_or(POLL)),
             }
         }
     }
@@ -441,16 +475,19 @@ fn number(args: &[String], valued: &[&str]) -> Result<(i64, Flags), Failure> {
 /// is the command that decides what a Ctrl-C means.
 static SIGNAL: AtomicI32 = AtomicI32::new(0);
 
+/// Note the signals this process gets, and wake the thread that called this.
 #[cfg(unix)]
 fn catch_signals(child: Arc<AtomicI32>) {
     use tokio::signal::unix::{signal, SignalKind};
+    let caller = std::thread::current();
     for kind in [SignalKind::interrupt(), SignalKind::terminate(), SignalKind::hangup()] {
         let Ok(mut s) = signal(kind) else { continue };
-        let child = child.clone();
+        let (child, caller) = (child.clone(), caller.clone());
         tokio::spawn(async move {
             while s.recv().await.is_some() {
                 let n = kind.as_raw_value();
                 SIGNAL.store(n, Ordering::SeqCst);
+                caller.unpark();
                 let pid = child.load(Ordering::SeqCst);
                 // Ctrl-C reaches the whole foreground group by itself. The
                 // others are sent to this process alone.
@@ -536,13 +573,14 @@ fn follow_through(
     // Once it has started it is in: a job that lets others go first and runs
     // again isn't held to it.
     let started = std::cell::Cell::new(false);
-    let out_of_time = || {
-        !started.get() && max_wait.is_some_and(|ms| since.elapsed() >= Duration::from_millis(ms as u64))
+    let left = || {
+        let limit = max_wait.filter(|_| !started.get())?;
+        Some(Duration::from_millis(limit as u64).saturating_sub(since.elapsed()))
     };
 
     let child_pid = Arc::new(AtomicI32::new(0));
     catch_signals(child_pid.clone());
-    let give_up = || out_of_time() || SIGNAL.load(Ordering::SeqCst) != 0;
+    let give_up = || left() == Some(Duration::ZERO) || SIGNAL.load(Ordering::SeqCst) != 0;
 
     let sent = client.patiently(|c| c.post("", body.clone()), give_up)?;
     if let Some(outer) = sent["inside"].as_i64() {
@@ -556,17 +594,19 @@ fn follow_through(
     loop {
         // Queued: until it is granted or taken out.
         let (grant, attempt) = loop {
-            let v = client.patiently(|c| c.get(&seen.path(num)), give_up)?;
-            seen.tell(&v, &say);
-            match v["job"]["state"].as_str() {
-                Some("queued") => {}
-                Some("starting") => break (v["job"]["grant"].clone(), v["job"]["attempt"].clone()),
-                _ => {
-                    say(&ending(&v["job"]));
-                    return Ok(1);
+            let v = client.until(seen.path(num), give_up, left)?;
+            if let Some(v) = &v {
+                seen.tell(v, &say);
+                match v["job"]["state"].as_str() {
+                    Some("queued") => {}
+                    Some("starting") => break (v["job"]["grant"].clone(), v["job"]["attempt"].clone()),
+                    _ => {
+                        say(&ending(&v["job"]));
+                        return Ok(1);
+                    }
                 }
             }
-            if give_up() {
+            if v.is_none() || give_up() {
                 let _ = client.post(&format!("/{num}/cancel"), json!({}));
                 let signal = SIGNAL.load(Ordering::SeqCst);
                 if signal != 0 {

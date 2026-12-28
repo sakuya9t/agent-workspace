@@ -180,6 +180,19 @@ async function waiting() {
   check("--max-wait gives up with 75", late.code === 75 && late.out === "", `${late.code} ${late.err.trim()}`);
   check("a `job run` that is killed takes its job out of the line", killed.code === 143 && (await show(num(killed))).state === "cancelled", String(killed.code));
 
+  // With nothing else going on, the daemon holds what they ask it for 20 s.
+  const [quiet, brief] = [run(["--name", "quiet", "--cpus", "5"], ["echo", "never"]), run(["--name", "brief", "--max-wait", "3s", "--cpus", "5"], ["echo", "never"])];
+  const from = Date.now();
+  await isState("quiet", "queued");
+  await brief.done;
+  check("--max-wait is kept to the second", brief.code === 75 && Date.now() - from < 5000, `${brief.code} after ${Date.now() - from} ms`);
+  await sleep(1500);
+  const told = Date.now();
+  quiet.child.kill("SIGTERM");
+  await quiet.done;
+  const left = Date.now() - told;
+  check("a waiting `job run` that is killed leaves the line at once", quiet.code === 143 && left < 2000 && (await show(num(quiet))).state === "cancelled", `${quiet.code} after ${left} ms`);
+
   check("nothing jumped the line", (await named("next"))?.state === "queued" && next.out === "");
   const t0 = Date.now();
   const cancelled = await job(["cancel", String(h.num)]).done;
