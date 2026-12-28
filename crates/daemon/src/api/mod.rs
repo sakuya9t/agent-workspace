@@ -1720,6 +1720,7 @@ mod tests {
         std::fs::create_dir_all(cwd.join("shots")).unwrap();
         std::fs::write(cwd.join("docs").join("报告 1.html"), "<h1>hi</h1>").unwrap();
         std::fs::write(cwd.join("shots").join("clip.mp4"), b"0123456789").unwrap();
+        std::fs::write(cwd.join("voice.m4a"), b"0123456789").unwrap();
         std::fs::write(cwd.join(".env"), b"SECRET=1").unwrap();
         insert_session_at(&manager, "s1", &cwd);
         let call = |req: Request<Body>| {
@@ -1754,6 +1755,9 @@ mod tests {
         assert_eq!(part.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(part.headers()["content-type"], "video/mp4");
         assert_eq!(&to_bytes(part.into_body(), 64).await.unwrap()[..], b"234");
+        // By the name browsers know it, or it downloads in a tab of its own.
+        let sound = call(anonymous(format!("{base}voice.m4a"))).await;
+        assert_eq!(sound.headers()["content-type"], "audio/mp4");
 
         for uri in [
             format!("{base}.env"),

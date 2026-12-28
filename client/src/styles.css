@@ -2766,6 +2766,14 @@ body.col-resizing iframe {
   max-width: 100%;
   background: #000;
 }
+/* A player's controls have no size of their own to follow. */
+.modal.audio-modal {
+  width: 640px;
+}
+.preview-audio {
+  width: 100%;
+  color-scheme: dark;
+}
 /* A page gets the room a window would give it. */
 .modal.page-modal {
   width: 1600px;
@@ -3965,11 +3973,15 @@ body.col-resizing iframe {
   }
   .modal.image-modal,
   .modal.video-modal,
+  .modal.audio-modal,
   .modal.page-modal {
     width: 100vw;
   }
   .modal.page-modal {
     height: 92dvh;
+  }
+  .modal.audio-modal {
+    height: auto;
   }
   .image-modal .diff-image,
   .preview-video {

@@ -11,8 +11,9 @@
 //! - [`serve`] (`GET /api/preview/:ticket/*path`) — a file under that ticket.
 //!   The ticket is the credential, so the route is public in `crate::auth`.
 //!
-//! The client plays a video from such an address too: `<video>` can't send a
-//! token either, and streaming beats fetching the whole file into a Blob first.
+//! The client plays a video or sound from such an address too: `<video>` and
+//! `<audio>` can't send a token either, and streaming beats fetching the whole
+//! file into a Blob first.
 //!
 //! A page is less trusted than the client that opened it. The agent that wrote
 //! one could already do anything on this host, but a page may also have been
@@ -126,7 +127,8 @@ pub struct OpenBody {
     path: String,
 }
 
-/// Issue a ticket for the page (or video) at `path`, a path as `files/stat` takes it.
+/// Issue a ticket for the page (or video or sound) at `path`, a path as `files/stat`
+/// takes it.
 /// Answers `{"base", "path"}`: the page is at `base` + `path`, whose components
 /// are separated by `/` and not yet percent-encoded.
 pub async fn open(
@@ -169,7 +171,7 @@ pub async fn serve(
         )
     })?;
     let file = blocking(move || resolve_within(&root, &rel)).await?;
-    // Streams, and answers HEAD and Range (which video needs) itself.
+    // Streams, and answers HEAD and Range (which a player needs) itself.
     let mut response = ServeFile::new(&file.path)
         .oneshot(req)
         .await
@@ -186,6 +188,13 @@ pub async fn serve(
     ];
     for (name, value) in headers {
         response.headers_mut().insert(name, HeaderValue::from_static(value));
+    }
+    // What the extension table calls an `.m4a`. No browser knows that name, and
+    // in a tab of its own the file would download instead of play.
+    if let Some(kind) = response.headers_mut().get_mut(header::CONTENT_TYPE) {
+        if kind == "audio/m4a" {
+            *kind = HeaderValue::from_static("audio/mp4");
+        }
     }
     Ok(response)
 }

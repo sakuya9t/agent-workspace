@@ -39,3 +39,8 @@ export function isHtmlPage(path: string): boolean {
 export function isVideo(path: string): boolean {
   return /\.(mp4|m4v|mov|webm|mkv)$/i.test(path);
 }
+
+/** Is this a sound file browsers can usually play, by the file's extension? */
+export function isAudio(path: string): boolean {
+  return /\.(mp3|wav|ogg|oga|opus|m4a|aac|flac|weba)$/i.test(path);
+}

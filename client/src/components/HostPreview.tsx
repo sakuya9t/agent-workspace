@@ -17,8 +17,8 @@ export interface HostPreviewProps {
 /**
  * The dialog for a file the browser loads from the daemon itself, by an address
  * (`api.hostPreviewUrl`), rather than from bytes this client fetched: an HTML
- * page, with the files around it, or a video, a part at a time. `children` shows
- * what is at the address.
+ * page, with the files around it, or a video or sound, a part at a time.
+ * `children` shows what is at the address.
  */
 export function HostPreview({
   target,

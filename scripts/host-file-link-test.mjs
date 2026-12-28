@@ -1,9 +1,9 @@
 // Headless-Chrome proof of the terminal's host-file links: a path a session
 // prints is underlined on hover and, on click, downloads the file from the
 // daemon host (POST …/files/stat + GET …/files/download; client
-// terminalLinks.ts / terminalPaths.ts). An image, HTML page or video opens in a
-// preview dialog first (ImagePreviewModal.tsx, PagePreviewModal.tsx,
-// VideoPreviewModal.tsx), which has the download button.
+// terminalLinks.ts / terminalPaths.ts). An image, HTML page, video or sound
+// opens in a preview dialog first (ImagePreviewModal.tsx, PagePreviewModal.tsx,
+// VideoPreviewModal.tsx, AudioPreviewModal.tsx), which has the download button.
 //
 // The session is a real shell printing real paths, in two rounds:
 //
@@ -24,7 +24,8 @@
 // and (round 1d) a pointer that moves on before the daemon has answered. And
 // (round 1e) an HTML page: it must find the files around it, and must not reach
 // the daemon's API, this client, or the local network. And (round 1f) a video,
-// which must play and seek, and one that no browser can play.
+// which must play and seek, and one that no browser can play. And (round 1g) the
+// same for a sound.
 //
 //   cargo build -p asm-daemon && (cd client && npm run build)
 //   node scripts/host-file-link-test.mjs     # sandboxed: daemon + chrome
@@ -78,6 +79,26 @@ const TINY_WEBM = Buffer.from(
   "s4ID6LeK94EB8YIBoPCBpw==",
   "base64",
 );
+
+/** Two seconds of a 440 Hz tone: 8-bit mono WAV, 8 kHz. */
+function makeWav() {
+  const rate = 8000;
+  const head = Buffer.alloc(44);
+  head.write("RIFF", 0, "latin1");
+  head.writeUInt32LE(36 + rate * 2, 4);
+  head.write("WAVEfmt ", 8, "latin1");
+  head.writeUInt32LE(16, 16); // length of the format chunk
+  head.writeUInt16LE(1, 20); // PCM
+  head.writeUInt16LE(1, 22); // channels
+  head.writeUInt32LE(rate, 24);
+  head.writeUInt32LE(rate, 28); // bytes per second
+  head.writeUInt16LE(1, 32); // bytes per sample
+  head.writeUInt16LE(8, 34); // bits per sample
+  head.write("data", 36, "latin1");
+  head.writeUInt32LE(rate * 2, 40);
+  const tone = Buffer.from(Array.from({ length: rate * 2 }, (_, i) => 128 + Math.round(60 * Math.sin((2 * Math.PI * 440 * i) / rate))));
+  return Buffer.concat([head, tone]);
+}
 
 const { check, report } = checker();
 const sb = await createSandbox("asm-links");
@@ -551,7 +572,52 @@ async function main() {
   {
     const { p } = await hover("out/broken.mp4", 5);
     await click(p);
-    check("video: one that can't be played says so", await waitFor("/can't play this video/.test(document.querySelector('.video-modal')?.textContent)"));
+    check("video: one that can't be played says so", await waitFor("/can't play this file/.test(document.querySelector('.video-modal')?.textContent)"));
+    await escapePreview(page);
+  }
+
+  // ── round 1g: a sound ──────────────────────────────────────────────────────
+  const wav = makeWav();
+  fs.writeFileSync(join(sb.cwd, "shots", "voice over.wav"), wav);
+  fs.writeFileSync(join(sb.tmp, "out", "broken.mp3"), Buffer.alloc(3000));
+  fs.writeFileSync(join(sb.cwd, "s.sh"), `printf 'Sound: "shots/voice over.wav"\\nBad:\\n${join(sb.tmp, "out", "broken.mp3")}\\nSOUND-DONE\\n'\n`);
+  await type("sh s.sh");
+  check("round-1g output rendered", await waitFor(`document.querySelector('.terminal-host .xterm-rows')?.textContent.includes('SOUND-DONE')`));
+  {
+    const { p, state } = await hover("shots/voice over.wav", 2);
+    check("sound: the link offers a preview", /^Preview voice over\.wav/.test(state?.title ?? ""), state?.title);
+    const since = events.length;
+    await click(p);
+    check("sound: click opens it in the dialog", await waitFor("document.querySelector('.audio-modal audio')?.readyState >= 1"));
+    check("sound: it waits to be played", await evalJs("document.querySelector('.audio-modal audio').paused"));
+    const played = await evalJs(`(async () => {
+      const a = document.querySelector(".audio-modal audio");
+      a.muted = true;
+      a.currentTime = 1.5;
+      await new Promise((r) => a.addEventListener("seeked", r, { once: true }));
+      const from = a.currentTime;
+      await a.play();
+      await new Promise((r) => a.addEventListener("ended", r, { once: true }));
+      return JSON.stringify({ length: a.duration, from, to: a.currentTime });
+    })()`);
+    const r = JSON.parse(played);
+    check("sound: it seeks and plays", r.length === 2 && Math.abs(r.from - 1.5) < 0.05 && r.to > 1.7, played);
+    const box = JSON.parse(await evalJs(`JSON.stringify((() => {
+      const a = document.querySelector(".audio-modal audio").getBoundingClientRect();
+      const d = document.querySelector(".audio-modal").getBoundingClientRect();
+      return { player: [a.width, a.height], dialog: [d.width, d.height], inside: a.left >= d.left && a.right <= d.right && a.bottom <= d.bottom };
+    })())`));
+    check("sound: the player has room for its controls", box.inside && box.player[0] > 400 && box.player[1] >= 40, JSON.stringify(box));
+    check("sound: nothing is downloaded until asked", !events.slice(since).some((e) => e.method === "Browser.downloadWillBegin"));
+    await evalJs("document.querySelector('.audio-modal .btn.primary').click(), true");
+    const dl = await nextDownload(since);
+    check("sound: Download saves it", dl?.name === "voice over.wav" && dl.bytes.equals(wav), dl?.name);
+    check("sound: Escape closes it", await escapePreview(page));
+  }
+  {
+    const { p } = await hover("out/broken.mp3", 5);
+    await click(p);
+    check("sound: one that can't be played says so", await waitFor("/can't play this file/.test(document.querySelector('.audio-modal')?.textContent)"));
     await escapePreview(page);
   }
 

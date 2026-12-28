@@ -997,8 +997,8 @@ export const api = {
   /**
    * An address for a file on the daemon host, by a path its terminal printed,
    * that the browser can load by itself: an HTML page, whose relative links work
-   * from there, or a video. It needs no token and expires. Not through a relay,
-   * which wants its key on every request: the browser's own can't carry it.
+   * from there, or a video or sound. It needs no token and expires. Not through a
+   * relay, which wants its key on every request: the browser's own can't carry it.
    */
   hostPreviewUrl: (t: Target, id: string, path: string) =>
     req<{ base: string; path: string }>(t, `/api/sessions/${id}/files/page`, {

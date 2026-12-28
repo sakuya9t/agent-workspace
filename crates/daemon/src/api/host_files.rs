@@ -15,7 +15,7 @@
 //!   such a link as its label alone. See `plugins/file_links.rs`.
 //!
 //! An HTML page can also be shown in place, with the files it loads, and a video
-//! played there: see `page_preview.rs`.
+//! or sound played there: see `page_preview.rs`.
 //!
 //! A path is read the way the agent meant it: relative to the session's working
 //! directory, `~` as the daemon user's home, and absolute as is. Anything the
