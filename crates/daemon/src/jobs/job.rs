@@ -210,6 +210,11 @@ pub struct Stop {
     /// It is to run again afterwards.
     #[serde(default)]
     pub again: bool,
+    /// With this much RAM, where that isn't what it has.
+    #[serde(default)]
+    pub next_ram: Option<u64>,
+    #[serde(default)]
+    pub next_vram: Option<u64>,
     /// The signal was sent, where it is asked by one.
     #[serde(default)]
     pub asked: bool,
@@ -302,6 +307,9 @@ pub struct AtService {
     pub short_since: Option<i64>,
     /// Its session was told that its client went before its prompts were seen.
     pub told_gone: bool,
+    /// Since when none of the job's own processes is left.
+    #[serde(default)]
+    pub left_at: Option<i64>,
 }
 
 /// A piece of work it sent, or said it would send.
@@ -309,6 +317,30 @@ pub struct AtService {
 pub struct Sent {
     pub id: String,
     pub fate: Fate,
+    /// When it was last in the service's queue.
+    #[serde(default)]
+    pub seen_at: Option<i64>,
+    /// It never was, and still wasn't well after its client had left.
+    #[serde(default)]
+    pub absent: bool,
+}
+
+impl Sent {
+    pub fn new(id: String, fate: Fate, seen_at: Option<i64>) -> Sent {
+        Sent { id, fate, seen_at, absent: false }
+    }
+
+    /// The service has nothing on it any more, and had nothing after its client
+    /// `left`. A client that takes its result may delete the entry, as Comfy
+    /// Studio does, so the client knows how it ended. One that is over between
+    /// two looks was never seen at all.
+    pub fn client_knows(&self, left: Option<i64>) -> bool {
+        match self.fate {
+            Fate::Removed => left.is_none_or(|left| self.seen_at.is_none_or(|at| at <= left)),
+            Fate::Unknown => self.absent,
+            _ => false,
+        }
+    }
 }
 
 impl AtService {

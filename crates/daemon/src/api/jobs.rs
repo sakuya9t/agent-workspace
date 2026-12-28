@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use super::{AgentSession, AppError, AppState};
 use crate::forum::Author;
 use crate::domain::Session;
-use crate::jobs::{forward, Caller, Exit, JobError, Request, Stray, Submitted, What};
+use crate::jobs::{forward, Caller, Exit, JobError, Request, Size, Stray, Submitted, What};
 
 /// How long a request to follow a job is held while nothing changes.
 const HOLD: Duration = Duration::from_secs(20);
@@ -354,9 +354,11 @@ async fn keep(
 struct Cancel {
     #[serde(default)]
     now: bool,
-    /// Back in line once it has saved and stopped.
+    /// Back in line once it has saved and stopped, for this much if it is said.
     #[serde(default)]
     requeue: bool,
+    ram: Option<u64>,
+    vram: Option<u64>,
 }
 
 async fn cancel(
@@ -366,7 +368,11 @@ async fn cancel(
     Json(body): Json<Cancel>,
 ) -> Result<Json<Value>, AppError> {
     let jobs = state.jobs.clone();
-    let job = off(move || jobs.cancel(&who, num, body.now, body.requeue)).await?;
+    let size = Size { ram: body.ram, vram: body.vram };
+    if !body.requeue && size != Size::default() {
+        return Err(JobError::Incomplete("a size is only for a job that goes back in line: requeue it".into()).into());
+    }
+    let job = off(move || jobs.cancel(&who, num, body.now, body.requeue.then_some(size))).await?;
     Ok(Json(json!({ "job": job })))
 }
 

@@ -46,6 +46,10 @@ http
         const id = req.url.slice("/history/".length);
         return say(history[id] ? { [id]: history[id] } : {});
       }
+      if (path === "POST /history") {
+        for (const id of json.delete ?? []) delete history[id];
+        return say({});
+      }
       if (path === "POST /prompt") {
         const p = { number: number++, id: json.prompt_id ?? crypto.randomUUID(), prompt: json.prompt, client: json.client_id };
         pending.push(p);

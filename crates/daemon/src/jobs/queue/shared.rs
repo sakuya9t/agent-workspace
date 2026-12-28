@@ -16,6 +16,9 @@ const FREE_EVERY_MS: i64 = 60_000;
 const FREE_LEAST: u64 = 1 << 30;
 /// A prompt may take a moment to turn up after its client is gone.
 const GONE_TOLD_MS: i64 = 15_000;
+/// A prompt that isn't there this long after its client left isn't on its way,
+/// if the client says that all went well.
+const ABSENT_MS: i64 = 5_000;
 const WATCHED: &str = "watched";
 
 /// The services of this host, as last seen.
@@ -157,7 +160,7 @@ impl JobQueue {
                 return Err(JobError::Conflict(format!("job {num} is over or is being stopped: send nothing more")));
             }
             let id = Uuid::new_v4().hyphenated().to_string();
-            at.sent.push(Sent { id: id.clone(), fate: Fate::Unknown });
+            at.sent.push(Sent::new(id.clone(), Fate::Unknown, None));
             Ok(json!({ "prompt_id": id, "client_id": job.unit() }))
         })
     }
@@ -419,7 +422,10 @@ pub(super) fn charge(job: &mut Job, live: &mut Live, s: &Seen) {
 
 /// Whether a job whose own processes are gone still has something going on in
 /// its service.
-pub(super) fn holds_on(job: &Job, s: Option<&Seen>, now: i64) -> bool {
+pub(super) fn holds_on(job: &mut Job, s: Option<&Seen>, now: i64) -> bool {
+    if let Some(at) = job.at_service.as_mut() {
+        at.left_at.get_or_insert(now);
+    }
     let (Some(at), Some(s)) = (&job.at_service, s) else {
         return false;
     };
@@ -432,6 +438,7 @@ pub(super) fn holds_on(job: &Job, s: Option<&Seen>, now: i64) -> bool {
     match &job.stop {
         Some(stop) => now < stop.deadline && at.count(|f| f == Fate::Accepted) > 0,
         None if at.count(|f| f == Fate::Accepted) > 0 => true,
+        None if job.exit == Some(Exit::Code(0)) && at.sent.iter().all(|s| !s.fate.open() || s.client_knows(Some(left))) => false,
         None => at.count(Fate::open) > 0 && s.entry.unknown_release.is_none_or(|ms| now - left < ms),
     }
 }
@@ -458,6 +465,16 @@ pub(super) fn client_gone(job: &mut Job, now: i64) -> Option<String> {
     Some(format!("job {}: {text}.", job.title()))
 }
 
+/// Its command ended well, so what only the command can know went well too.
+pub(super) fn believe(job: &mut Job) {
+    let left = job.main_exited_at;
+    if let Some(at) = job.at_service.as_mut() {
+        let before = at.sent.len();
+        at.sent.retain(|s| !s.client_knows(left));
+        at.done += (before - at.sent.len()) as u32;
+    }
+}
+
 /// Why a job that got through isn't done, where its service says so.
 pub(super) fn verdict(job: &Job) -> Option<String> {
     let at = job.at_service.as_ref().filter(|a| !a.sent.is_empty())?;
@@ -465,7 +482,7 @@ pub(super) fn verdict(job: &Job) -> Option<String> {
     let all = at.sent.len() + at.done as usize;
     let parts: Vec<String> = [
         (Fate::Failed, "failed"),
-        (Fate::Removed, "taken out of its queue"),
+        (Fate::Removed, "gone from its queue without a result"),
         (Fate::Lost, "lost when it was restarted or died"),
         (Fate::Accepted, "not over"),
         (Fate::Unknown, "never seen there"),
@@ -565,15 +582,21 @@ impl Owned {
             }
             for sent in at.sent.iter_mut().filter(|s| s.fate.open()) {
                 match h.fates.get(&sent.id) {
-                    Some(Some(fate)) => sent.fate = *fate,
+                    Some(Some(fate)) => {
+                        sent.fate = *fate;
+                        if *fate == Fate::Accepted {
+                            sent.seen_at = Some(now);
+                        }
+                    }
                     Some(None) if sent.fate == Fate::Accepted => sent.fate = Fate::Removed,
+                    Some(None) => sent.absent = at.left_at.is_some_and(|left| now - left >= ABSENT_MS),
                     _ => {}
                 }
             }
             // A client that gave no id for it is known by its name alone.
             for p in s.queue.iter().flatten().filter(|p| p.client.as_deref() == Some(&unit)) {
                 if !at.sent.iter().any(|x| x.id == p.id) {
-                    at.sent.push(Sent { id: p.id.clone(), fate: Fate::Accepted });
+                    at.sent.push(Sent::new(p.id.clone(), Fate::Accepted, Some(now)));
                 }
             }
             let before = at.sent.len();

@@ -14,7 +14,7 @@ import os from "node:os";
 import { join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { createSandbox, checker, sleep, DAEMON_BIN } from "./lib/testenv.mjs";
-import { jobsView, needSystemd, until } from "./lib/jobs.mjs";
+import { jobsView, needSystemd, queueOf, until } from "./lib/jobs.mjs";
 
 needSystemd();
 const shots = process.argv[2];
@@ -246,6 +246,7 @@ main()
     for (const j of (await queue().catch(() => ({ jobs: [] }))).jobs)
       await sb.api(`/api/jobs/${j.num}/cancel`, { method: "POST", body: '{"now":true}' }).catch(() => {});
     await sleep(500);
+    await queueOf(sb).clear();
     sb.cleanup();
     process.exit(pass ? 0 : 1);
   });

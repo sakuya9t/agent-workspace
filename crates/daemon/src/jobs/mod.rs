@@ -35,7 +35,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub use job::{Exit, Request};
-pub use queue::{Caller, JobError, JobQueue, Paths, Stray, Submitted, What};
+pub use queue::{Caller, JobError, JobQueue, Paths, Size, Stray, Submitted, What};
 pub use units::{duration, size};
 
 use crate::config::Config;

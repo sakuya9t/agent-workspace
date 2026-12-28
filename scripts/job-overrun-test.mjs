@@ -9,6 +9,7 @@
 // out of turn, into the reserve. The jobs together take at most 2 GB.
 
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import { join } from "node:path";
 import { createSandbox, checker, sleep } from "./lib/testenv.mjs";
@@ -120,6 +121,54 @@ async function noRoom() {
   check("…and it goes on to its end", r.code === 0 && r.log().includes("holds 360"), r.err);
 }
 
+/** A way to the daemon that breaks for 1.5 s once a `job run` has said that its command is over. */
+async function cutAfterExit(base) {
+  const [host, port] = base.split(":");
+  let was = false, down = false;
+  const open = new Set();
+  const server = net.createServer((s) => {
+    if (down) return s.destroy();
+    open.add(s);
+    const d = net.connect(Number(port), host);
+    let ended = false;
+    s.on("data", (b) => ((ended ||= /^POST \S+\/exited /.test(b.toString("latin1"))), d.write(b)));
+    d.on("data", (b) => {
+      if (ended && !was) {
+        was = down = true;
+        setTimeout(() => (down = false), 1500);
+        // Those that are kept for the next request too.
+        s.end(b, () => open.forEach((x) => x.destroy()));
+      } else if (!down) s.write(b);
+    });
+    for (const [a, b] of [[s, d], [d, s]]) a.on("close", () => b.destroy()).on("error", () => b.destroy());
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  server.unref();
+  return { base: `127.0.0.1:${server.address().port}`, cut: () => was };
+}
+
+async function asksForMore() {
+  // As above, but its owner doesn't wait: it gives back what it holds.
+  const line = await cutAfterExit(tight.base);
+  const r = hog(t, "asks", ["--resumable", "--resume-with", `HOG_FOR=0 python3 ${HOG} 360`], [60, 300], 60, { base: line.base });
+  const j = await start("asks");
+  await until(async () => (await t.show(j.num)).paused);
+  const alone = await t.job(["cancel", String(j.num), "--ram", "500M"]).done;
+  check("a size is only for a job that goes back in line", alone.code !== 0 && /add --requeue/.test(alone.err), alone.err);
+  const less = await t.job(["cancel", String(j.num), "--requeue", "--ram", "50M"]).done;
+  check("…and not for less than it has taken", less.code !== 0 && /has taken [\d.]+ MB of RAM already/.test(less.err), less.err);
+  const out = await t.job(["cancel", String(j.num), "--requeue", "--ram", "500M"]).done;
+  check("a paused job can go back in line for more", out.code === 0 && /back in line for 500 MB RAM/.test(out.out), out.out + out.err);
+  const v = await until(async () => { const s = await t.show(j.num); return s.state === "queued" && s; });
+  check("…gives back what it held, and waits for that much", v?.ram === 500 * 2 ** 20 && !(await t.scopes()).includes(j.id), JSON.stringify(v));
+  await sleep(3000);
+  check("…also when the daemon goes away just as its command ends", line.cut() && r.code === null && (await t.show(j.num)).state === "queued", `${r.code} ${(await t.show(j.num)).reason}`);
+  await t.job(["start", String(j.num)]).done;
+  await r.done;
+  const end = await t.show(j.num);
+  check("…and goes on from its checkpoint without being paused", r.code === 0 && end.attempt === 2 && /start 2 360$/m.test(r.log()) && r.log().includes("holds 360") && /back in the queue with 500 MB of RAM/.test(r.err), r.err + r.log());
+}
+
 async function byHand() {
   const r = hog(t, "held", [], [20], 4);
   const j = await start("held");
@@ -158,7 +207,7 @@ let ok = false;
 try {
   await Promise.all([wide.startDaemon("daemon", env(wide, {})), tight.startDaemon("daemon", TIGHT)]);
   const t0 = Date.now();
-  await Promise.all([grows(), goesOnLater(), byCommand(), byHand().then(noRoom).then(everyoneWaits)]);
+  await Promise.all([grows(), goesOnLater(), byCommand(), byHand().then(noRoom).then(asksForMore).then(everyoneWaits)]);
   await sleep(1500);
   const left = [await w.scopes(), await t.scopes()].join("\n").trim();
   check("no scope is left behind", left === "", left);

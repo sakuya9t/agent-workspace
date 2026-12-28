@@ -32,7 +32,7 @@ use super::units::{duration, size};
 pub use containers::Stray;
 use room::{Starving, Stuck};
 use shared::Shared;
-use stops::{begin_stop, carry_on, helper_of, requeue, runs_again, thaw};
+use stops::{begin_stop, carry_on, helper_of, larger, requeue, runs_again, thaw};
 
 mod containers;
 mod room;
@@ -1105,15 +1105,19 @@ impl JobQueue {
 
     /// Take a waiting job out, or stop a running one: asked first, killed
     /// after the grace, or at once with `kill_now`. With `again` it goes back in
-    /// line afterwards.
-    pub fn cancel(&self, caller: &Caller, num: i64, kill_now: bool, again: bool) -> Answer<Value> {
+    /// line afterwards, for that much.
+    pub fn cancel(&self, caller: &Caller, num: i64, kill_now: bool, again: Option<Size>) -> Answer<Value> {
         let set = &self.settings;
         self.change(|o, host| {
             let now = self.now();
             let lend = o.to_lend(set);
+            let next = match again {
+                Some(asked) => o.next_size(&o.own(caller, num)?, asked, &set.limits)?,
+                None => Size::default(),
+            };
             let job = o.own_mut(caller, num)?;
             let main_runs = main_there(job, host);
-            if again {
+            if let Some(asked) = again {
                 if job.state != State::Running {
                     return Err(JobError::Conflict(format!(
                         "job {num} is {}, so there is nothing to put back in the queue",
@@ -1131,6 +1135,9 @@ impl JobQueue {
                          and `job rerun {num}`"
                     )));
                 }
+                // That is what its owner says it needs from now on.
+                job.request.ram = asked.ram.unwrap_or(job.request.ram);
+                job.request.vram = asked.vram.unwrap_or(job.request.vram);
             }
             let mut untaken = None;
             // Worth saying only to someone else.
@@ -1145,9 +1152,12 @@ impl JobQueue {
                 }
                 State::Running => {
                     let why = if by_user { StopWhy::User } else { StopWhy::Owner };
-                    begin_stop(job, main_runs, why, again, lend, set, now);
-                    if let Some(stop) = job.stop.as_mut().filter(|_| kill_now) {
-                        stop.deadline = now;
+                    begin_stop(job, main_runs, why, again.is_some(), lend, set, now);
+                    if let Some(stop) = job.stop.as_mut() {
+                        (stop.next_ram, stop.next_vram) = (next.ram, next.vram);
+                        if kill_now {
+                            stop.deadline = now;
+                        }
                     }
                 }
                 state => {
@@ -1723,6 +1733,13 @@ fn reserved(job: &Job) -> String {
     s
 }
 
+/// What a job goes back in line for. `None`: as much as it has.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Size {
+    pub ram: Option<u64>,
+    pub vram: Option<u64>,
+}
+
 /// What the last run of a job took.
 #[derive(Debug, Clone, PartialEq)]
 struct Known {
@@ -1731,6 +1748,13 @@ struct Known {
     vram: u64,
     /// It was stopped or killed for its size, so it may need more than that.
     growing: bool,
+}
+
+impl Size {
+    /// The job as it will be then.
+    fn of(&self, job: &Job) -> Job {
+        Job { ram: self.ram.unwrap_or(job.ram), vram: self.vram.unwrap_or(job.vram), ..job.clone() }
+    }
 }
 
 impl Known {
@@ -1813,6 +1837,51 @@ impl Owned {
             return Err(JobError::NotYours(num));
         }
         Ok(job)
+    }
+
+    /// What a running job goes back in line for when `asked` was said. One that
+    /// outgrew its size and says nothing gets what the queue would give it.
+    fn next_size(&self, job: &Job, asked: Size, limits: &Limits) -> Answer<Size> {
+        if job.state != State::Running {
+            return Ok(asked);
+        }
+        let num = job.num;
+        for (what, asked, peak) in [("RAM", asked.ram, job.peak_ram), ("GPU memory", asked.vram, job.peak_vram)] {
+            // What a service holds isn't all this job's.
+            if asked.is_some_and(|n| n < peak) && job.request.in_service().is_none() {
+                return Err(JobError::Refused(format!(
+                    "job {num} has taken {} of {what} already, so {} isn't enough. If it will need less from \
+                     now on, cancel it and submit it with that size",
+                    size(peak),
+                    size(asked.unwrap_or(0))
+                )));
+            }
+        }
+        let (mut ram, mut vram) = match job.pause.as_ref().map(|p| p.why) {
+            Some(PauseWhy::Room { ram, vram }) => (ram, vram),
+            _ => (false, false),
+        };
+        ram |= matches!(job.stop.as_ref().map(|s| s.why), Some(StopWhy::Stuck(_)));
+        ram &= asked.ram.is_none();
+        vram &= asked.vram.is_none();
+        let gpu = self.now.gpus.iter().map(|g| g.total.saturating_sub(limits.reserve_vram)).max().unwrap_or(0);
+        let next = Size {
+            ram: if ram { Some(larger(job.peak_ram, limits, self.now.ram_total).max(job.ram)) } else { asked.ram },
+            vram: if vram {
+                Some(suggested(job.peak_vram + job.peak_vram / 4).min(gpu).max(job.vram))
+            } else {
+                asked.vram
+            },
+        };
+        if asked != Size::default() {
+            let then = next.of(job);
+            let mut need = need_of(&then);
+            need.on = self.beside(&job.request, need.clone()).on;
+            if let Some(why) = self.now.never(&need, limits) {
+                return Err(JobError::Refused(format!("job {num} could never run here with that: {why}")));
+            }
+        }
+        Ok(next)
     }
 
     fn own_mut(&mut self, caller: &Caller, num: i64) -> Answer<&mut Job> {
@@ -2338,7 +2407,7 @@ impl Owned {
             })).collect::<Vec<_>>()),
             "prompts": j.at_service.as_ref().filter(|_| !j.request.maintenance).map(|a| json!({
                 "done": a.done,
-                "failed": a.count(|f| !f.open()),
+                "failed": a.sent.iter().filter(|s| !(s.fate.open() || running && s.client_knows(j.main_exited_at))).count(),
                 "there": a.count(|f| f == Fate::Accepted),
                 "unseen": a.count(|f| f == Fate::Unknown),
             })),
@@ -2354,6 +2423,8 @@ impl Owned {
                 "again": s.again && (!s.why.by_queue() || runs_again(j) || j.request.resumable),
                 "deadline": s.deadline,
                 "by_queue": s.why.by_queue(),
+                "next_ram": s.next_ram,
+                "next_vram": s.next_vram,
             })),
             "paused": j.pause.as_ref().filter(|_| running).map(|p| json!({
                 "at": p.at,
@@ -2625,6 +2696,7 @@ fn finish(
         };
     }
     if known && job.exit == Some(Exit::Code(0)) {
+        shared::believe(job);
         let but = shared::verdict(job);
         end(job, if but.is_some() { State::Failed } else { State::Done }, but, now);
         return Ending::Over;

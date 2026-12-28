@@ -20,8 +20,9 @@ const comfy = await fakeComfy(q.dir);
 const agents = standInAgents(sb.tmp);
 const { url, unit: UNIT, systemctl, outside, start: startService } = comfy;
 
-// client.mjs <prompt json>… [--no-id] [--no-send] [--quit]: send, and wait for
-// each to end unless told to quit.
+// client.mjs <prompt json>… [--no-id] [--no-send] [--quit] [--delete] [--late] [--fail]:
+// send, and wait for each to end unless told to quit. `--delete` its history then,
+// as Comfy Studio does. `--late`: not right after the job's start, which is looked at.
 const CLIENT = join(sb.tmp, "client.mjs");
 fs.writeFileSync(
   CLIENT,
@@ -30,6 +31,7 @@ const args = process.argv.slice(2);
 const on = (f) => args.includes(f);
 const url = process.env.ASM_SERVICE_URL;
 const ids = [];
+if (on("--late")) await new Promise((r) => setTimeout(r, 1500));
 for (const text of args.filter((a) => a.startsWith("{"))) {
   const body = { prompt: JSON.parse(text), client_id: process.env.ASM_SERVICE_CLIENT_ID };
   if (!on("--no-id")) body.prompt_id = execFileSync(${JSON.stringify(DAEMON_BIN)}, ["job", "prompt-id"], { encoding: "utf8" }).trim();
@@ -39,10 +41,13 @@ for (const text of args.filter((a) => a.startsWith("{"))) {
 }
 console.log("sent", ids.length);
 while (!on("--quit") && ids.length) {
-  await new Promise((r) => setTimeout(r, 50));
+  await new Promise((r) => setTimeout(r, 10));
   const h = await (await fetch(url + "/history/" + ids[0])).json();
-  if (h[ids[0]]) ids.shift();
+  if (!h[ids[0]]) continue;
+  if (on("--delete")) await fetch(url + "/history", { method: "POST", body: JSON.stringify({ delete: [ids[0]] }) });
+  ids.shift();
 }
+if (on("--fail")) process.exit(3);
 `,
 );
 const render = (name, prompts, flags = [], more = []) =>
@@ -109,6 +114,19 @@ try {
   await second.done;
   check("a prompt that fails fails the job, though its client said nothing", second.code === 1 && /1 failed/.test(second.err), `${second.code} ${second.err}`);
 
+  // Long enough to be seen in the queue, and over between two looks.
+  const deletes = render("deletes", [{ ms: 6200 }], ["--delete"]);
+  await deletes.done;
+  const kept = await q.show(q.num(deletes));
+  check("a client that deletes the history of its render when it has the result is done", kept.state === "done" && kept.prompts.done === 1, JSON.stringify([kept.state, kept.reason, kept.prompts]));
+
+  // Over before anyone looks, unless a look happens to fall into its 20 ms.
+  const quick = render("quick", [{ ms: 20 }], ["--delete", "--late"]);
+  await Promise.race([quick.done, sleep(14000)]);
+  const fast = await q.show(q.num(quick));
+  check("…also when no look ever saw its render", fast.state === "done" && fast.prompts.done === 1 && quick.code === 0, JSON.stringify([fast.state, fast.reason, fast.prompts, fast.ran_ms]));
+  if (fast.state === "running") await q.job(["cancel", String(fast.num), "--now"]).done;
+
   // ── work from outside, and only the job's own prompts ─────────────────────
   await outside({ ms: 2500 });
   const polite = render("polite", [{ ms: 60000 }, { ms: 60000 }]);
@@ -125,11 +143,11 @@ try {
   await until(async () => (await service()).running === 0);
 
   // ── a client that dies before its prompt is seen ──────────────────────────
-  const lost = render("lost", [{ ms: 10 }], ["--no-send", "--quit"]);
+  const lost = render("lost", [{ ms: 10 }], ["--no-send", "--quit", "--fail"]);
   const l = await q.isState("lost", "running");
   await until(async () => (await q.named("lost"))?.prompts?.unseen === 1);
-  await sleep(2500);
-  check("a prompt nobody has seen keeps the job", (await q.named("lost"))?.state === "running");
+  await sleep(8000);
+  check("a prompt nobody has seen keeps a job that failed", (await q.named("lost"))?.state === "running");
   await q.job(["cancel", String(l.num)]).done;
   await lost.done;
   check("…until it is cancelled", (await q.show(l.num)).state === "cancelled", lost.err);

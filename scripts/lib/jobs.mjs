@@ -147,9 +147,10 @@ print("end", file=log)
 `,
   );
   let logs = 0;
-  const hog = (q, name, flags, mb, seconds) => {
+  const hog = (q, name, flags, mb, seconds, opts = {}) => {
     const log = join(dir, `hog-${logs++}.log`);
     const r = q.run(["--name", name, ...flags], ["python3", HOG, ...mb.map(String)], {
+      ...opts,
       env: { HOG_LOG: log, HOG_FOR: String(seconds) },
     });
     r.log = () => (fs.existsSync(log) ? fs.readFileSync(log, "utf8") : "");

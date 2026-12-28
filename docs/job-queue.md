@@ -410,7 +410,7 @@ so for a job that declared GPU memory.
 | `job keep <id> [--ttl D]` | still needed | a new TTL starts now, as long as the last one unless `--ttl` says otherwise |
 | `job keep <id> --ram S [--vram S]` | what is left should live on, and needs less | the same, and the reservation and hard ceiling come down to that size. The rest is free at once. Only downwards, and refused below what the job holds now plus the margin, where the kernel would kill it |
 | `job cancel <id>` | over, or hung | the job is stopped and everything it held is released |
-| `job cancel --requeue <id>` | needed, but it can wait | the job is asked to save, stopped, released, and queued again |
+| `job cancel --requeue <id>` | needed, but it can wait | the job is asked to save, stopped, released, and queued again, [for more](#going-back-in-line-for-more) with `--ram S` |
 
 **When the command had already exited,** `job cancel` only clears up. The
 processes left behind get `SIGTERM` and are killed 10 seconds later, and the
@@ -492,7 +492,8 @@ RAM, for a job in its own cgroup:
    CLI says so, and ASM types a one-line prompt into the owning session when
    it is idle, the way forum prompts are sent
    (`session_manager/forum_prompt.rs`). The agent knows the job, so it decides
-   whether to wait, cancel, or rerun it smaller. When room appears the daemon
+   whether to wait, cancel it, or give back what it holds and
+   [queue again for more](#going-back-in-line-for-more). When room appears the daemon
    extends the reservation and thaws the job, before it starts anything
    queued.
 4. **One overrunning job is served at a time.** When several jobs are over
@@ -529,6 +530,24 @@ processes through the driver every few seconds.
   promised, and that other job's allocation then fails. This is the one way
   a job can still hurt a neighbour, and it is why a reserve is kept for GPU
   memory too.
+
+### Going back in line for more
+
+A paused job holds its memory for as long as it waits. Its owner can end that
+with `job cancel <id> --requeue [--ram S] [--vram S]`: the job is asked to save,
+stopped, and queued again for the new size. It starts from its checkpoint, or
+from the start if it can't resume.
+
+- **With a size,** that is what it declares from then on, so `job rerun` asks for
+  it too. Refused below what the job has taken already, and above what this
+  host could ever grant.
+- **Without one,** a job that was paused for want of room asks for what it reached
+  plus a quarter, as when the queue stops it. Any other keeps what it has.
+- **It joins the end of the line,** like a job submitted then. A larger size
+  doesn't come with a better place.
+- **A session can't raise a running job's reservation or pause a job.** `extend`
+  and `pause` are the user's: with them, sessions would take room from each other
+  past the line. Going back in line takes none.
 
 ### A pause doesn't give memory back
 
@@ -878,20 +897,22 @@ prompt the job submitted.
   | --- | --- |
   | `GET /queue` | accepted |
   | `GET /history/<id>` | ended, with success or error. This covers a prompt answered from cache that ends between two looks |
-  | neither | `unknown`: perhaps never sent, perhaps refused, perhaps still on its way in. ComfyUI checks a prompt before it queues it, so a client can send one and die before it appears anywhere |
+  | neither, after it was in the queue | gone: taken out, or over and its history deleted. Comfy Studio deletes the history of a render once it has the result, which can be before the next look. If the client was still there, its exit code decides |
+  | neither, and never seen, 5 s after the last of the job's processes ended, and the client exited with success | over between two looks, and its history deleted. The client had its result, so it counts as done |
+  | neither, and never seen | `unknown`: perhaps never sent, perhaps refused, perhaps still on its way in. ComfyUI checks a prompt before it queues it, so a client can send one and die before it appears anywhere |
 
 - **Until every id has an outcome or has been released,** the job keeps the
   slot, its reservation and its place in `job list --mine`, and `job cancel`
   still removes its prompts.
 - **How it ends.** `done` only if the client exited with success and every
-  id ended in success. Any error, any `unknown`, or a client that failed
-  without one confirmed prompt, makes it `failed`, with the reason and the
-  client's exit code.
+  id ended in success, or is gone and the client knows how it ended (above).
+  Any error, any other `unknown`, or a client that failed without one confirmed
+  prompt, makes it `failed`, with the reason and the client's exit code.
 
-**An unknown prompt keeps what the job holds.** Releasing the slot and the
-reservation would be wrong, because the prompt may still be accepted, and
-the slot isn't the only thing at stake. Example: 40 GB free, and the
-unconfirmed render could take ComfyUI up by 22 GB. A build that needs 30 GB
+**An unknown prompt of a client that failed or was killed keeps what the job
+holds.** Releasing the slot and the reservation would be wrong, because the
+prompt may still be accepted, and the slot isn't the only thing at stake.
+Example: 40 GB free, and the unconfirmed render could take ComfyUI up by 22 GB. A build that needs 30 GB
 has to wait. If the 22 GB were released, the build would start, the render
 would arrive after all, and together they would need 52 GB of the 40.
 Noticing the render then is too late: the build already has its RAM.
@@ -1231,7 +1252,7 @@ capability.
 | `service [name]` | a service's state and who holds it |
 | `service restart <instance>` | restart a service when nobody's work is in it, or start one that is down |
 | `show <id>` | one job in full |
-| `cancel [--requeue] [--now] <id>` | cancel a queued job, or stop a running one after asking it to save (own jobs only, for an agent) |
+| `cancel [--requeue [--ram S] [--vram S]] [--now] <id>` | cancel a queued job, or stop a running one after asking it to save (own jobs only, for an agent). `--requeue`: it runs again later, with that much |
 | `keep [--ttl D] [--ram S] [--vram S] <id>` | answer a review: the job is still needed, for another TTL, and with a smaller reservation if one is given (own jobs only, for an agent) |
 | `rerun <id>` | queue a stopped job again from the start (own jobs only, for an agent) |
 | `history [--name N]` | past jobs: declared against measured peak, and the request it suggests |

@@ -129,7 +129,8 @@ pub enum Fate {
     Accepted,
     Done,
     Failed,
-    /// Taken out of the service's queue.
+    /// Gone from the service's queue, and not in its history: taken out, or over
+    /// and its entry deleted.
     Removed,
     /// The service it was sent to is gone, or was started anew.
     Lost,

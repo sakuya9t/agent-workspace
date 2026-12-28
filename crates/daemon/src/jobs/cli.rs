@@ -32,9 +32,10 @@ job when what it needs is free, so jobs don't get each other killed.
   keep <N> [--ttl D] [--ram S] [--vram S]
                        job N is still needed: another TTL, and a smaller
                        reservation if you name one
-  cancel <N> [--now] [--requeue]
+  cancel <N> [--now] [--requeue [--ram S] [--vram S]]
                        take a waiting job out, or stop a running one. With
-                       --requeue it lets others go first and runs again
+                       --requeue it lets others go first and runs again, with
+                       more memory if you name it
   rerun <N>            run an ended job again, as it was submitted
   history [--name N]   what past runs asked for and took, and what to ask for
   fit --ram <peak> …   whether such a job would start now
@@ -99,7 +100,9 @@ Options of run, for a job that may have to stop for others:
 
 A job that outgrows its --ram gets more while there is room. When there is none
 it is paused: it keeps what it holds, stops growing, and goes on by itself when
-another job ends. If every running job waits like that, one is stopped.
+another job ends. If every running job waits like that, one is stopped. Rather
+than wait, you can have it give back what it holds: `cancel <N> --requeue --ram S`
+asks it to save, and puts it back in line for that much.
 
 Never send work to a shared service outside a job, and never stop or restart one
 directly. In a --service job, send every prompt with $ASM_SERVICE_CLIENT_ID as its
@@ -681,7 +684,13 @@ fn follow_through(
         loop {
             // Not held open: a Ctrl-C ends the wait for a service.
             let path = format!("/{num}/follow?seen={}", seen.notices);
-            let Ok(v) = client.get(&path) else { return Ok(code) };
+            // A job that goes back in line is dropped once its `job run` is gone,
+            // so a daemon that restarts just now is waited for here too.
+            let asked = Instant::now();
+            let given_up = || SIGNAL.load(Ordering::SeqCst) != 0 || asked.elapsed() > Duration::from_secs(20);
+            let Ok(v) = client.patiently(|c| c.get(&path), given_up) else {
+                return Ok(code);
+            };
             seen.tell(&v, &say);
             let job = &v["job"];
             // What it sent is still being worked on, or its service comes
@@ -1207,11 +1216,24 @@ fn keep(client: &Client, args: &[String]) -> Outcome {
 }
 
 fn cancel(client: &Client, args: &[String]) -> Outcome {
-    let (n, f) = number(args, &[])?;
+    let (n, f) = number(args, &["ram", "vram"])?;
     let on = |name: &str| f.on.iter().any(|x| x == name);
-    let v = client.post(&format!("/{n}/cancel"), json!({ "now": on("now"), "requeue": on("requeue") }))?;
+    let (ram, vram) = (f.read("ram", parse_size)?, f.read("vram", parse_size)?);
+    if !on("requeue") && (ram.is_some() || vram.is_some()) {
+        return Err(Failure::usage("a size is for the next run of the job: add --requeue"));
+    }
+    let v = client.post(
+        &format!("/{n}/cancel"),
+        json!({ "now": on("now"), "requeue": on("requeue"), "ram": ram, "vram": vram }),
+    )?;
     Ok(if on("requeue") {
-        format!("job {n} is asked to stop. It goes back in line and runs again; its `job run` stays.")
+        let mut then = v["job"].clone();
+        for (now, next) in [("ram", "next_ram"), ("vram", "next_vram")] {
+            if v["job"]["stop"][next].is_u64() {
+                then[now] = v["job"]["stop"][next].clone();
+            }
+        }
+        format!("job {n} is asked to stop. It goes back in line for {} and runs again; its `job run` stays.", asks(&then))
     } else if v["job"]["stopping"] == true {
         format!("job {n} is being stopped. What it holds is free once its processes are gone.")
     } else {

@@ -62,6 +62,8 @@ pub(super) fn begin_stop(
         lent: (job.request.can_save() && !leftovers && lend > 0 && job.request.in_service().is_none())
             .then(|| ceiling(job.ram) + lend),
         again,
+        next_ram: None,
+        next_vram: None,
         asked: false,
     });
     let who = match why {
@@ -221,6 +223,8 @@ pub(super) fn settle(job: &mut Job, host: &dyn Host, papers: &Papers, limits: &L
         if let StopWhy::Stuck(_) = stop.why {
             job.ram = larger(job.peak_ram, limits, total).max(job.ram);
         }
+        job.ram = stop.next_ram.unwrap_or(job.ram);
+        job.vram = stop.next_vram.unwrap_or(job.vram);
         job.gave_way_unsaved |= matches!(stop.why, StopWhy::GiveWay(_)) && !saved;
         requeue(job, after, now);
         let from = if job.resuming || (job.request.resumable && job.saved_at.is_some()) {
@@ -229,9 +233,9 @@ pub(super) fn settle(job: &mut Job, host: &dyn Host, papers: &Papers, limits: &L
             "from the start"
         };
         let line = format!(
-            "{}back in the queue with {} of RAM, to run again {from}",
+            "{}back in the queue with {}, to run again {from}",
             if how.is_empty() { String::new() } else { format!("{how}. It is ") },
-            size(job.ram)
+            reserved(job)
         );
         job.notices.push(line.clone());
         return stop.why.by_queue().then(|| format!("job {}: {line}. Nothing to do.", job.title()));

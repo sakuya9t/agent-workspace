@@ -442,7 +442,18 @@ impl Owned {
                 OnStuck::Stop => " One of them is being stopped.".into(),
             };
         }
-        s += &format!(" You can wait, or `job cancel {}` and run it smaller or later.", j.num);
+        let num = j.num;
+        let next = self.next_size(j, Size::default(), &set.limits).ok().filter(|_| live.main_runs);
+        s += &match next {
+            Some(next) => format!(
+                " You can wait. Or give back what it holds: `job cancel {num} --requeue` puts it back in line \
+                 for {}, or for what you say with --ram, and it runs again {}. `job cancel {num}` if it isn't \
+                 needed.",
+                reserved(&next.of(j)),
+                if j.request.resumable { "from its checkpoint" } else { "from the start" }
+            ),
+            None => format!(" You can wait, or `job cancel {num}`."),
+        };
         Some((s, n))
     }
 }
