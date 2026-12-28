@@ -75,6 +75,8 @@ pub(super) struct JobsNote {
     pub command: String,
     /// The shared services jobs can use, by name.
     pub services: Vec<String>,
+    /// What a session may hold outside the queue, where that is limited.
+    pub session_limit: Option<u64>,
 }
 
 impl JobsNote {
@@ -100,6 +102,14 @@ pub(super) fn jobs_note(note: &JobsNote) -> String {
          `{cmd} who <pid>` says whose a process is; leave it alone when the answer is another session or \
          \"owner unknown\"."
     );
+    let queue = match note.session_limit {
+        Some(max) => format!(
+            "{queue} What this session runs outside the queue may hold {} of RAM together; past that the \
+             kernel kills one of its processes.",
+            crate::jobs::size(max)
+        ),
+        None => queue,
+    };
     match services_note(note) {
         Some(services) => format!("{queue} {services}"),
         None => queue,
@@ -378,7 +388,7 @@ mod tests {
         let note = |forum: Option<&ForumNote>, command: Option<&str>, services: &[&str]| {
             let mut spec = launch(&[]);
             let services = services.iter().map(|s| s.to_string()).collect();
-            let jobs = command.map(|c| JobsNote { command: c.into(), services });
+            let jobs = command.map(|c| JobsNote { command: c.into(), services, session_limit: None });
             super::apply("codex", &mut spec, &dir, None, forum, jobs.as_ref(), &dir.join("unused.md")).unwrap();
             spec.args.join(" ")
         };

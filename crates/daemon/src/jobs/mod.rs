@@ -11,6 +11,7 @@
 //! - [`journal`]: the records, one file for the host.
 //! - [`papers`]: the files by which a job is asked to save, and says it has.
 //! - [`services`]: what jobs may send their work to, and how it is spoken to.
+//! - [`sessions`]: limits for what sessions do outside the queue.
 //! - [`queue`]: the queue, kept by one daemon per host.
 //! - [`forward`]: asking the daemon that keeps the queue, from another one.
 //! - [`cli`]: `asm-daemon job …`.
@@ -25,15 +26,17 @@ mod journal;
 mod papers;
 mod queue;
 mod services;
+pub mod sessions;
 mod settings;
 mod units;
 
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 pub use job::{Exit, Request};
 pub use queue::{Caller, JobError, JobQueue, Paths, Stray, Submitted, What};
-pub use units::size;
+pub use units::{duration, size};
 
 use crate::config::Config;
 
@@ -78,7 +81,11 @@ fn this_host() -> Result<Box<dyn host::Host>, String> {
 pub fn paths(own_data_dir: bool) -> Option<Paths> {
     let dir = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     if let Some(d) = dir("ASM_JOBS_DIR") {
+        // A part of the host's: these are sessions of the host's too.
+        let mut hash = std::hash::DefaultHasher::new();
+        d.hash(&mut hash);
         return Some(Paths {
+            sessions: format!("asm-sessions-{:016x}.slice", hash.finish()),
             owner: d.join("jobs.owner"),
             journal: d.join("jobs.sqlite3"),
             services: d.join("jobs.toml"),
@@ -93,5 +100,6 @@ pub fn paths(own_data_dir: bool) -> Option<Paths> {
         owner: runtime.join("asm/jobs.owner"),
         journal: state.join("asm/jobs.sqlite3"),
         may_own: !own_data_dir,
+        sessions: sessions::SLICE.into(),
     })
 }

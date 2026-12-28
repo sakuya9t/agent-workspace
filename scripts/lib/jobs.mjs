@@ -65,9 +65,16 @@ export function queueOf(sb) {
       const args = ["--user", "list-units", "--all", "--no-legend", "--plain", ...units];
       return spawnSync("systemctl", args, { encoding: "utf8" }).stdout.trim();
     },
-    /** Only this queue's jobs. Their scopes would outlive the sandbox. */
+    /** Last of all. Only what is this queue's: scopes would outlive the sandbox. */
     async clear() {
       for (const j of await jobs().catch(() => [])) await job(["cancel", String(j.num), "--now"]).done;
+      // Its sessions' cgroups, with what detached from them.
+      const logs = fs.readdirSync(sb.tmp).filter((f) => f.endsWith(".log")).map((f) => fs.readFileSync(join(sb.tmp, f), "utf8"));
+      const slices = new Set(logs.join("\n").match(/asm-sessions-[0-9a-f]{16}\.slice/g));
+      // An idle shell ignores SIGTERM, and `stop` alone would wait for it.
+      for (const how of [["kill", "--signal=SIGKILL"], ["stop"]]) {
+        if (slices.size) spawnSync("systemctl", ["--user", ...how, ...slices], { stdio: "ignore" });
+      }
       await sleep(300);
     },
     tail(log = "daemon", lines = 40) {

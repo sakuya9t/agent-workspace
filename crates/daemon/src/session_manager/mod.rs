@@ -48,6 +48,7 @@ mod fork;
 mod forum_prompt;
 mod job_prompt;
 mod unqueued;
+mod limits;
 mod monitor;
 mod resume;
 mod wheel;
@@ -254,6 +255,8 @@ pub struct SessionManager {
     jobs_told_at: Mutex<i64>,
     /// What sessions hold outside the queue (see `unqueued.rs`).
     unqueued: Mutex<unqueued::Unqueued>,
+    /// The cgroups sessions are in (see `limits.rs`).
+    limits: Mutex<limits::SessionLimits>,
 }
 
 /// Where the daemon answers its agents, and the binary that talks to it.
@@ -308,6 +311,7 @@ impl SessionManager {
             jobs: Mutex::new(None),
             jobs_told_at: Mutex::new(0),
             unqueued: Mutex::default(),
+            limits: Mutex::default(),
         }
     }
 

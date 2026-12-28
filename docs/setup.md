@@ -446,6 +446,12 @@ sudo systemctl daemon-reload      # takes effect when the manager next starts
 Both parts are needed: with the first alone, your services become nearly
 unkillable too.
 
+Once the manager is protected, each session also runs in a cgroup of its own
+under it, with a memory limit for what it does outside the queue. Sessions,
+shells included, then end if that manager is stopped: don't run
+`systemctl restart user@<uid>` while any are live. Without the protection they
+stay where they are and have no limit.
+
 **Settings**, in the daemon's environment:
 
 | Variable | Default | |
@@ -467,6 +473,8 @@ unkillable too.
 | `ASM_JOBS_STUCK_WAIT` | `10m` | how long it asks before it stops one |
 | `ASM_JOBS_FLOOR` | `3G` | free RAM below which nothing more is lent, and a service's job that outgrew its size is stopped |
 | `ASM_JOBS_UNQUEUED_RAM` | `5G` | an agent whose session holds this much outside the queue is told to use it. `0`: never |
+| `ASM_JOBS_SESSION_RAM` | `12G`, at most half the RAM | what one session may hold outside the queue. Past it the kernel kills one of the session's processes. `0`: no limit |
+| `ASM_JOBS_ALL_SESSIONS_RAM` | a third of the RAM | what all sessions together may always hold. Past it they get only what is free and not owed to a job. `0`: no limit |
 | `ASM_JOBS_DIR` | — | keep a private queue in this directory, apart from the host's |
 
 A value that can't be read turns the queue off, and `job list` says which.

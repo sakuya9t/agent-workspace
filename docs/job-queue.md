@@ -2,8 +2,8 @@
 
 Status: **JOBS-1, JOBS-UI and JOBS-2 are live** (since 2026-12-27), see
 [As built](#as-built), with ComfyUI as a service that Comfy Studio takes turns
-for. Of JOBS-3, the reminder for unqueued work and the badges are built; the
-limits per session are designed only (2026-12-05).
+for. Of JOBS-3, the reminder for unqueued work and the badges are live since
+2026-12-28; the limits for sessions are built and not live yet.
 Backlog rows **JOBS-1**, **JOBS-UI**, **JOBS-2**, **JOBS-3**. Set-up:
 [`setup.md`](setup.md#the-job-queue).
 
@@ -1054,7 +1054,8 @@ passed on, and ASM's own daemon and holder have that of whichever session
 restarted them, so for those two it isn't used. With nothing to go by the
 answer is "owner unknown", never "nobody's", and the agents are told to leave
 an unknown process alone.
-Sessions in cgroups of their own make this exact
+Where sessions have cgroups of their own the answer is exact, because a process
+that detached is still in its session's
 ([Unqueued work](#unqueued-work-and-limits-per-session)).
 
 **Stopping only what is yours.**
@@ -1435,13 +1436,13 @@ sees the notice.
 
 ### Sessions must not depend on it unprotected
 
-JOBS-3 gives the sessions and the holder cgroups of their own, and those are
-under the same manager. The sessions that outlived it three times on the
-development host would then have died with it, all at once and with the
-holder. A restart of the manager doesn't bring them back.
+JOBS-3 gives the sessions cgroups of their own, and those are under the same
+manager. The sessions that outlived it three times on the development host
+would then have died with it, all at once. A restart of the manager doesn't
+bring them back.
 
-So ASM moves sessions or the holder into such cgroups only on a host where
-the manager is protected as above. Otherwise they stay in the login
+So ASM moves sessions into such cgroups only on a host where the manager is
+protected as above. Otherwise they stay in the login
 session's cgroup. The same goes for a packaged ASM that starts the holder
 with `systemd-run --user --scope` (MVP-PKG).
 
@@ -1656,12 +1657,11 @@ The queue is cooperative. A session that skips it is still counted, because
 admission measures free memory, but nothing holds that session back. Two
 additions close the gap:
 
-- **Sessions in cgroups.** Each session starts in its own scope under
-  `asm.slice`, and the holder in its own scope outside the login session.
-  As it is, every session and the holder share the login session's scope
-  (`session-3.scope`), a known gap recorded in `crates/daemon/src/main.rs`
-  where the holder is spawned. These scopes are under the user's systemd
-  manager, so this needs the manager protected first
+- **Sessions in cgroups.** Each session gets its own scope under
+  `asm-sessions.slice`, with a memory limit, and the slice has one for all of
+  them ([as built](#as-built)). Without that, every session and the holder share
+  the login session's scope (`session-3.scope`). These scopes are under the
+  user's systemd manager, so this needs the manager protected first
   ([why](#sessions-must-not-depend-on-it-unprotected)).
 - **A nudge.** When a session's unqueued processes pass a threshold (default
   5 GB), ASM tells its agent to use the queue.
@@ -2101,13 +2101,12 @@ doesn't take turns.
 - **In the Jobs view:** pause, resume, give room, swap out, the stuck panel
   with `on_stuck`, and the services list with its actions.
 
-**4. JOBS-3: unqueued work.** The badges and the nudge are built
-([As built](#as-built)). They need nothing from the rest.
+**4. JOBS-3: unqueued work.** Built ([As built](#as-built)), but for the last.
 
 - Session badges.
-- Sessions and the holder in their own cgroups, with limits per session and
-  over all sessions. Only where the user's systemd manager is protected.
 - The nudge for unqueued work.
+- Sessions in their own cgroups, with limits per session and over all sessions.
+  Only where the user's systemd manager is protected.
 - An early-OOM daemon as an optional root-level backstop, in the setup docs.
 
 **Not in any stage.**
@@ -2294,6 +2293,50 @@ Tests: `scripts/job-overrun-test.mjs` (jobs that grow, stop, save and go on),
   ([`session-events.md`](session-events.md)), so the page asks for nothing more.
 - **None for the sessions of a daemon that passes jobs on**, for the reason its
   button has no number.
+
+**The limits** (JOBS-3, `jobs/sessions.rs`, and `session_manager/limits.rs` for
+the processes and the notice):
+
+- **Moved, not started there.** The daemon moves each session's processes into
+  `asm-session-<id>.scope` at its next look, every 5 s, and what they start is
+  born there. The holder needn't know of it, so sessions that run when a daemon
+  with limits first starts get theirs without a restart. Of those, only what they
+  take from then on is counted.
+- **Per session: 12 GB,** or half the RAM if that is less. The note tells agents
+  to queue anything over 4 GB, and they are reminded at 5 GB.
+- **All together: a third of the RAM, always.** Beyond that, what is free and
+  neither owed to a running job nor kept back as `ASM_JOBS_FLOOR`. So with no job
+  running they can use the whole machine. When a job takes the room, the limit
+  comes down to 1 GB above what they hold, and doesn't rise with them again.
+- **No soft limit.** Without swap there is nothing to reclaim from a process, so
+  `memory.high` would only make an agent crawl.
+- **The agent goes last.** The kernel kills the largest process, which can be the
+  agent when a limit was reached by many small ones. In a session past half its
+  limit, processes started more than 30 s after the agent are marked to be
+  killed first (`oom_score_adj` 500). A burst that takes less than one look can
+  still get ahead of the mark. `job start` removes it from a job.
+- **The agent is told** once it is idle, with the limit that was reached, and
+  once between two lines the user submits. A shell has nobody to tell. When the
+  agent itself was killed, the session ends as `failed`, and the daemon's log says
+  why.
+- **Only the daemon that keeps the queue** does this. Sessions of a test daemon
+  or a dev stack count to the session that started it. A private queue
+  (`ASM_JOBS_DIR`) has a slice of its own inside the host's.
+- **The holder stays** where it was started. It has no limit there, and outlives
+  the manager, which would do its sessions no good. `scripts/start.sh` and the
+  others start the install's own programs outside the cgroup of the session that
+  runs them.
+- **Not covered:** GPU memory, containers (Docker's, outside every session), and
+  what a session puts into a systemd unit of its own. Of those, the reminder still
+  counts a scope. A session that ends leaves what detached from it running, in its
+  scope.
+- **CPU:** every session has the same weight. Sessions together and jobs together
+  have the same as well.
+- **Rolling back:** an older daemon leaves the scopes and their limits, and no
+  longer moves the one over all sessions. Take that off with
+  `systemctl --user set-property --runtime asm-sessions.slice MemoryMax=infinity`.
+
+Test: `scripts/session-limits-test.mjs`.
 
 **The nudge** (JOBS-3, `session_manager/unqueued.rs`):
 

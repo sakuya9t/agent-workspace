@@ -56,11 +56,12 @@ impl SessionManager {
         Ok(AgentClaim { session_id, token })
     }
 
-    /// The session a process runs in, found by its parents. A process that
-    /// detached from its session isn't found.
+    /// The session a process runs in, found by its parents, or by its cgroup
+    /// once it detached from them. Where sessions have no cgroups of their own
+    /// (`limits.rs`), a process that detached isn't found.
     pub fn session_of_process(&self, pid: u32) -> Result<Option<Session>> {
-        match session_of(pid, &self.session_roots(), parent_of) {
-            Some(id) => self.db.get_session(id),
+        match session_of(pid, &self.session_roots(), parent_of).cloned().or_else(|| session_by_cgroup_of(pid)) {
+            Some(id) => self.db.get_session(&id),
             None => Ok(None),
         }
     }
@@ -150,6 +151,12 @@ pub(super) fn session_of(
     None
 }
 
+/// The session whose cgroup a process is in.
+pub(super) fn session_by_cgroup_of(pid: u32) -> Option<String> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    crate::jobs::sessions::session_in(text.trim_end()).map(str::to_owned)
+}
+
 /// The session whose environment a process has.
 pub(super) fn session_in_environment_of(pid: u32) -> Option<String> {
     // ASM's own programs have the environment of whichever session restarted
@@ -170,7 +177,7 @@ fn session_in(environment: &[u8]) -> Option<&str> {
 }
 
 /// `pid`'s parent, as `/proc` has it now. `None` where there is no `/proc`.
-fn parent_of(pid: u32) -> Option<u32> {
+pub(super) fn parent_of(pid: u32) -> Option<u32> {
     parse_ppid(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
 }
 

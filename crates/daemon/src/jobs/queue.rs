@@ -26,6 +26,7 @@ use super::job::{
 use super::journal::Journal;
 use super::papers::Papers;
 use super::services::{Fate, Maintenance};
+use super::sessions::{self, Rules};
 use super::settings::{OnStuck, Settings};
 use super::units::{duration, size};
 pub use containers::Stray;
@@ -75,6 +76,8 @@ pub struct Paths {
     /// Whether this daemon may keep the queue, or only passes requests on to
     /// the one that does.
     pub may_own: bool,
+    /// The slice its sessions are put in.
+    pub sessions: String,
 }
 
 /// Who is asking: a session, or the user outside every session.
@@ -348,6 +351,27 @@ impl JobQueue {
     /// told of it. 0: however much.
     pub fn unqueued_limit(&self) -> u64 {
         self.settings.unqueued_ram
+    }
+
+    /// What sessions may hold outside the queue, as things are now. Whether they
+    /// may be moved is asked apart, since it takes a program to. `None` for a
+    /// daemon that doesn't keep the queue: it can't tell what jobs are owed, and
+    /// its sessions count to whatever it was started in.
+    pub fn session_rules(&self) -> Option<Rules> {
+        let owed: u64 = {
+            let o = self.owned.lock();
+            o.as_ref()?.running().iter().map(|r| r.need.ram.saturating_sub(r.held_ram)).sum()
+        };
+        let (total, free) = self.host.as_deref()?.memory().ok()?;
+        let (one, all) = sessions::limits(total, self.settings.session_ram, self.settings.all_sessions_ram);
+        let spare = free.saturating_sub(owed + self.settings.floor);
+        Some(Rules { slice: self.paths.as_ref()?.sessions.clone(), one, all, spare, may_move: false })
+    }
+
+    /// Whether what is under the user's systemd manager outlives a shortage of
+    /// memory.
+    pub fn manager_is_protected(&self) -> bool {
+        self.host.as_deref().map(|h| h.manager()).is_some_and(|m| m.up && m.protected)
     }
 
     /// The daemon that keeps the queue, when it is another. Its answers may

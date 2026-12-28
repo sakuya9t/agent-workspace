@@ -353,6 +353,7 @@ fn open(host: &Fake, dir: &std::path::Path, settings: Settings) -> Arc<JobQueue>
         journal: dir.join("jobs.sqlite3"),
         services: dir.join("jobs.toml"),
         may_own: true,
+        sessions: "asm-sessions.slice".into(),
     };
     let mut q = JobQueue::new(Ok(Box::new(host.clone())), Some(paths), settings, "node".into());
     q.clock = clock;
@@ -1082,6 +1083,7 @@ fn a_daemon_that_may_not_keep_the_queue_finds_the_one_that_does() {
         journal: r.dir.join("never.sqlite3"),
         services: r.dir.join("jobs.toml"),
         may_own: false,
+        sessions: "asm-sessions.slice".into(),
     };
     let host = Box::new(r.host.clone());
     let q = Arc::new(JobQueue::new(Ok(host), Some(paths), Settings::default(), "dev".into()));
@@ -1102,6 +1104,7 @@ fn a_daemon_that_may_not_keep_the_queue_never_takes_it() {
         journal: r.dir.join("free.sqlite3"),
         services: r.dir.join("jobs.toml"),
         may_own: false,
+        sessions: "asm-sessions.slice".into(),
     };
     let host = Box::new(r.host.clone());
     let q = Arc::new(JobQueue::new(Ok(host), Some(paths), Settings::default(), "dev".into()));

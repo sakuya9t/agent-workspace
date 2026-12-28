@@ -624,6 +624,11 @@ win_pid_alive() {
 # its own (no window), its own process group and — where allowed — its own job,
 # so Ctrl-C in this terminal, or closing it, does not take it down; and which
 # reports the real Windows pid (`$!` under MSYS is not one).
+#
+# An agent may be what runs this script. The install's own programs are not part
+# of its session: they get neither its credentials nor its cgroup, which has a
+# memory limit for the session's work (docs/job-queue.md → Unqueued work). A dev
+# stack is the session's work and stays.
 asm_spawn() {
   local log="$1" pidfile="$2" cwd=""
   shift 2
@@ -635,6 +640,13 @@ asm_spawn() {
   else
     (
       if [ -n "$cwd" ]; then cd "$cwd"; fi
+      unset ASM_SESSION_ID ASM_AGENT_TOKEN
+      if [ "$ASM_DATA_DIR" = "$HOME/.local/share/asm" ] \
+        && grep -qs '/asm-session-[^/]*\.scope' /proc/self/cgroup \
+        && systemd-run --user --scope --quiet true 2>/dev/null; then
+        # It becomes the program, under the same pid.
+        set -- systemd-run --user --scope --quiet --slice=asm.slice -- "$@"
+      fi
       nohup "$@" >>"$log" 2>&1 </dev/null &
       echo $! > "$pidfile"
     )

@@ -301,8 +301,8 @@ export async function createSandbox(name = "asm-test") {
     logPath: (n) => join(tmp, `${n}.log`),
 
     /** The holder. Only sidecar/durability tests need this. Detached: it must outlive the daemon. */
-    async startAsmux() {
-      startProc("asmux", ASMUX_BIN, {}, { detached: true });
+    async startAsmux(extraEnv = {}) {
+      startProc("asmux", ASMUX_BIN, extraEnv, { detached: true });
       for (let i = 0; i < 50 && !sb.holderUp(); i++) await sleep(100);
       if (!sb.holderUp()) {
         throw new Error(`asmux never came up at ${socket} — see ${sb.logPath("asmux")}`);

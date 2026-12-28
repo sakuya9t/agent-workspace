@@ -18,7 +18,8 @@
 use super::*;
 use crate::jobs::size;
 
-const LOOK_EVERY_MS: i64 = 10_000;
+/// Every second tick of the coordinator, 10 s. A tick can come a few ms early.
+const LOOK_EVERY_MS: i64 = 9_500;
 /// What holds less isn't placed. A session's many small tools stay far below
 /// any limit worth setting.
 const SMALL: u64 = 16 << 20;
@@ -237,12 +238,16 @@ fn exactly(procs: &[Proc], unshared: impl Fn(u32) -> Option<u64>) -> (u64, Strin
 }
 
 /// Every process there is. None where there is no `/proc`.
-fn processes() -> HashMap<u32, Proc> {
+pub(super) fn pids() -> Vec<u32> {
     let entries = std::fs::read_dir("/proc").into_iter().flatten().flatten();
-    entries
-        .filter_map(|e| {
-            let pid = e.file_name().to_str()?.parse().ok()?;
-            let status = std::fs::read_to_string(e.path().join("status")).ok()?;
+    entries.filter_map(|e| e.file_name().to_str()?.parse().ok()).collect()
+}
+
+fn processes() -> HashMap<u32, Proc> {
+    pids()
+        .into_iter()
+        .filter_map(|pid| {
+            let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
             Some((pid, parse_status(pid, &status)?))
         })
         .collect()

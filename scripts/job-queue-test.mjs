@@ -294,7 +294,7 @@ async function reviewed() {
   tell(a, "setsid sh -c 'sleep 299 >/dev/null 2>&1 & echo $!'");
   const orphan = Number((await ran(a, "sleep 299"))?.out);
   const whose = async () => (await job(["who", String(orphan)]).done).out;
-  check("a process that left its session is still traced to it", (await until(async () => (await whose()).includes("probably started by"))) && (await whose()).includes(`claude (${a.id.slice(0, 8)})`), await whose());
+  check("a process that left its session is still traced to it", (await until(async () => /was (probably )?started by/.test(await whose()))) && (await whose()).includes(`claude (${a.id.slice(0, 8)})`), await whose());
   process.kill(orphan);
 }
 

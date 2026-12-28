@@ -102,7 +102,7 @@ pub trait Host: Send + Sync {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::LinuxHost;
+pub use linux::{LinuxHost, Systemd};
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -117,6 +117,7 @@ mod linux {
     use nix::sys::signal::{kill, Signal};
     use nix::unistd::Pid;
 
+    use super::super::sessions::{Cgroups, KILL_FIRST};
     use super::*;
 
     const CGROUPS: &str = "/sys/fs/cgroup";
@@ -232,13 +233,9 @@ mod linux {
             if pids.is_empty() {
                 return None;
             }
-            let stat = read("memory.stat");
-            let part = |k: &str| field(&stat, k).unwrap_or(0);
-            let current: u64 = read("memory.current").trim().parse().unwrap_or(0);
-            let cache = part("file").saturating_sub(part("shmem")) + part("slab_reclaimable");
             Some(Group {
                 pids,
-                held: current.saturating_sub(cache),
+                held: held_in(&dir).unwrap_or(0),
                 cpu_us: field(&read("cpu.stat"), "usage_usec").unwrap_or(0),
                 oom_kills: field(&read("memory.events"), "oom_kill").unwrap_or(0),
                 frozen: read("cgroup.freeze").trim() == "1",
@@ -431,6 +428,128 @@ mod linux {
         }
     }
 
+    /// The cgroups of sessions, under the user's systemd manager.
+    pub struct Systemd;
+
+    impl Cgroups for Systemd {
+        fn of(&self, pid: u32) -> Option<String> {
+            let text = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+            text.lines().find_map(|l| l.strip_prefix("0::")).map(str::to_owned)
+        }
+
+        fn make(&self, unit: &str, slice: &str, pid: u32, max: Option<u64>) -> Result<()> {
+            let scope = format!("{unit}.scope");
+            let (pid_arg, max_arg) = (pid.to_string(), max.unwrap_or(0).to_string());
+            // Delegated, or systemd lets no more processes in later. It also
+            // keeps systemd from ending the scope when one is killed in it.
+            let mut props = vec![
+                vec!["PIDs", "au", "1", &pid_arg],
+                vec!["Slice", "s", slice],
+                vec!["Description", "s", "An ASM session"],
+                vec!["Delegate", "b", "true"],
+                vec!["CollectMode", "s", "inactive-or-failed"],
+            ];
+            if max.is_some() {
+                props.push(vec!["MemoryMax", "t", &max_arg]);
+            }
+            let count = props.len().to_string();
+            let mut args = vec!["StartTransientUnit", "ssa(sv)a(sa(sv))", &scope, "fail", &count];
+            args.extend(props.iter().flatten());
+            args.push("0");
+            to_systemd(&args)?;
+            // It has only taken the order.
+            let until = Instant::now() + Duration::from_secs(2);
+            while !self.of(pid).is_some_and(|c| c.ends_with(&scope)) {
+                if Instant::now() >= until {
+                    bail!("systemd didn't move process {pid} into {scope}");
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        }
+
+        fn join(&self, unit: &str, pids: &[u32]) -> Result<()> {
+            let (scope, count) = (format!("{unit}.scope"), pids.len().to_string());
+            let pids: Vec<String> = pids.iter().map(u32::to_string).collect();
+            let mut args = vec!["AttachProcessesToUnit", "ssau", &scope, "", &count];
+            args.extend(pids.iter().map(String::as_str));
+            to_systemd(&args)
+        }
+
+        fn held(&self, cgroup: &str) -> Option<u64> {
+            held_in(&any_dir(cgroup)?)
+        }
+
+        fn max(&self, cgroup: &str) -> Option<Option<u64>> {
+            let text = std::fs::read_to_string(any_dir(cgroup)?.join("memory.max")).ok()?;
+            match text.trim() {
+                "max" => Some(None),
+                n => n.parse().ok().map(Some),
+            }
+        }
+
+        fn set_max(&self, unit: &str, max: Option<u64>) -> Result<()> {
+            let max = format!("MemoryMax={}", max.map_or("infinity".into(), |n| n.to_string()));
+            let args = ["--user", "set-property", "--runtime", &format!("{unit}.scope"), &max];
+            run("systemctl", &args, Duration::from_secs(5)).map(|_| ())
+        }
+
+        fn set_slice_max(&self, cgroup: &str, max: Option<u64>) -> Result<()> {
+            // Written past systemd, which would be a program to start each time.
+            // When systemd puts its own value back, the next look sees it.
+            let name = cgroup.rsplit('/').next().unwrap_or_default();
+            let dir = any_dir(cgroup).filter(|_| name.starts_with("asm-sessions") && name.ends_with(".slice"));
+            let dir = dir.ok_or_else(|| anyhow!("{cgroup} isn't the sessions'"))?;
+            std::fs::write(dir.join("memory.max"), max.map_or("max".into(), |n| n.to_string()))
+                .with_context(|| format!("writing the limit of {cgroup}"))
+        }
+
+        fn events(&self, cgroup: &str, own: bool) -> Option<(u64, u64)> {
+            let file = if own { "memory.events.local" } else { "memory.events" };
+            let text = std::fs::read_to_string(any_dir(cgroup)?.join(file)).ok()?;
+            Some((field(&text, "oom")?, field(&text, "oom_kill")?))
+        }
+
+        fn pids(&self, cgroup: &str) -> Vec<u32> {
+            let mut pids = Vec::new();
+            if let Some(dir) = any_dir(cgroup) {
+                collect_pids(&dir, 0, &mut pids);
+            }
+            pids
+        }
+
+        fn started(&self, pid: u32) -> Option<u64> {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            Some(parse_stat(&stat)?.1 / TICKS_PER_SEC)
+        }
+
+        fn kill_first(&self, pid: u32) {
+            // What it starts inherits it, and `job start` takes it back.
+            let _ = std::fs::write(format!("/proc/{pid}/oom_score_adj"), KILL_FIRST);
+        }
+    }
+
+    fn to_systemd(call: &[&str]) -> Result<()> {
+        let mut args = vec![
+            "--user",
+            "call",
+            "org.freedesktop.systemd1",
+            "/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager",
+        ];
+        args.extend(call);
+        run("busctl", &args, Duration::from_secs(5)).map(|_| ())
+    }
+
+    /// RAM in a cgroup that the kernel can't take back.
+    fn held_in(dir: &Path) -> Option<u64> {
+        let current: u64 = std::fs::read_to_string(dir.join("memory.current")).ok()?.trim().parse().ok()?;
+        let stat = std::fs::read_to_string(dir.join("memory.stat")).ok()?;
+        let part = |k: &str| field(&stat, k).unwrap_or(0);
+        let cache = part("file").saturating_sub(part("shmem")) + part("slab_reclaimable");
+        Some(current.saturating_sub(cache))
+    }
+
     /// The directory of one of our own job cgroups. The path comes from the
     /// journal and from `/proc`; anything else is refused, since what is found
     /// here may be killed or frozen.
@@ -498,7 +617,7 @@ mod linux {
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .with_context(|| format!("running {program}"))?;
         let status = wait(&mut child, limit).with_context(|| program.to_string())?;
@@ -507,7 +626,11 @@ mod linux {
             pipe.read_to_string(&mut out)?;
         }
         if !status.success() {
-            bail!("{program} {} failed ({status})", args.join(" "));
+            let mut why = String::new();
+            if let Some(mut pipe) = child.stderr.take() {
+                let _ = pipe.read_to_string(&mut why);
+            }
+            bail!("{program} {} failed ({status}): {}", args.join(" "), why.trim());
         }
         Ok(out)
     }

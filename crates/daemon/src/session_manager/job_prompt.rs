@@ -1,7 +1,8 @@
 //! Typing what the job queue has to say into the sessions it is for
 //! (docs/job-queue.md → How sessions reach it): a review of a job, that jobs
 //! were lost, and once, to an agent that was started without it, the note
-//! about the queue itself. Heavy work outside the queue is `unqueued.rs`.
+//! about the queue itself. Heavy work outside the queue is `unqueued.rs`, and
+//! what is killed at a limit `limits.rs`.
 //!
 //! Called with the forum's tick, and under the same rule: the agent is idle
 //! and nobody has typed into it for [`copilot::USER_TYPING_GRACE`]. Prompts
@@ -29,6 +30,7 @@ impl SessionManager {
         Some(JobsNote {
             command: format!("{} job", shell_word(&api.cli.to_string_lossy())),
             services: jobs.service_names(),
+            session_limit: self.session_limit(),
         })
     }
 
@@ -65,7 +67,9 @@ impl SessionManager {
             }
         }
         self.introduce_jobs(now);
-        if let Some(note) = self.agent_api.lock().clone().and_then(|api| self.jobs_note(&api)) {
+        let note = self.agent_api.lock().clone().and_then(|api| self.jobs_note(&api));
+        self.limits_tick(now, &jobs, note.as_ref().map(|n| n.command.as_str()));
+        if let Some(note) = note {
             self.unqueued_tick(now, jobs.unqueued_limit(), &note.command);
         }
     }

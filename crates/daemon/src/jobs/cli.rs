@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use super::sessions::KILL_FIRST;
 use super::units::{duration, parse_duration, parse_size, size};
 use crate::auth::AGENT_CLAIM_ROUTE;
 use crate::forum_cli::local_daemon_url;
@@ -873,6 +874,11 @@ fn start(client: &Client, args: &[String]) -> Result<i32, Failure> {
         let if_down = flags.command.first().is_some_and(|w| w == START);
         slow.post(&format!("/services/{service}/restart"), json!({ "job": num, "if_down": if_down }))?;
         return Ok(0);
+    }
+    // From a session near its limit: that is none of the job's.
+    let mark = "/proc/self/oom_score_adj";
+    if std::fs::read_to_string(mark).is_ok_and(|v| v.trim() == KILL_FIRST) {
+        let _ = std::fs::write(mark, "0");
     }
     exec(&flags.command, &env)
 }

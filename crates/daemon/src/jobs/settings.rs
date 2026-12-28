@@ -28,6 +28,11 @@ pub struct Settings {
     /// A session that holds this much RAM outside the queue is told to use it.
     /// 0: none is.
     pub unqueued_ram: u64,
+    /// The limit of one session's processes outside the queue, and what all
+    /// sessions together may always hold. 0: none. `None`: by the machine's
+    /// size ([`super::sessions::limits`]).
+    pub session_ram: Option<u64>,
+    pub all_sessions_ram: Option<u64>,
 }
 
 /// Every running job waits for room, and none is left to end.
@@ -64,6 +69,8 @@ impl Default for Settings {
             floor: 3 << 30,
             grant_ms: MIN / 2,
             unqueued_ram: 5 << 30,
+            session_ram: None,
+            all_sessions_ram: None,
         }
     }
 }
@@ -92,6 +99,11 @@ impl Settings {
         size("ON_STOP_RAM", &mut s.on_stop_ram)?;
         size("FLOOR", &mut s.floor)?;
         size("UNQUEUED_RAM", &mut s.unqueued_ram)?;
+        for (name, to) in [("SESSION_RAM", &mut s.session_ram), ("ALL_SESSIONS_RAM", &mut s.all_sessions_ram)] {
+            let mut given = u64::MAX;
+            size(name, &mut given)?;
+            *to = (given != u64::MAX).then_some(given);
+        }
         let time = |name: &str, to: &mut i64| match value(name) {
             Some((key, v)) => parse_duration(&v).map(|n| *to = n).map_err(|e| format!("{key}: {e}")),
             None => Ok(()),
@@ -163,9 +175,12 @@ mod tests {
             "ASM_JOBS_RESERVE_VRAM" => Some("0".into()),
             "ASM_JOBS_TTL_MIN" => Some("1s".into()),
             "ASM_JOBS_ON_NO_ANSWER" => Some("stop".into()),
+            "ASM_JOBS_SESSION_RAM" => Some("20G".into()),
+            "ASM_JOBS_ALL_SESSIONS_RAM" => Some("0".into()),
             _ => None,
         })
         .unwrap();
+        assert_eq!((s.session_ram, s.all_sessions_ram), (Some(20 << 30), Some(0)));
         assert_eq!((s.limits.reserve_ram, s.limits.reserve_vram), (2 << 30, 0));
         assert!(s.stop_on_no_answer);
         assert_eq!(s.ttl(Some(5)), 1_000);
