@@ -7,7 +7,7 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::source_control::{MergeConflict, RebaseConflict};
+use crate::source_control::{MergeConflict, RebaseConflict, SourceControl, MAX_PREVIEW_BYTES};
 
 use super::paste::sniff_image_mime;
 use super::{AppError, AppState};
@@ -124,20 +124,20 @@ pub enum DiffSide {
 
 #[derive(Debug, Deserialize)]
 pub struct FileParams {
-    path: String,
+    pub(super) path: String,
     /// When set, preview the file as it existed at this commit rather than the
     /// working-tree version.
     #[serde(default)]
-    commit: Option<String>,
+    pub(super) commit: Option<String>,
     /// Which side of the diff to fetch (default `after`).
     #[serde(default)]
-    side: DiffSide,
+    pub(super) side: DiffSide,
 }
 
 /// A client-supplied commit reaches git as a positional argument and, for the
 /// "before" side, as the base of a `<hash>^` parent expression. Restricting it
 /// to a bare hash here blocks both option injection and revision expressions.
-fn check_commit(commit: Option<&str>) -> Result<(), AppError> {
+pub(super) fn check_commit(commit: Option<&str>) -> Result<(), AppError> {
     match commit {
         Some(h) if !crate::source_control::is_commit_hash(h) => Err(AppError(
             StatusCode::BAD_REQUEST,
@@ -147,30 +147,48 @@ fn check_commit(commit: Option<&str>) -> Result<(), AppError> {
     }
 }
 
+/// Where one side of a diff is read from.
+pub(super) enum Version {
+    WorkingTree,
+    /// A bare commit hash.
+    Commit(String),
+}
+
+/// The version a side stands for, or `None` for a side that has none at all: the
+/// "before" of an empty repo, or of a root commit. `resolve_commit` only ever
+/// sees controlled expressions.
+pub(super) fn version_of(
+    scm: &dyn SourceControl,
+    cwd: &std::path::Path,
+    side: DiffSide,
+    commit: Option<&str>,
+) -> anyhow::Result<Option<Version>> {
+    Ok(match (side, commit) {
+        (DiffSide::After, None) => Some(Version::WorkingTree),
+        (DiffSide::After, Some(h)) => Some(Version::Commit(h.to_string())),
+        (DiffSide::Before, None) => scm.resolve_commit(cwd, "HEAD")?.map(Version::Commit),
+        (DiffSide::Before, Some(h)) => {
+            scm.resolve_commit(cwd, &format!("{h}^"))?.map(Version::Commit)
+        }
+    })
+}
+
 /// Read one side of a file, as `file_bytes` wants it: `Ok(None)` both for a side
-/// that has no version at all (a new file's "before", a root commit's parent)
-/// and for a path absent at the resolved revision. Callers turn that into a 404.
-/// `resolve_commit` only ever sees controlled expressions.
+/// that has no version at all and for a path absent at the resolved revision.
+/// Callers turn that into a 404.
 fn read_side(
-    scm: &dyn crate::source_control::SourceControl,
+    scm: &dyn SourceControl,
     cwd: &std::path::Path,
     path: &str,
     side: DiffSide,
     commit: Option<&str>,
 ) -> anyhow::Result<Option<Vec<u8>>> {
-    let rev: Option<String> = match (side, commit) {
-        (DiffSide::After, None) => None,
-        (DiffSide::After, Some(h)) => Some(h.to_string()),
-        (DiffSide::Before, None) => match scm.resolve_commit(cwd, "HEAD")? {
-            Some(h) => Some(h),
-            None => return Ok(None), // empty repo — no prior version
-        },
-        (DiffSide::Before, Some(h)) => match scm.resolve_commit(cwd, &format!("{h}^"))? {
-            Some(h) => Some(h),
-            None => return Ok(None), // root commit — no parent version
-        },
+    let commit = match version_of(scm, cwd, side, commit)? {
+        None => return Ok(None),
+        Some(Version::WorkingTree) => None,
+        Some(Version::Commit(hash)) => Some(hash),
     };
-    scm.file_bytes(cwd, path, rev.as_deref())
+    scm.file_bytes(cwd, path, commit.as_deref(), MAX_PREVIEW_BYTES)
 }
 
 /// Serve one side of a changed file's inline preview (images in the diff
@@ -180,7 +198,8 @@ fn read_side(
 /// vector via a mislabelled extension. (Whole-file *text* is served as JSON by
 /// `content` below, where no Content-Type is under the caller's influence.) A
 /// side that has no content (a new file's "before", or a deleted file's "after")
-/// is a 404 the client renders as a one-sided diff.
+/// is a 404 the client renders as a one-sided diff. Videos, sounds and HTML pages
+/// go through `page_preview::open_version` instead.
 pub async fn file(
     State(state): State<AppState>,
     Path(id): Path<String>,

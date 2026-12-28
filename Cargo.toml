@@ -32,6 +32,8 @@ portable-pty = "0.8"
 vt100 = "0.15"
 uuid = { version = "1", features = ["v4"] }
 anyhow = "1"
+# Already resolved through tower-http, which types the files it serves by it.
+mime_guess = "2"
 thiserror = "1"
 futures = "0.3"
 directories = "5"

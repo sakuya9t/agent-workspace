@@ -62,6 +62,43 @@ export const TINY_PNG = Buffer.from(
   "base64",
 );
 
+/** Two seconds of red, 64x48. WebM: a Chromium without the paid codecs plays it. */
+export const TINY_WEBM = Buffer.from(
+  "GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwEAAAAAAAMZEU2bdLpNu4tTq4QVSalmU6yBoU27i1OrhBZU" +
+  "rmtTrIHYTbuMU6uEElTDZ1OsggEeTbuMU6uEHFO7a1OsggLx7AEAAAAAAABZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" +
+  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmsirXsYMPQkBNgI1M" +
+  "YXZmNTkuMjcuMTAwV0GNTGF2ZjU5LjI3LjEwMESJiECfQAAAAAAAFlSua8GuAQAAAAAAADjXgQFzxYg7TnqioyClJ5yBACK1nIN1" +
+  "bmSIgQCGhVZfVlA4g4EBI+ODhAvrwgDgibCBQLqBMJqBAhJUw2f9c3OgY8CAZ8iaRaOHRU5DT0RFUkSHjUxhdmY1OS4yNy4xMDBz" +
+  "c9djwItjxYg7TnqioyClJ2fIoUWjh0VOQ09ERVJEh5RMYXZjNTkuMzcuMTAwIGxpYnZweGfIokWjiERVUkFUSU9ORIeUMDA6MDA6" +
+  "MDIuMDAwMDAwMDAwAAAfQ7Z1QUvngQCjwoEAAICQAwCdASpAADAAAEcIhYWIhYSIAgICdaoD+AP6Agc7eeLPMx5eAP79bvP/45k3" +
+  "MMT/jm3/8WE8DijI//FRAKOWgQDIANEBAAEQEAAYABhYL/QACIwAAKOWgQGQANEBAAEQEAAYABhYL/QACIwAAKOWgQJYANEBAAEQ" +
+  "EAAYABhYL/QACIwAAKOWgQMgANEBAAEQEAAYABhYL/QACIwAAKPCgQPogJADAJ0BKkAAMAAARwiFhYiFhIgCAgJ1qgP4A/oCBzt5" +
+  "4s8zHl4A/v1u8//jmTcwxP+Obf/xYTwOKMj/8VEAo5aBBLAA0QEAARAQABgAGFgv9AAIjAAAo5aBBXgA0QEAARAQABgAGFgv9AAI" +
+  "jAAAo5aBBkAA0QEAARAQABgAGFgv9AAIjAAAo5aBBwgA0QEAARAQABgAGFgv9AAIjAAAHFO7a6O7j7OBALeK94EB8YIBoPCBA7uQ" +
+  "s4ID6LeK94EB8YIBoPCBpw==",
+  "base64",
+);
+
+/** A 440 Hz tone: 8-bit mono WAV, 8 kHz. */
+export function makeWav(seconds = 2) {
+  const rate = 8000;
+  const head = Buffer.alloc(44);
+  head.write("RIFF", 0, "latin1");
+  head.writeUInt32LE(36 + rate * seconds, 4);
+  head.write("WAVEfmt ", 8, "latin1");
+  head.writeUInt32LE(16, 16); // length of the format chunk
+  head.writeUInt16LE(1, 20); // PCM
+  head.writeUInt16LE(1, 22); // channels
+  head.writeUInt32LE(rate, 24);
+  head.writeUInt32LE(rate, 28); // bytes per second
+  head.writeUInt16LE(1, 32); // bytes per sample
+  head.writeUInt16LE(8, 34); // bits per sample
+  head.write("data", 36, "latin1");
+  head.writeUInt32LE(rate * seconds, 40);
+  const tone = Buffer.from(Array.from({ length: rate * seconds }, (_, i) => 128 + Math.round(60 * Math.sin((2 * Math.PI * 440 * i) / rate))));
+  return Buffer.concat([head, tone]);
+}
+
 /**
  * An image link opens a preview dialog. Press its Download button once the image
  * has arrived; false if no dialog (or no image) came. `page` is `openPage()`'s.

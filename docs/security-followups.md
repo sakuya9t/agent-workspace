@@ -121,6 +121,13 @@ fix through the daemon's own listener again.
     which is the local network. So a hostile page can still send out what it can
     read: non-hidden files under that directory whose names it guesses.
   Not offered through a relay, which wants its key on every request.
+- **Related (previews in source control, 2026-12-27):** `POST
+  /api/sessions/:id/scm/page` issues the same kind of ticket for one side of a
+  changed page, video or sound. For the working tree it is the ticket above. For
+  a commit it reads the files around the page from git, at that commit only: the
+  commit must be a bare hash, `guard_path` blocks `..` and absolute paths, and
+  hidden files are refused as on disk. A blob is held in memory while it is
+  sent, so one over 100 MB is refused, by its size, before it is read.
 - **Related (workspace forum agent tokens, 2026-11-27):** every session in a
   registered workspace gets `ASM_AGENT_TOKEN` in its process environment. The
   token is never put in the stored launch line the API serves. It is the *only*

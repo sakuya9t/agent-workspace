@@ -187,6 +187,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/sessions/:id/scm/diff", get(scm::diff))
         .route("/api/sessions/:id/scm/file", get(scm::file))
         .route("/api/sessions/:id/scm/content", get(scm::content))
+        .route("/api/sessions/:id/scm/page", post(page_preview::open_version))
         .route("/api/sessions/:id/scm/log", get(scm::log))
         .route("/api/sessions/:id/scm/commit", get(scm::commit))
         .route("/api/sessions/:id/scm/branches", get(scm::branches))
@@ -1781,6 +1782,117 @@ mod tests {
         let data = call(from_page(anonymous(format!("{base}shots/clip.mp4")))).await;
         assert_eq!(data.status(), StatusCode::OK);
         assert_eq!(data.headers()["access-control-allow-origin"], "*");
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Either side of a change opens as a preview, and a page from a commit finds
+    /// that commit's files around it, whatever is on disk by now.
+    #[tokio::test]
+    async fn router_previews_both_sides_of_a_change() {
+        let (app, dir, manager) = test_router_and_manager(None);
+        let cwd = dir.join("work");
+        let git = |args: &[&str]| {
+            let identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+            let out = std::process::Command::new("git")
+                .args(identity)
+                .args(args)
+                .current_dir(&cwd)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let write = |path: &str, text: &str| {
+            let path = cwd.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("docs/a 1.html", "<h1>old</h1>");
+        write("docs/a.css", "old");
+        write("clip.mp4", "0123456789");
+        write(".out/b.html", "hidden folder");
+        write(".env", "SECRET=1");
+        git(&["init", "-q"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "one"]);
+        let first = git(&["rev-parse", "HEAD"]);
+        write("docs/a 1.html", "<h1>new</h1>");
+        write("docs/a.css", "new");
+        write("fresh.wav", "sound");
+        std::fs::remove_file(cwd.join("clip.mp4")).unwrap();
+        std::fs::remove_dir_all(cwd.join(".out")).unwrap();
+        insert_session_at(&manager, "s1", &cwd);
+
+        let call = |req: Request<Body>| {
+            let app = app.clone();
+            async move { app.oneshot(req).await.unwrap() }
+        };
+        let anonymous = |uri: String| Request::builder().uri(uri).body(Body::empty()).unwrap();
+        let open = |body: Value| call(local("POST", "/api/sessions/s1/scm/page", Some(body)));
+        let base = |opened: &Value| opened["base"].as_str().unwrap().to_string();
+        let text = |r: axum::response::Response| async move {
+            assert_eq!(r.status(), StatusCode::OK);
+            String::from_utf8(to_bytes(r.into_body(), 1024).await.unwrap().to_vec()).unwrap()
+        };
+
+        for (body, version) in [
+            (serde_json::json!({ "path": "docs/a 1.html" }), "new"),
+            (serde_json::json!({ "path": "docs/a 1.html", "side": "before" }), "old"),
+            (serde_json::json!({ "path": "docs/a 1.html", "commit": first.as_str() }), "old"),
+        ] {
+            let opened = json(open(body).await).await;
+            assert_eq!(opened["path"], "docs/a 1.html");
+            let page = call(anonymous(format!("{}docs/a%201.html", base(&opened)))).await;
+            assert_eq!(page.headers()["content-type"], "text/html");
+            let policy = page.headers()["content-security-policy"].to_str().unwrap();
+            assert!(policy.starts_with("sandbox allow-scripts "), "{policy}");
+            assert_eq!(text(page).await, format!("<h1>{version}</h1>"));
+            let css = call(anonymous(format!("{}docs/a.css", base(&opened)))).await;
+            assert_eq!(css.headers()["content-type"], "text/css");
+            assert_eq!(text(css).await, version);
+            for refused in [".env", "%2e%2e/data/asm.sqlite3", "docs/none.css"] {
+                let r = call(anonymous(format!("{}{refused}", base(&opened)))).await;
+                assert!(r.status().is_client_error(), "{refused}: {}", r.status());
+            }
+        }
+
+        // A deleted video plays from the commit, a part at a time.
+        let clip = open(serde_json::json!({ "path": "clip.mp4", "side": "before" })).await;
+        let uri = format!("{}clip.mp4", base(&json(clip).await));
+        let mut part = anonymous(uri.clone());
+        part.headers_mut().insert("range", "bytes=2-4".parse().unwrap());
+        let part = call(part).await;
+        assert_eq!(part.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(part.headers()["content-type"], "video/mp4");
+        assert_eq!(part.headers()["content-range"], "bytes 2-4/10");
+        assert_eq!(part.headers()["content-length"], "3");
+        assert_eq!(&to_bytes(part.into_body(), 64).await.unwrap()[..], b"234");
+        let whole = call(anonymous(uri)).await;
+        assert_eq!(whole.headers()["accept-ranges"], "bytes");
+        assert_eq!(text(whole).await, "0123456789");
+
+        // A page in a hidden folder that is gone from disk.
+        let hidden = open(serde_json::json!({ "path": ".out/b.html", "side": "before" })).await;
+        let hidden = json(hidden).await;
+        assert_eq!(hidden["path"], "b.html");
+        let page = call(anonymous(format!("{}b.html", base(&hidden)))).await;
+        assert_eq!(text(page).await, "hidden folder");
+
+        for (body, status) in [
+            (serde_json::json!({ "path": "clip.mp4" }), StatusCode::NOT_FOUND),
+            (serde_json::json!({ "path": "fresh.wav", "side": "before" }), StatusCode::NOT_FOUND),
+            // The first commit has no parent.
+            (
+                serde_json::json!({ "path": "clip.mp4", "side": "before", "commit": first.as_str() }),
+                StatusCode::NOT_FOUND,
+            ),
+            (serde_json::json!({ "path": "clip.mp4", "commit": "HEAD~1" }), StatusCode::BAD_REQUEST),
+            (serde_json::json!({ "path": "../x.mp4", "side": "before" }), StatusCode::BAD_REQUEST),
+        ] {
+            assert_eq!(open(body.clone()).await.status(), status, "{body}");
+        }
 
         drop(app);
         let _ = std::fs::remove_dir_all(dir);

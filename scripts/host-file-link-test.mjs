@@ -37,7 +37,7 @@ import http from "node:http";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { crc32, deflateSync } from "node:zlib";
-import { createSandbox, checker, escapePreview, savePreview, sleep, TINY_PNG } from "./lib/testenv.mjs";
+import { createSandbox, checker, escapePreview, makeWav, savePreview, sleep, TINY_PNG, TINY_WEBM } from "./lib/testenv.mjs";
 
 /** A real PNG of the given size: a gray gradient. */
 function makePng(width, height) {
@@ -61,43 +61,6 @@ function makePng(width, height) {
     chunk("IDAT", deflateSync(rows)),
     chunk("IEND", Buffer.alloc(0)),
   ]);
-}
-
-/** Two seconds of red, 64x48. WebM: a Chromium without the paid codecs plays it. */
-const TINY_WEBM = Buffer.from(
-  "GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwEAAAAAAAMZEU2bdLpNu4tTq4QVSalmU6yBoU27i1OrhBZU" +
-  "rmtTrIHYTbuMU6uEElTDZ1OsggEeTbuMU6uEHFO7a1OsggLx7AEAAAAAAABZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" +
-  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmsirXsYMPQkBNgI1M" +
-  "YXZmNTkuMjcuMTAwV0GNTGF2ZjU5LjI3LjEwMESJiECfQAAAAAAAFlSua8GuAQAAAAAAADjXgQFzxYg7TnqioyClJ5yBACK1nIN1" +
-  "bmSIgQCGhVZfVlA4g4EBI+ODhAvrwgDgibCBQLqBMJqBAhJUw2f9c3OgY8CAZ8iaRaOHRU5DT0RFUkSHjUxhdmY1OS4yNy4xMDBz" +
-  "c9djwItjxYg7TnqioyClJ2fIoUWjh0VOQ09ERVJEh5RMYXZjNTkuMzcuMTAwIGxpYnZweGfIokWjiERVUkFUSU9ORIeUMDA6MDA6" +
-  "MDIuMDAwMDAwMDAwAAAfQ7Z1QUvngQCjwoEAAICQAwCdASpAADAAAEcIhYWIhYSIAgICdaoD+AP6Agc7eeLPMx5eAP79bvP/45k3" +
-  "MMT/jm3/8WE8DijI//FRAKOWgQDIANEBAAEQEAAYABhYL/QACIwAAKOWgQGQANEBAAEQEAAYABhYL/QACIwAAKOWgQJYANEBAAEQ" +
-  "EAAYABhYL/QACIwAAKOWgQMgANEBAAEQEAAYABhYL/QACIwAAKPCgQPogJADAJ0BKkAAMAAARwiFhYiFhIgCAgJ1qgP4A/oCBzt5" +
-  "4s8zHl4A/v1u8//jmTcwxP+Obf/xYTwOKMj/8VEAo5aBBLAA0QEAARAQABgAGFgv9AAIjAAAo5aBBXgA0QEAARAQABgAGFgv9AAI" +
-  "jAAAo5aBBkAA0QEAARAQABgAGFgv9AAIjAAAo5aBBwgA0QEAARAQABgAGFgv9AAIjAAAHFO7a6O7j7OBALeK94EB8YIBoPCBA7uQ" +
-  "s4ID6LeK94EB8YIBoPCBpw==",
-  "base64",
-);
-
-/** Two seconds of a 440 Hz tone: 8-bit mono WAV, 8 kHz. */
-function makeWav() {
-  const rate = 8000;
-  const head = Buffer.alloc(44);
-  head.write("RIFF", 0, "latin1");
-  head.writeUInt32LE(36 + rate * 2, 4);
-  head.write("WAVEfmt ", 8, "latin1");
-  head.writeUInt32LE(16, 16); // length of the format chunk
-  head.writeUInt16LE(1, 20); // PCM
-  head.writeUInt16LE(1, 22); // channels
-  head.writeUInt32LE(rate, 24);
-  head.writeUInt32LE(rate, 28); // bytes per second
-  head.writeUInt16LE(1, 32); // bytes per sample
-  head.writeUInt16LE(8, 34); // bits per sample
-  head.write("data", 36, "latin1");
-  head.writeUInt32LE(rate * 2, 40);
-  const tone = Buffer.from(Array.from({ length: rate * 2 }, (_, i) => 128 + Math.round(60 * Math.sin((2 * Math.PI * 440 * i) / rate))));
-  return Buffer.concat([head, tone]);
 }
 
 const { check, report } = checker();

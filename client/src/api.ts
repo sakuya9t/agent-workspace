@@ -604,6 +604,15 @@ async function getBlob(t: Target, path: string): Promise<Blob> {
   return res.blob();
 }
 
+/** Have the daemon issue an address the browser can load a file from by itself. */
+async function previewUrl(t: Target, route: string, body: object): Promise<string> {
+  const { base, path } = await req<{ base: string; path: string }>(t, route, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+  return baseOf(t.baseUrl) + base + path.split("/").map(encodeURIComponent).join("/");
+}
+
 /** A file the daemon offers for download, with the name it chose for it. */
 export interface Download {
   blob: Blob;
@@ -1001,10 +1010,7 @@ export const api = {
    * relay, which wants its key on every request: the browser's own can't carry it.
    */
   hostPreviewUrl: (t: Target, id: string, path: string) =>
-    req<{ base: string; path: string }>(t, `/api/sessions/${id}/files/page`, {
-      method: "POST",
-      body: JSON.stringify({ path }),
-    }).then((r) => baseOf(t.baseUrl) + r.base + r.path.split("/").map(encodeURIComponent).join("/")),
+    previewUrl(t, `/api/sessions/${id}/files/page`, { path }),
   clearTerminalHistory: (t: Target, id: string) =>
     req<{ dropped_bytes: number }>(t, `/api/sessions/${id}/clear-history`, { method: "POST" }),
   ackAttention: (t: Target, id: string) =>
@@ -1054,6 +1060,17 @@ export const api = {
       `/api/sessions/${id}/scm/file?path=${encodeURIComponent(path)}&side=${side}` +
         (commit ? `&commit=${encodeURIComponent(commit)}` : ""),
     ),
+  /**
+   * Like `hostPreviewUrl`, for one side of a changed file: the same versions
+   * `scmFile` has. A page from a commit loads that commit's files around it.
+   */
+  scmPreviewUrl: (
+    t: Target,
+    id: string,
+    path: string,
+    side: "before" | "after",
+    commit?: string,
+  ) => previewUrl(t, `/api/sessions/${id}/scm/page`, { path, side, commit }),
   /**
    * Whole-file text for the diff viewer's "view whole file" mode. `side` picks
    * the same versions `scmFile` does; a side with no content rejects with 404.

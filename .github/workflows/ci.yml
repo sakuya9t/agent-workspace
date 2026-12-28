@@ -75,6 +75,11 @@ jobs:
           CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}
         run: node scripts/codex-file-link-test.mjs
 
+      - name: Test previews in the source control panel
+        env:
+          CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}
+        run: node scripts/scm-preview-test.mjs
+
       - name: Test workspace forum
         env:
           CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}

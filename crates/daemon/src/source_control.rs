@@ -524,7 +524,14 @@ pub trait SourceControl: Send + Sync {
     /// The working-tree version when `commit` is `None`; the version at that
     /// commit otherwise. `Ok(None)` means the file has no content at that
     /// version (added later, or deleted) — the caller shows the other side.
-    fn file_bytes(&self, cwd: &Path, path: &str, commit: Option<&str>) -> Result<Option<Vec<u8>>>;
+    /// A file of more than `max` bytes is an error, and isn't read.
+    fn file_bytes(
+        &self,
+        cwd: &Path,
+        path: &str,
+        commit: Option<&str>,
+        max: u64,
+    ) -> Result<Option<Vec<u8>>>;
     /// Resolve a controlled revision expression (`HEAD`, `<hash>^`) to a bare
     /// commit hash, or `None` when it does not resolve (a root commit's parent,
     /// or `HEAD` in an empty repo). Never called with raw client input.
@@ -717,26 +724,39 @@ impl SourceControl for GitSourceControl {
         }
     }
 
-    fn file_bytes(&self, cwd: &Path, path: &str, commit: Option<&str>) -> Result<Option<Vec<u8>>> {
+    fn file_bytes(
+        &self,
+        cwd: &Path,
+        path: &str,
+        commit: Option<&str>,
+        max: u64,
+    ) -> Result<Option<Vec<u8>>> {
         guard_path(path)?;
         if let Some(hash) = commit {
             // The blob as it existed at that commit. The `./` prefix keeps the
             // path resolved relative to `cwd`, matching the working-tree branch
             // below rather than defaulting to the repo root.
             guard_ref(hash)?;
-            let output = git_command(cwd, &["show", &format!("{hash}:./{path}")])
-                .output()
-                .map_err(|e| anyhow!("failed to run git: {e}"))?;
+            let blob = format!("{hash}:./{path}");
+            let read = |args: &[&str]| {
+                git_command(cwd, args)
+                    .output()
+                    .map_err(|e| anyhow!("failed to run git: {e}"))
+            };
+            // The size first: `git show` would hand over a blob of any size.
+            let size = read(&["cat-file", "-s", &blob])?;
             // git ran but the path isn't present at that commit (added later, or
             // this is the parent side of an addition): an absent version, not an
             // error — the caller renders only the other side of the diff.
-            if !output.status.success() {
+            if !size.status.success() {
                 return Ok(None);
             }
-            if output.stdout.len() as u64 > MAX_PREVIEW_BYTES {
+            let size: u64 = String::from_utf8_lossy(&size.stdout).trim().parse()?;
+            if size > max {
                 bail!("file too large to preview");
             }
-            return Ok(Some(output.stdout));
+            let output = read(&["show", &blob])?;
+            return Ok(output.status.success().then_some(output.stdout));
         }
         // Working-tree version, straight from disk. `guard_path` already blocked
         // `..` and absolute paths; canonicalizing the result and confining it to
@@ -754,7 +774,7 @@ impl SourceControl for GitSourceControl {
             bail!("path escapes the working directory");
         }
         let meta = std::fs::metadata(&real).map_err(|e| anyhow!("stat {path}: {e}"))?;
-        if meta.len() > MAX_PREVIEW_BYTES {
+        if meta.len() > max {
             bail!("file too large to preview");
         }
         Ok(Some(
@@ -2156,7 +2176,7 @@ mod tests {
 
         // What the panel then asks for with that path: the preview and the diff.
         assert_eq!(
-            GitSourceControl.file_bytes(&repo, spaced, None).unwrap().as_deref(),
+            GitSourceControl.file_bytes(&repo, spaced, None, MAX_PREVIEW_BYTES).unwrap().as_deref(),
             Some(&b"# report\n"[..])
         );
         let diff = GitSourceControl.diff(&repo, spaced, true, None).unwrap();
@@ -2225,7 +2245,10 @@ mod tests {
         commit_all(&repo, "image v2");
         let c2 = git_test(&repo, &["rev-parse", "HEAD"]).trim().to_string();
 
-        let bytes = |commit: Option<&str>| GitSourceControl.file_bytes(&repo, "img.png", commit);
+        let read = |path: &str, commit: Option<&str>, max: u64| {
+            GitSourceControl.file_bytes(&repo, path, commit, max)
+        };
+        let bytes = |commit: Option<&str>| read("img.png", commit, MAX_PREVIEW_BYTES);
 
         // Working-tree and HEAD both read v2; the parent commit reads v1 — the
         // "before" and "after" sides of the diff differ, as they must.
@@ -2234,13 +2257,18 @@ mod tests {
         assert_eq!(bytes(Some(&c1)).unwrap().as_deref(), Some(V1));
 
         // Parent resolution powers the "before" side of a commit diff.
-        assert_eq!(GitSourceControl.resolve_commit(&repo, "HEAD").unwrap(), Some(c2));
+        assert_eq!(GitSourceControl.resolve_commit(&repo, "HEAD").unwrap().as_ref(), Some(&c2));
         assert_eq!(GitSourceControl.resolve_commit(&repo, &format!("{c1}^")).unwrap(), None);
 
         // A path absent at a commit is `Ok(None)` (not an error) so the caller
         // can drop that side; traversal is still rejected outright.
-        assert_eq!(GitSourceControl.file_bytes(&repo, "nope.png", Some(&c1)).unwrap(), None);
-        assert!(GitSourceControl.file_bytes(&repo, "../secret", None).is_err());
+        assert_eq!(read("nope.png", Some(&c1), MAX_PREVIEW_BYTES).unwrap(), None);
+        assert!(read("../secret", None, MAX_PREVIEW_BYTES).is_err());
+
+        // The limit holds for either kind of version; v2 is one byte over it.
+        assert!(read("img.png", None, 11).is_err());
+        assert!(read("img.png", Some(&c2), 11).is_err());
+        assert_eq!(read("img.png", Some(&c1), 11).unwrap().as_deref(), Some(V1));
         let _ = fs::remove_dir_all(repo);
     }
 
@@ -2255,7 +2283,7 @@ mod tests {
 
         // The symlink resolves outside `cwd`, so the read is refused even though
         // it names a real image — a repo can't exfiltrate host files this way.
-        assert!(GitSourceControl.file_bytes(&repo, "evil.png", None).is_err());
+        assert!(GitSourceControl.file_bytes(&repo, "evil.png", None, MAX_PREVIEW_BYTES).is_err());
 
         let _ = fs::remove_file(outside);
         let _ = fs::remove_dir_all(repo);

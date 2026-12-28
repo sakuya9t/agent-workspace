@@ -477,6 +477,8 @@
     "taskComplete": "Completed task",
     "taskIncomplete": "Incomplete task",
     "binaryFile": "Binary file — nothing to show as text.",
+    "notPlayable": "This browser can't play this file.",
+    "soundOnly": "Only the sound plays: this browser can't show a picture for this file.",
     "emptyFile": "This file is empty.",
     "truncated": "This file is too large to show in full — this is the beginning of it.",
     "showingBeforeDeletion": "This file was deleted; showing the version before the deletion."

@@ -2740,8 +2740,8 @@ body.col-resizing iframe {
     -8px 0;
 }
 
-/* A file on its own (a path clicked in the terminal). Two classes, to outrank
-   .modal further down. */
+/* A file on its own (a path clicked in the terminal), or a changed video, sound
+   or page in the diff viewer. Two classes, to outrank .modal further down. */
 .modal.preview-modal {
   padding: 0;
 }
@@ -2774,6 +2774,21 @@ body.col-resizing iframe {
   width: 100%;
   color-scheme: dark;
 }
+/* Versions of a changed video stay side by side, to compare, and those of a
+   sound one above the other: its player stretches. */
+.video-diff {
+  flex-wrap: nowrap;
+}
+.video-diff .preview-video {
+  max-height: calc(92dvh - 170px);
+}
+.audio-diff {
+  flex-direction: column;
+  width: 100%;
+}
+.audio-diff .image-side {
+  width: 100%;
+}
 /* A page gets the room a window would give it. */
 .modal.page-modal {
   width: 1600px;
@@ -2789,6 +2804,16 @@ body.col-resizing iframe {
 }
 .preview-error {
   flex: none;
+}
+/* In the diff viewer the page takes the text's place, edge to edge. */
+.diff-view.diff-page-view {
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+}
+.diff-page-view .file-note {
+  flex: none;
+  padding: 8px;
 }
 /* White, as a browser window is, for a page that sets no background. */
 .page-frame {
@@ -3982,6 +4007,10 @@ body.col-resizing iframe {
   }
   .modal.audio-modal {
     height: auto;
+  }
+  .video-diff {
+    flex-direction: column;
+    align-items: center;
   }
   .image-modal .diff-image,
   .preview-video {

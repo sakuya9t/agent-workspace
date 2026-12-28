@@ -4,10 +4,13 @@
 //! from its own folder, some by a path a script builds. So a page can't be
 //! handed over as a Blob the way an image is; the browser has to be able to ask
 //! for each of those files. Nor can those requests carry a device token, since
-//! the page makes them, not the client. Hence two endpoints:
+//! the page makes them, not the client. Hence these endpoints:
 //!
 //! - [`open`] (`POST /api/sessions/:id/files/page`) — for an authed client:
 //!   issue a ticket for one page, good for the files around it.
+//! - [`open_version`] (`POST /api/sessions/:id/scm/page`) — the same for one side
+//!   of a change in source control. For a commit's version, the files around the
+//!   page are that commit's too.
 //! - [`serve`] (`GET /api/preview/:ticket/*path`) — a file under that ticket.
 //!   The ticket is the credential, so the route is public in `crate::auth`.
 //!
@@ -23,16 +26,17 @@
 //!   in a separate tab too), out of reach of the client's storage and tokens.
 //! - It can't use the daemon's API, where loopback needs no token:
 //!   `crate::auth` refuses requests from a page without an origin.
-//! - It reads only what is around it: see [`root_for`] and [`resolve_within`].
+//! - It reads only what is around it: see [`root_for`], [`resolve_within`] and
+//!   [`read_committed`].
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path as UrlPath, Request, State};
-use axum::http::{header, HeaderName, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use parking_lot::Mutex;
@@ -41,7 +45,9 @@ use tower::ServiceExt;
 use tower_http::services::ServeFile;
 
 use super::host_files::{resolve, session_cwd, HostFile, Unresolved};
+use super::scm::{check_commit, version_of, FileParams, Version};
 use super::{AppError, AppState};
+use crate::source_control::SourceControl;
 
 /// Where [`serve`] is mounted.
 pub const ROUTE_PREFIX: &str = "/api/preview/";
@@ -58,8 +64,22 @@ const POLICY: &str = "sandbox allow-scripts allow-forms allow-modals allow-popup
      default-src 'self' https: data: blob: 'unsafe-inline' 'unsafe-eval'; \
      form-action 'none'";
 
+/// Largest file served from a commit. Git hands over a blob whole, so it is held
+/// in memory; a file on disk is streamed, and may be any size.
+const MAX_COMMITTED_BYTES: u64 = 100 * 1024 * 1024;
+
+/// What a ticket opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Root {
+    /// A folder on disk.
+    Folder(PathBuf),
+    /// A folder as it was at a commit. `dir` is its path under `cwd`, where git
+    /// runs: the folder itself may be gone.
+    Commit { cwd: PathBuf, dir: PathBuf, hash: String },
+}
+
 struct Ticket {
-    root: PathBuf,
+    root: Root,
     last_used: Instant,
 }
 
@@ -70,7 +90,7 @@ pub struct PagePreviews {
 }
 
 impl PagePreviews {
-    fn issue(&self, root: PathBuf) -> String {
+    fn issue(&self, root: Root) -> String {
         let id = crate::auth::gen_device_token();
         let mut tickets = self.tickets.lock();
         tickets.retain(|_, t| t.last_used.elapsed() < TICKET_TTL);
@@ -79,7 +99,7 @@ impl PagePreviews {
     }
 
     /// The folder a ticket opens, if it is still good.
-    fn root(&self, id: &str) -> Option<PathBuf> {
+    fn root(&self, id: &str) -> Option<Root> {
         let mut tickets = self.tickets.lock();
         let ticket = tickets.get_mut(id).filter(|t| t.last_used.elapsed() < TICKET_TTL)?;
         ticket.last_used = Instant::now();
@@ -113,6 +133,30 @@ fn resolve_within(root: &Path, rel: &str) -> Result<HostFile, Unresolved> {
     }
 }
 
+/// The file `rel` names under `dir` at commit `hash`, as `resolve_within` would
+/// find it on disk. Git's own path handling keeps it inside the repository.
+fn read_committed(
+    scm: &dyn SourceControl,
+    cwd: &Path,
+    dir: &Path,
+    hash: &str,
+    rel: &str,
+) -> Result<Vec<u8>, AppError> {
+    if has_hidden(Path::new(rel)) {
+        return Err(Unresolved::Missing.into());
+    }
+    scm.file_bytes(cwd, &slashed(&dir.join(rel)), Some(hash), MAX_COMMITTED_BYTES)?
+        .ok_or_else(|| Unresolved::Missing.into())
+}
+
+/// A relative path with `/` between its components, as URLs and git have it.
+fn slashed(path: &Path) -> String {
+    path.components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 fn has_hidden(path: &Path) -> bool {
     path.components()
         .any(|c| matches!(c, Component::Normal(n) if is_hidden(n)))
@@ -137,25 +181,57 @@ pub async fn open(
     Json(body): Json<OpenBody>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let cwd = session_cwd(&state, &id).await?;
-    let (root, page) = blocking(move || {
-        let page = resolve(&cwd, &body.path)?.path;
-        // Canonical like `page`, or a cwd behind a symlink would never match.
-        let cwd = crate::util::canonicalize(&cwd).unwrap_or(cwd);
-        Ok((root_for(&cwd, &page), page))
+    let (root, path) = blocking(move || Ok(on_disk(&cwd, &body.path)?)).await?;
+    Ok(issue(&state, root, path))
+}
+
+/// Issue a ticket for one side of a change in source control, answered as by
+/// [`open`]. A side with no such file (a new file's "before") is a 404.
+pub async fn open_version(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<FileParams>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    check_commit(body.commit.as_deref())?;
+    let cwd = session_cwd(&state, &id).await?;
+    let scm = state.scm.clone();
+    let (root, path) = blocking(move || {
+        let hash = match version_of(&*scm, &cwd, body.side, body.commit.as_deref())? {
+            None => return Err(Unresolved::Missing.into()),
+            // `./`: a repository may hold a folder named `~`.
+            Some(Version::WorkingTree) => {
+                return Ok(on_disk(&cwd, &format!("./{}", body.path))?);
+            }
+            Some(Version::Commit(hash)) => hash,
+        };
+        let page = Path::new(&body.path);
+        let dir = root_for(Path::new(""), page);
+        let path = slashed(page.strip_prefix(&dir).unwrap_or(page));
+        // Read now, so that a missing or too large file is this call's error and
+        // not a player's or an empty frame's.
+        read_committed(&*scm, &cwd, &dir, &hash, &path)?;
+        Ok((Root::Commit { cwd, dir, hash }, path))
     })
     .await?;
-    let path = page
-        .strip_prefix(&root)
-        .unwrap_or(&page)
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/");
+    Ok(issue(&state, root, path))
+}
+
+/// The folder to open for the file `raw` names on disk, and its path in there.
+fn on_disk(cwd: &Path, raw: &str) -> Result<(Root, String), Unresolved> {
+    let page = resolve(cwd, raw)?.path;
+    // Canonical like `page`, or a cwd behind a symlink would never match.
+    let cwd = crate::util::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let root = root_for(&cwd, &page);
+    let path = slashed(page.strip_prefix(&root).unwrap_or(&page));
+    Ok((Root::Folder(root), path))
+}
+
+fn issue(state: &AppState, root: Root, path: String) -> Json<serde_json::Value> {
     let ticket = state.previews.issue(root);
-    Ok(Json(serde_json::json!({
+    Json(serde_json::json!({
         "base": format!("{ROUTE_PREFIX}{ticket}/"),
         "path": path,
-    })))
+    }))
 }
 
 /// Serve one file under a ticket, under its own type and [`POLICY`].
@@ -170,14 +246,25 @@ pub async fn serve(
             "this preview has expired; open the page from its session again".into(),
         )
     })?;
-    let file = blocking(move || resolve_within(&root, &rel)).await?;
-    // Streams, and answers HEAD and Range (which a player needs) itself.
-    let mut response = ServeFile::new(&file.path)
-        .oneshot(req)
-        .await
-        .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .map(Body::new)
-        .into_response();
+    let mut response = match root {
+        Root::Folder(root) => {
+            let file = blocking(move || Ok(resolve_within(&root, &rel)?)).await?;
+            // Streams, and answers HEAD and Range (which a player needs) itself.
+            ServeFile::new(&file.path)
+                .oneshot(req)
+                .await
+                .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+                .map(Body::new)
+                .into_response()
+        }
+        Root::Commit { cwd, dir, hash } => {
+            let scm = state.scm.clone();
+            let kind = mime_guess::from_path(&rel).first_or_octet_stream();
+            let bytes =
+                blocking(move || read_committed(&*scm, &cwd, &dir, &hash, &rel)).await?;
+            in_part(bytes, kind.as_ref(), req.headers())
+        }
+    };
     let headers: [(HeaderName, &'static str); 4] = [
         (header::CONTENT_SECURITY_POLICY, POLICY),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
@@ -199,14 +286,56 @@ pub async fn serve(
     Ok(response)
 }
 
-/// Run a path lookup off the async workers, as `host_files` does.
+/// Answer with `bytes`, or with the part of them a `Range` header asks for.
+fn in_part(bytes: Vec<u8>, kind: &str, headers: &HeaderMap) -> Response {
+    let len = bytes.len();
+    let asked = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    let mut response = match asked.and_then(|r| byte_range(r, len)) {
+        None => bytes.into_response(),
+        Some(Err(())) => {
+            let whole = [(header::CONTENT_RANGE, format!("bytes */{len}"))];
+            (StatusCode::RANGE_NOT_SATISFIABLE, whole).into_response()
+        }
+        Some(Ok((first, last))) => {
+            let part = [(header::CONTENT_RANGE, format!("bytes {first}-{last}/{len}"))];
+            let body = Bytes::from(bytes).slice(first..=last);
+            (StatusCode::PARTIAL_CONTENT, part, body).into_response()
+        }
+    };
+    let headers = response.headers_mut();
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Ok(kind) = HeaderValue::from_str(kind) {
+        headers.insert(header::CONTENT_TYPE, kind);
+    }
+    response
+}
+
+/// The first and last byte that `range` asks for of `len`; `Err` if it starts
+/// past the end. `None` for what isn't one plain range, which a server may
+/// answer with the whole file.
+fn byte_range(range: &str, len: usize) -> Option<Result<(usize, usize), ()>> {
+    let (first, last) = range.strip_prefix("bytes=")?.split_once('-')?;
+    let (first, last) = if first.is_empty() {
+        // The last so many bytes.
+        let n: usize = last.parse().ok()?;
+        (if n == 0 { len } else { len.saturating_sub(n) }, len)
+    } else {
+        let last = if last.is_empty() { len } else { last.parse().ok()? };
+        (first.parse().ok()?, last)
+    };
+    if last < first {
+        return None;
+    }
+    Some(if first < len { Ok((first, last.min(len - 1))) } else { Err(()) })
+}
+
+/// Run a lookup off the async workers, as `host_files` does.
 async fn blocking<T: Send + 'static>(
-    f: impl FnOnce() -> Result<T, Unresolved> + Send + 'static,
+    f: impl FnOnce() -> Result<T, AppError> + Send + 'static,
 ) -> Result<T, AppError> {
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, format!("task join: {e}")))?
-        .map_err(AppError::from)
 }
 
 #[cfg(test)]
@@ -262,10 +391,31 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_part_a_range_asks_for() {
+        for (range, part) in [
+            ("bytes=0-", Some(Ok((0, 9)))),
+            ("bytes=2-4", Some(Ok((2, 4)))),
+            ("bytes=8-99", Some(Ok((8, 9)))),
+            ("bytes=-3", Some(Ok((7, 9)))),
+            ("bytes=-99", Some(Ok((0, 9)))),
+            ("bytes=10-", Some(Err(()))),
+            ("bytes=-0", Some(Err(()))),
+            ("bytes=4-2", None),
+            ("bytes=0-1,4-5", None),
+            ("bytes=-", None),
+            ("lines=0-1", None),
+        ] {
+            assert_eq!(byte_range(range, 10), part, "{range}");
+        }
+        assert_eq!(byte_range("bytes=0-", 0), Some(Err(())));
+    }
+
+    #[test]
     fn a_ticket_opens_its_folder_until_cleared() {
         let previews = PagePreviews::default();
-        let id = previews.issue("/w/repo".into());
-        assert_eq!(previews.root(&id), Some("/w/repo".into()));
+        let root = Root::Folder("/w/repo".into());
+        let id = previews.issue(root.clone());
+        assert_eq!(previews.root(&id), Some(root));
         assert_eq!(previews.root("nope"), None);
         previews.clear();
         assert_eq!(previews.root(&id), None);
