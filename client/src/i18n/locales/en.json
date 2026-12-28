@@ -859,6 +859,17 @@
     "button": "Jobs: {{running}} running, {{waiting}} waiting",
     "needsCount_one": "{{count}} needs you",
     "needsCount_other": "{{count}} need you",
+    "badge": {
+      "running": "running {{size}}",
+      "queued": "queued {{size}}",
+      "paused": "paused"
+    },
+    "badgeRunning_one": "{{count}} job runs with {{size}} of RAM reserved",
+    "badgeRunning_other": "{{count}} jobs run with {{size}} of RAM reserved",
+    "badgePaused_one": "{{count}} of them is paused",
+    "badgePaused_other": "{{count}} of them are paused",
+    "badgeWaiting_one": "{{count}} job waits for {{size}} of RAM",
+    "badgeWaiting_other": "{{count}} jobs wait for {{size}} of RAM",
     "ram": "RAM",
     "gpuMemory": "GPU memory",
     "cpus": "CPUs",

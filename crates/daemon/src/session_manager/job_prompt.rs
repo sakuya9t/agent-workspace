@@ -1,7 +1,7 @@
 //! Typing what the job queue has to say into the sessions it is for
 //! (docs/job-queue.md → How sessions reach it): a review of a job, that jobs
 //! were lost, and once, to an agent that was started without it, the note
-//! about the queue itself.
+//! about the queue itself. Heavy work outside the queue is `unqueued.rs`.
 //!
 //! Called with the forum's tick, and under the same rule: the agent is idle
 //! and nobody has typed into it for [`copilot::USER_TYPING_GRACE`]. Prompts
@@ -65,6 +65,9 @@ impl SessionManager {
             }
         }
         self.introduce_jobs(now);
+        if let Some(note) = self.agent_api.lock().clone().and_then(|api| self.jobs_note(&api)) {
+            self.unqueued_tick(now, jobs.unqueued_limit(), &note.command);
+        }
     }
 
     /// Tell one agent about the queue that runs without the note, or was told
@@ -107,7 +110,7 @@ impl SessionManager {
     }
 
     /// Whether `id` is a live session of an agent ASM can instruct.
-    fn jobs_can_reach(&self, id: &str) -> Result<bool> {
+    pub(super) fn jobs_can_reach(&self, id: &str) -> Result<bool> {
         if self.live_handle(id).is_none() {
             return Ok(false);
         }
@@ -118,7 +121,7 @@ impl SessionManager {
     }
 
     /// The session's process, if it is idle and the user isn't typing.
-    fn free_for_a_prompt(&self, id: &str, now: i64) -> Option<Arc<dyn BackendSession>> {
+    pub(super) fn free_for_a_prompt(&self, id: &str, now: i64) -> Option<Arc<dyn BackendSession>> {
         let sig = self.interactions.lock().get(id).cloned()?;
         let grace = copilot::USER_TYPING_GRACE.as_millis() as i64;
         let free = sig.idle.load(Ordering::Relaxed)
@@ -130,7 +133,7 @@ impl SessionManager {
         }
     }
 
-    fn type_job_prompt(&self, id: &str, handle: &dyn BackendSession, text: &str) {
+    pub(super) fn type_job_prompt(&self, id: &str, handle: &dyn BackendSession, text: &str) {
         if let Err(e) = self.type_prompt(id, handle, text, false) {
             tracing::warn!(session = %id, "a job prompt couldn't be typed: {e:#}");
         }

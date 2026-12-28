@@ -71,7 +71,7 @@ frames from server to client, each tagged by `t`:
 | --- | --- | --- |
 | `{"t":"hello","v":1,"attached":[ids]}` | first frame | takes the set; re-fetches the list once to catch up |
 | `{"t":"attached","ids":[ids]}` | a session joins or leaves the attached set (not on takeover) | replaces the set; **no fetch** |
-| `{"t":"jobs","running":n,"waiting":n,"needs":n}` | after `hello`, and when the host's [job queue](job-queue.md) changed; `{"t":"jobs","elsewhere":true}` if another daemon keeps it; never on a host without a queue | shows the counts on the Jobs button; re-fetches an open Jobs view |
+| `{"t":"jobs","running":n,"waiting":n,"needs":n,"sessions":{"<id>":{"running":n,"paused":n,"waiting":n,"ram":bytes,"ram_asked":bytes}}}` | after `hello`, and when the host's [job queue](job-queue.md) changed; `{"t":"jobs","elsewhere":true}` if another daemon keeps it; never on a host without a queue | shows the counts on the Jobs button, and a badge on the row of each session with jobs; re-fetches an open Jobs view |
 | `{"t":"sessions"}` | a list-visible DB write: session created, status, attention state, title, native id, workspace instance, workspace, copilot pairing | re-fetches the list |
 
 - `attached` always carries the whole set, so the client can never apply a

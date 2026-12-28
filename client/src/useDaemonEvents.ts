@@ -15,8 +15,8 @@ import { DaemonConn, targetOf, useConnStore } from "./connectionStore";
  *   without waiting for a poll.
  * - a `sessions` frame means the list changed (created, status, attention,
  *   title, workspaces); the list is re-fetched at once.
- * - a `jobs` frame says how full the host's job queue is, for the Jobs button;
- *   an open Jobs view fetches again.
+ * - a `jobs` frame says how full the host's job queue is, for the Jobs button,
+ *   and which sessions have jobs in it; an open Jobs view fetches again.
  *
  * While a daemon's socket is open its poll drops to a slow fallback; when the
  * socket is down (or the daemon predates it) the 1.5 s poll is back in charge.
@@ -36,6 +36,19 @@ export interface JobsSummary {
   waiting: number;
   /** What waits for the user. */
   needs: number;
+  /** By session id. Only sessions that have jobs. */
+  sessions: Record<string, SessionJobs>;
+}
+
+/** One session's jobs. Sizes in bytes. */
+export interface SessionJobs {
+  /** Paused ones included. */
+  running: number;
+  paused: number;
+  waiting: number;
+  /** Reserved by those that run, and asked for by those that wait. */
+  ram: number;
+  ram_asked: number;
 }
 
 /** The job queue of one daemon's host. */
@@ -134,8 +147,8 @@ function listen(d: DaemonConn, qc: QueryClient): () => void {
         void pull();
       } else if (m.t === "jobs") {
         // Without numbers when another daemon keeps the queue.
-        const { running = 0, waiting = 0, needs = 0 } = m;
-        store().setJobs(d.id, { running, waiting, needs });
+        const { running = 0, waiting = 0, needs = 0, sessions = {} } = m;
+        store().setJobs(d.id, { running, waiting, needs, sessions });
         void qc.invalidateQueries({ queryKey: jobsQueryKey(d.id) });
       }
       // Any other `t` is from a newer daemon: ignore it.

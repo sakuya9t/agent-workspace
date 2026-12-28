@@ -426,7 +426,8 @@ runs without it.
 
 The **Jobs button** on a host's row in the session list opens the queue: what
 runs, what waits and why, and what needs you. There you can reorder, hold, start
-and stop jobs. Sessions can't do that; they only keep or cancel their own.
+and stop jobs. Sessions can't do that; they only keep or cancel their own. A
+session with jobs has a badge on its row.
 
 **Protect the user's systemd manager, once, as root.** Every job runs under
 it. By default it is among the first processes the kernel kills when memory
@@ -465,6 +466,7 @@ unkillable too.
 | `ASM_JOBS_ON_STUCK` | `ask-then-stop` | when every job waits for memory another holds: `ask`, `stop`, or first the one and then the other |
 | `ASM_JOBS_STUCK_WAIT` | `10m` | how long it asks before it stops one |
 | `ASM_JOBS_FLOOR` | `3G` | free RAM below which nothing more is lent, and a service's job that outgrew its size is stopped |
+| `ASM_JOBS_UNQUEUED_RAM` | `5G` | an agent whose session holds this much outside the queue is told to use it. `0`: never |
 | `ASM_JOBS_DIR` | — | keep a private queue in this directory, apart from the host's |
 
 A value that can't be read turns the queue off, and `job list` says which.

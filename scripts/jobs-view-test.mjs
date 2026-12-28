@@ -88,8 +88,41 @@ async function main() {
   check("the button counts jobs as they come, by itself", await waitFor("document.querySelector('.jobs-btn').innerText === '4'", 4000));
 
   // ---- what it shows ----
+  // ---- the badge on a session's row ----
+  const start = (name, cpus) =>
+    sb.api("/api/sessions", {
+      method: "POST",
+      body: JSON.stringify({
+        agent_plugin_id: "custom_command",
+        cwd: sb.cwd,
+        command: "/bin/bash",
+        args: ["-c", `'${DAEMON_BIN}' job run --ram 1.5G --cpus ${cpus} --name ${name} -- true; sleep 600`],
+        approve_custom: true,
+      }),
+    });
+  const chips = "[...document.querySelectorAll('.session-row .job-chip')]";
+  const chip = (text) => waitFor(`${chips}.some((c) => c.innerText.trim() === '${text}')`);
+  check("a session's row says that its job runs", await chip("running 100 MB"));
+  const { session: waiter } = await start("waiter", CPUS);
+  check("…or that it waits", await chip("queued 1.5 GB"));
+  check("…and more on hover", await evalJs(`${chips}.some((c) => c.title === '1 job waits for 1.5 GB of RAM')`));
+  const rows = await evalJs(`[...document.querySelectorAll('.session-row')].map((r) => { const b = r.getBoundingClientRect(); return [...r.querySelectorAll('.job-chip')].every((c) => { const k = c.getBoundingClientRect(); return k.right <= b.right && k.bottom <= b.bottom; }) && r.querySelector('.session-sub').offsetHeight < 24; })`);
+  check("…on one line of its row", rows.length === 2 && rows.every(Boolean), rows.join());
+  await shot("0-badges");
+  const held = (await jobNamed("holder")).num;
+  await sb.api(`/api/jobs/${held}/pause`, { method: "POST", body: "{}" });
+  check("a paused job shows as paused", await chip("paused"));
+  await shot("0-paused");
+  await sb.api(`/api/jobs/${held}/resume`, { method: "POST", body: "{}" });
+  check("…until it goes on", await chip("running 100 MB"));
+  await evalJs(`${chips}.find((c) => c.innerText.includes('queued')).click(), 1`);
+  check("a click on it opens the view, not the session", (await waitFor(`!!${MODAL}`)) && (await evalJs("!document.querySelector('.session-row.active')")));
+  await S("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await sb.api(`/api/sessions/${waiter.id}/stop?force=true`, { method: "POST" });
+  check("the badge goes with the job", await waitFor(`${chips}.length === 1`));
+
   await evalJs("document.querySelector('.jobs-btn').click(), 1");
-  check("it opens the view", await waitFor(`!!${MODAL} && J.all().length === 4`));
+  check("it opens the view", await waitFor(`!!${MODAL} && J.all().filter((e) => !e.classList.contains('ended')).length === 4`));
   check("the CPUs are all taken", await waitFor(`J.text().includes("${CPUS} asked for by jobs") && J.text().includes("of ${CPUS}")`));
   check("RAM is split into who has it", await evalJs("['used outside the queue','kept back','to hand out'].every((s) => J.text().includes(s))"));
   const bars = await evalJs(`[...document.querySelectorAll('.jobs-bar')].map((b) => [...b.children].reduce((n, e) => n + e.getBoundingClientRect().width, 0) / b.getBoundingClientRect().width)`);

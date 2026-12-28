@@ -69,15 +69,8 @@ impl SessionManager {
     /// it: what is left to go by once its parents are gone. Never enough to act
     /// as that session, because any process can be given any environment.
     pub fn session_by_environment(&self, pid: u32) -> Result<Option<Session>> {
-        // ASM's own programs have the environment of whichever session restarted
-        // them. They aren't that session's to stop.
-        let program = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
-        if ["asmux", "asm-daemon"].contains(&program.trim()) {
-            return Ok(None);
-        }
-        let environment = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
-        match session_in(&environment) {
-            Some(id) => self.db.get_session(id),
+        match session_in_environment_of(pid) {
+            Some(id) => self.db.get_session(&id),
             None => Ok(None),
         }
     }
@@ -85,7 +78,7 @@ impl SessionManager {
     /// The root process of every live session, by pid. An in-process session
     /// knows its own; a holder's sessions are listed by the holder, asked only
     /// when some live session needs it.
-    fn session_roots(&self) -> HashMap<u32, String> {
+    pub(super) fn session_roots(&self) -> HashMap<u32, String> {
         let live: Vec<(String, Option<u32>)> = self
             .live
             .lock()
@@ -122,7 +115,7 @@ impl SessionManager {
 }
 
 /// The session whose root process is `pid` or one of its parents.
-fn session_of(
+pub(super) fn session_of(
     pid: u32,
     roots: &HashMap<u32, String>,
     parent_of: impl Fn(u32) -> Option<u32>,
@@ -138,6 +131,18 @@ fn session_of(
         }
     }
     None
+}
+
+/// The session whose environment a process has.
+pub(super) fn session_in_environment_of(pid: u32) -> Option<String> {
+    // ASM's own programs have the environment of whichever session restarted
+    // them. They aren't that session's to stop.
+    let program = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+    if ["asmux", "asm-daemon"].contains(&program.trim()) {
+        return None;
+    }
+    let environment = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    session_in(&environment).map(str::to_owned)
 }
 
 /// The session named in a `/proc/<pid>/environ`: `NAME=value`, each ended by a

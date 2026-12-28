@@ -1,6 +1,7 @@
 import { useTranslation } from "react-i18next";
 import { useUiStore } from "../store";
 import { useEventsStore } from "../useDaemonEvents";
+import { formatSize } from "../format";
 import { JobsIcon, ServersIcon, SlidersIcon } from "./icons";
 
 // The two host-level actions, as the same icon-only buttons wherever they
@@ -67,6 +68,40 @@ export function JobsButton({ daemonId }: { daemonId: string }) {
     >
       <JobsIcon />
       {running + waiting > 0 && <span>{running + waiting}</span>}
+    </button>
+  );
+}
+
+/**
+ * What a session has in its host's job queue, on its row. Opens the queue.
+ * Absent for a session without jobs, and where another daemon keeps the queue:
+ * that one's changes don't reach this host's events.
+ */
+export function SessionJobsBadge({ daemonId, sessionId }: { daemonId: string; sessionId: string }) {
+  const { t } = useTranslation();
+  const open = useUiStore((s) => s.setJobsDaemon);
+  const jobs = useEventsStore((s) => s.jobs[daemonId]?.sessions[sessionId]);
+  if (!jobs) return null;
+  const { running, paused, waiting } = jobs;
+  // What holds the session up comes first.
+  const state = paused ? "paused" : running ? "running" : "queued";
+  const title = [
+    running && t("jobs.badgeRunning", { count: running, size: formatSize(jobs.ram) }),
+    paused && t("jobs.badgePaused", { count: paused }),
+    waiting && t("jobs.badgeWaiting", { count: waiting, size: formatSize(jobs.ram_asked) }),
+  ];
+  return (
+    <button
+      type="button"
+      className={"job-chip " + state}
+      onClick={(e) => {
+        e.stopPropagation();
+        open(daemonId);
+      }}
+      title={title.filter(Boolean).join(" · ")}
+    >
+      <JobsIcon />
+      {t(`jobs.badge.${state}`, { size: formatSize(running ? jobs.ram : jobs.ram_asked) })}
     </button>
   );
 }

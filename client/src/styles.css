@@ -746,10 +746,21 @@ body.col-resizing iframe {
 }
 .session-sub {
   display: flex;
-  justify-content: space-between;
+  align-items: baseline;
+  gap: 6px;
   margin-top: 3px;
   color: var(--dim);
   font-size: 12px;
+}
+/* The agent's name gives way before a badge or the time does. */
+.session-sub > :first-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.session-sub > :last-child {
+  flex: none;
+  margin-left: auto;
 }
 .session-actions {
   margin-top: 6px;
@@ -4652,6 +4663,32 @@ body.col-resizing iframe {
 }
 .jobs-btn.needs {
   border-color: #e0af68;
+  color: #e0af68;
+}
+/* What a session has in the job queue, on its row. */
+.job-chip {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 3px;
+  padding: 0 5px;
+  border: 1px solid currentColor;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--dim);
+  font-size: 10.5px;
+  line-height: 14px;
+  white-space: nowrap;
+}
+.job-chip svg {
+  width: 10px;
+  height: 10px;
+  flex: none;
+}
+.job-chip.running {
+  color: #7aa2f7;
+}
+.job-chip.paused {
   color: #e0af68;
 }
 .jobs-modal {

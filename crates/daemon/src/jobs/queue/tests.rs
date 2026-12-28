@@ -949,12 +949,12 @@ fn the_user_can_give_the_line_back_to_the_rule() {
 fn what_needs_the_user_is_counted_and_a_watcher_hears_of_it() {
     let r = Rig::new();
     let a = session("a");
-    let seen = || r.q.summary().unwrap();
-    assert_eq!(seen(), Summary { running: 0, waiting: 0, needs: 0 });
+    let seen = || r.q.summary().map(|s| (s.running, s.waiting, s.needs)).unwrap();
+    assert_eq!(seen(), (0, 0, 0));
     r.host.0.lock().free = 10 * GB;
     let n = r.submit(&a, ask(20));
     r.pass(1000);
-    assert_eq!(seen(), Summary { running: 0, waiting: 1, needs: 0 }, "it may clear up by itself");
+    assert_eq!(seen(), (0, 1, 0), "it may clear up by itself");
     let watch = r.q.watch();
     r.pass(OUTSIDE_MS);
     assert!(watch.has_changed().unwrap());
@@ -962,11 +962,31 @@ fn what_needs_the_user_is_counted_and_a_watcher_hears_of_it() {
 
     r.host.0.lock().free = 60 * GB;
     r.pass(1000);
-    assert_eq!(seen(), Summary { running: 1, waiting: 0, needs: 0 });
+    assert_eq!(seen(), (1, 0, 0));
     r.host.0.lock().manager.up = false;
     r.submit(&a, ask(1));
     r.pass(3000);
     assert_eq!(r.q.list().unwrap()["needs"][0], json!({ "kind": "manager" }));
+}
+
+#[test]
+fn a_sessions_row_gets_its_jobs_in_short() {
+    let r = Rig::new();
+    let (a, b) = (session("a"), session("b"));
+    r.host.0.lock().free = 60 * GB;
+    let (first, ..) = r.running(&a, ask(20));
+    r.submit(&user(), ask(1));
+    r.submit(&a, ask(50));
+    r.submit(&b, ask(40));
+    r.pass(1000);
+    let of = |id: &str| r.q.summary().unwrap().sessions.remove(id);
+    let jobs = |running, paused, waiting, ram, asked| {
+        Some(SessionJobs { running, paused, waiting, ram: ram * GB, ram_asked: asked * GB })
+    };
+    assert_eq!((of("a"), of("b")), (jobs(1, 0, 1, 20, 50), jobs(0, 0, 1, 0, 40)));
+    assert_eq!(r.q.summary().unwrap().sessions.len(), 2, "the user's own has no row");
+    r.q.pause(&user(), first, true).unwrap();
+    assert_eq!(of("a"), jobs(1, 1, 1, 20, 50));
 }
 
 #[test]

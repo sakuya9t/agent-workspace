@@ -200,11 +200,25 @@ pub enum Needs {
 }
 
 /// The queue at a glance.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Summary {
     pub running: usize,
     pub waiting: usize,
     pub needs: usize,
+    /// Of each session that has jobs.
+    pub sessions: BTreeMap<String, SessionJobs>,
+}
+
+/// One session's jobs, for its row in the session list.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct SessionJobs {
+    /// Paused ones included.
+    pub running: usize,
+    pub paused: usize,
+    pub waiting: usize,
+    /// RAM reserved by those that run, and asked for by those that wait.
+    pub ram: u64,
+    pub ram_asked: u64,
 }
 
 /// What is measured, not stored.
@@ -319,6 +333,12 @@ impl JobQueue {
     /// Whether sessions of this daemon can run jobs.
     pub fn is_reachable(&self) -> bool {
         self.owned.lock().is_some() || self.elsewhere().is_some()
+    }
+
+    /// How much RAM a session may hold outside the queue before its agent is
+    /// told of it. 0: however much.
+    pub fn unqueued_limit(&self) -> u64 {
+        self.settings.unqueued_ram
     }
 
     /// The daemon that keeps the queue, when it is another. Its answers may
@@ -769,10 +789,24 @@ impl JobQueue {
     pub fn summary(&self) -> Answer<Summary> {
         self.read(|o| {
             let waiting = o.jobs.iter().filter(|j| j.state == State::Queued).count();
+            let mut sessions: BTreeMap<String, SessionJobs> = BTreeMap::new();
+            for j in &o.jobs {
+                let Some(id) = &j.session else { continue };
+                let s = sessions.entry(id.clone()).or_default();
+                if j.state == State::Queued {
+                    s.waiting += 1;
+                    s.ram_asked += j.ram;
+                } else {
+                    s.running += 1;
+                    s.paused += usize::from(j.pause.is_some());
+                    s.ram += j.ram;
+                }
+            }
             Ok(Summary {
                 running: o.jobs.len() - waiting,
                 waiting,
                 needs: o.needs.len(),
+                sessions,
             })
         })
     }

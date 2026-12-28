@@ -25,6 +25,9 @@ pub struct Settings {
     pub floor: u64,
     /// How long a grant holds before the job's first process shows it.
     pub grant_ms: i64,
+    /// A session that holds this much RAM outside the queue is told to use it.
+    /// 0: none is.
+    pub unqueued_ram: u64,
 }
 
 /// Every running job waits for room, and none is left to end.
@@ -60,6 +63,7 @@ impl Default for Settings {
             stuck_wait_ms: 10 * MIN,
             floor: 3 << 30,
             grant_ms: MIN / 2,
+            unqueued_ram: 5 << 30,
         }
     }
 }
@@ -87,6 +91,7 @@ impl Settings {
         size("RESERVE_VRAM", &mut s.limits.reserve_vram)?;
         size("ON_STOP_RAM", &mut s.on_stop_ram)?;
         size("FLOOR", &mut s.floor)?;
+        size("UNQUEUED_RAM", &mut s.unqueued_ram)?;
         let time = |name: &str, to: &mut i64| match value(name) {
             Some((key, v)) => parse_duration(&v).map(|n| *to = n).map_err(|e| format!("{key}: {e}")),
             None => Ok(()),

@@ -1,8 +1,9 @@
 # Job queue
 
 Status: **JOBS-1, JOBS-UI and JOBS-2 are live** (since 2026-12-27), see
-[As built](#as-built). ComfyUI isn't set up as a service on the host yet. JOBS-3
-is designed, not implemented (2026-12-05; the TTL review added 2026-12-25).
+[As built](#as-built), with ComfyUI as a service that Comfy Studio takes turns
+for. Of JOBS-3, the reminder for unqueued work and the badges are built; the
+limits per session are designed only (2026-12-05).
 Backlog rows **JOBS-1**, **JOBS-UI**, **JOBS-2**, **JOBS-3**. Set-up:
 [`setup.md`](setup.md#the-job-queue).
 
@@ -2028,8 +2029,9 @@ image had no systemd.
 - Unanswered reviews under "Needs you", with Keep and Stop.
 - The owning session is told of each action.
 
-**3. JOBS-2: overruns and services.** Built, without swapping out, and with the
-lock still to be retired in its own repositories ([As built](#as-built)).
+**3. JOBS-2: overruns and services.** Built, without swapping out
+([As built](#as-built)). The lock is a fallback now, for when Comfy Studio
+doesn't take turns.
 
 - **Overruns:** the soft limit as a tripwire, with extend, pause, resume and
   the stuck queue. GPU memory sampling.
@@ -2047,7 +2049,8 @@ lock still to be retired in its own repositories ([As built](#as-built)).
 - **In the Jobs view:** pause, resume, give room, swap out, the stuck panel
   with `on_stuck`, and the services list with its actions.
 
-**4. JOBS-3: unqueued work.**
+**4. JOBS-3: unqueued work.** The badges and the nudge are built
+([As built](#as-built)). They need nothing from the rest.
 
 - Session badges.
 - Sessions and the holder in their own cgroups, with limits per session and
@@ -2140,7 +2143,6 @@ runs real scopes, stand-in agents and a second daemon.
   form of the three queue-wide actions.
 - **Ended lately shows the last 10 jobs.** The journal keeps the rest, and
   `job show N` and `job history` read them.
-- **Left to JOBS-3:** the badge on a session's row.
 
 Test: `scripts/jobs-view-test.mjs`, a real page on a real queue, desktop and
 phone width.
@@ -2222,6 +2224,38 @@ phone width.
 Tests: `scripts/job-overrun-test.mjs` (jobs that grow, stop, save and go on),
 `scripts/job-service-test.mjs` (a stand-in for ComfyUI in a unit of its own) and
 `scripts/jobs-trouble-view-test.mjs` (the Jobs view for both).
+
+**The badge** (JOBS-3):
+
+- **`running 13 GB`, `queued 13 GB` or `paused`**, beside the agent's name on the
+  session's row. The size is what its jobs reserved together, or what those that
+  wait ask for. With several jobs the badge names what holds the session up
+  first, and the rest shows on hover. A click opens the Jobs view.
+- **It comes with the `jobs` event**, as `sessions`
+  ([`session-events.md`](session-events.md)), so the page asks for nothing more.
+- **None for the sessions of a daemon that passes jobs on**, for the reason its
+  button has no number.
+
+**The nudge** (JOBS-3, `session_manager/unqueued.rs`):
+
+- **What counts** is memory the kernel can't drop, of every process below the
+  session's or with its environment. Not a job's, and not a systemd service's:
+  the queue counts those itself. GPU memory isn't looked at.
+- **Every 10 s, and at the second look in a row over the limit.** With 750
+  processes on the host that is 0.6 % of one core, measured with a debug build.
+  Shared memory is counted once, which takes most of a second for a process of
+  30 GB, so that is done only when the session would be told.
+- **When the agent is idle**, like every job prompt. Work that ended meanwhile is
+  still reported, as over.
+- **It can't go on by itself.** Until the user submits a line, an agent is told
+  again only of twice as much as the last time: from 5 GB on a host of 92 GB, five
+  times at most. After that line, work it was told of isn't brought up again while
+  it goes on, and new work is. The daemon forgets all of this when it restarts.
+- **Agents only.** A shell has nobody to tell, and a copilot only reads and
+  reviews.
+
+Tests: `scripts/unqueued-work-test.mjs`, and the badge in
+`scripts/jobs-view-test.mjs`.
 
 ## Open decisions
 

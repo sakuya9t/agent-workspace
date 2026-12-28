@@ -31,6 +31,7 @@ use std::sync::Arc;
 
 pub use job::{Exit, Request};
 pub use queue::{Caller, JobError, JobQueue, Paths, Submitted, What};
+pub use units::size;
 
 use crate::config::Config;
 

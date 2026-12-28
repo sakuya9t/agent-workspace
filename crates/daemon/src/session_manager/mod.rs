@@ -47,6 +47,7 @@ mod copilot;
 mod fork;
 mod forum_prompt;
 mod job_prompt;
+mod unqueued;
 mod monitor;
 mod resume;
 mod wheel;
@@ -177,6 +178,9 @@ struct Interaction {
     /// Wall-clock ms of the user's most recent input (`0` = none yet). Output
     /// within [`ECHO_WINDOW`] of this is likely the terminal echoing keystrokes.
     last_input_ms: AtomicI64,
+    /// When the user last submitted a line that wasn't an answer to a decision
+    /// prompt. Unlike `last_input_ms`, not when ASM typed.
+    user_turn_ms: AtomicI64,
     /// The user's most recent input submitted a line (contained CR/LF), i.e. it
     /// likely handed control to the agent, so its output *is* real work — not
     /// echo. Latched on submit, cleared when the session settles back to idle.
@@ -248,6 +252,8 @@ pub struct SessionManager {
     jobs: Mutex<Option<Arc<crate::jobs::JobQueue>>>,
     /// When an agent was last told of the queue.
     jobs_told_at: Mutex<i64>,
+    /// What sessions hold outside the queue (see `unqueued.rs`).
+    unqueued: Mutex<unqueued::Unqueued>,
 }
 
 /// Where the daemon answers its agents, and the binary that talks to it.
@@ -301,6 +307,7 @@ impl SessionManager {
             forum_prompts: Mutex::new(Default::default()),
             jobs: Mutex::new(None),
             jobs_told_at: Mutex::new(0),
+            unqueued: Mutex::default(),
         }
     }
 
@@ -1325,6 +1332,7 @@ impl SessionManager {
             // an approval doesn't: it lets the turn already running go on.
             if submits(data) && !sig.blocked.load(Ordering::Relaxed) {
                 sig.agent_started.store(false, Ordering::Relaxed);
+                sig.user_turn_ms.store(now_millis(), Ordering::Relaxed);
             }
         }
         self.note_input(id, data);

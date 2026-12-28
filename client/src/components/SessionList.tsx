@@ -6,7 +6,7 @@ import { daemonLabel, Target, targetOf, useConnStore } from "../connectionStore"
 import { useUiStore } from "../store";
 import { triggerDownload } from "../download";
 import { useIsPhone } from "../useIsPhone";
-import { ConfigButton, JobsButton, ManageButton } from "./HostButtons";
+import { ConfigButton, JobsButton, ManageButton, SessionJobsBadge } from "./HostButtons";
 import { HostSignIn } from "./HostSignIn";
 import { DaemonState, useDaemonPlugins, useDaemonStates } from "../useDaemons";
 import { canForkInto } from "./NewSessionDialog";
@@ -289,6 +289,7 @@ export function SessionList() {
             )}
             {ctx?.workspaceName ? ` · ${ctx.workspaceName}` : ""}
           </span>
+          <SessionJobsBadge daemonId={daemonId} sessionId={s.id} />
           {/* How long it has been in this state — "blocked 8m", not "8m since
               it last drew a frame". An old daemon sends no `state_since`, so
               fall back to the activity stamp it does send. */}
