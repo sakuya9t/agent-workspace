@@ -252,6 +252,12 @@ async function reviewed() {
   const own = await ran(a, "job run");
   check("…and its answer releases the job", own?.code === 143 && (await show(j.num)).state === "cancelled", own?.err.trim().split("\n").pop());
   check("asked once, and nobody else was", typed(a).length === 1 && typed(b).length === 0);
+
+  tell(a, "setsid sh -c 'sleep 299 >/dev/null 2>&1 & echo $!'");
+  const orphan = Number((await ran(a, "sleep 299"))?.out);
+  const whose = async () => (await job(["who", String(orphan)]).done).out;
+  check("a process that left its session is still traced to it", (await until(async () => (await whose()).includes("probably started by"))) && (await whose()).includes(`claude (${a.id.slice(0, 8)})`), await whose());
+  process.kill(orphan);
 }
 
 // ── a second daemon passes its sessions' jobs on ─────────────────────────────

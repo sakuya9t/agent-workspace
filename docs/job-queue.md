@@ -985,7 +985,7 @@ the job is its cgroup.
 | Command | Answers |
 | --- | --- |
 | `job list --mine` | my jobs: id, name, command, state, since when, the processes in each, and for a service job its prompts in the service |
-| `job who <pid>` | whose a process is: the job and its owning session; or "the shared service comfyui, now running job 41 of claude (1b0912f8)"; or the session whose process tree it is in; or the systemd unit it runs in, when that isn't ASM's; or "owner unknown" |
+| `job who <pid>` | whose a process is: the job and its owning session; or "the shared service comfyui, now running job 41 of claude (1b0912f8)"; or the session whose process tree it is in; or the systemd unit it runs in, when that isn't ASM's; or the session that probably started it; or "owner unknown" |
 | `job service [name]` | a service's state: which job holds it and whose, what is waiting, work in it from outside ASM, when it was last started |
 
 A job also starts with `ASM_JOB_ID` in its environment, so a tool can name
@@ -995,8 +995,12 @@ the job it is running in.
 exact, whatever the process's parentage. For a process outside every job it
 follows the parent chain to a session. That fails for a process that has
 detached, such as a backend a session started in the background. Such a
-process may well be another session's, so the answer is "owner unknown",
-never "nobody's", and the agents are told to leave an unknown process alone.
+process usually still has its session's environment, so the answer is
+"probably started by claude (1b0912f8)". The word matters: an environment can be
+passed on, and ASM's own daemon and holder have that of whichever session
+restarted them, so for those two it isn't used. With nothing to go by the
+answer is "owner unknown", never "nobody's", and the agents are told to leave
+an unknown process alone.
 Sessions in cgroups of their own make this exact
 ([Unqueued work](#unqueued-work-and-limits-per-session)).
 

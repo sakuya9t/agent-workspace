@@ -1257,6 +1257,11 @@ fn who(client: &Client, args: &[String]) -> Outcome {
     if let Some(u) = v["unit"].as_str() {
         return Ok(format!("{pid} runs in {u}, a systemd service that isn't ASM's."));
     }
+    if let Some(s) = v["probably"].as_str() {
+        return Ok(format!(
+            "{pid} was probably started by {s}, outside the queue: it has that session's environment, but it no longer runs under it."
+        ));
+    }
     Ok(format!(
         "{pid}: owner unknown. It may well be another session's, so leave it alone."
     ))

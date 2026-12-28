@@ -65,6 +65,23 @@ impl SessionManager {
         }
     }
 
+    /// The session whose environment a process has, which most likely started
+    /// it: what is left to go by once its parents are gone. Never enough to act
+    /// as that session, because any process can be given any environment.
+    pub fn session_by_environment(&self, pid: u32) -> Result<Option<Session>> {
+        // ASM's own programs have the environment of whichever session restarted
+        // them. They aren't that session's to stop.
+        let program = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+        if ["asmux", "asm-daemon"].contains(&program.trim()) {
+            return Ok(None);
+        }
+        let environment = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
+        match session_in(&environment) {
+            Some(id) => self.db.get_session(id),
+            None => Ok(None),
+        }
+    }
+
     /// The root process of every live session, by pid. An in-process session
     /// knows its own; a holder's sessions are listed by the holder, asked only
     /// when some live session needs it.
@@ -123,6 +140,13 @@ fn session_of(
     None
 }
 
+/// The session named in a `/proc/<pid>/environ`: `NAME=value`, each ended by a
+/// NUL.
+fn session_in(environment: &[u8]) -> Option<&str> {
+    let id = environment.split(|b| *b == 0).find_map(|v| v.strip_prefix(b"ASM_SESSION_ID="))?;
+    std::str::from_utf8(id).ok().filter(|id| !id.is_empty())
+}
+
 /// `pid`'s parent, as `/proc` has it now. `None` where there is no `/proc`.
 fn parent_of(pid: u32) -> Option<u32> {
     parse_ppid(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
@@ -139,6 +163,13 @@ fn parse_ppid(stat: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_session_is_read_from_an_environment() {
+        assert_eq!(session_in(b"HOME=/h\0ASM_SESSION_ID=ab-12\0X=1\0"), Some("ab-12"));
+        assert_eq!(session_in(b"NOT_ASM_SESSION_ID=ab\0ASM_SESSION_ID=\0"), None);
+        assert_eq!(session_in(b""), None);
+    }
 
     #[test]
     fn the_parent_is_read_past_a_command_name_with_parentheses() {

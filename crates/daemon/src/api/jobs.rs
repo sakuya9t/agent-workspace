@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 
 use super::{AgentSession, AppError, AppState};
 use crate::forum::Author;
+use crate::domain::Session;
 use crate::jobs::{forward, Caller, Exit, JobError, Request, Submitted, What};
 
 /// How long a request to follow a job is held while nothing changes.
@@ -440,8 +441,16 @@ async fn who_is(
     };
     if v["job"].is_null() && v["session"].is_null() {
         let manager = state.manager.clone();
-        let session = off(move || Ok(manager.session_of_process(q.pid)?)).await?;
-        v["session"] = json!(session.map(|s| Author::session(&s.id, &s.agent_plugin_id).label));
+        let placed = v["unit"].is_string();
+        let (session, probably) = off(move || {
+            let session = manager.session_of_process(q.pid)?;
+            let guess = session.is_none() && !placed;
+            Ok((session, if guess { manager.session_by_environment(q.pid)? } else { None }))
+        })
+        .await?;
+        let label = |s: Session| Author::session(&s.id, &s.agent_plugin_id).label;
+        v["session"] = json!(session.map(label));
+        v["probably"] = json!(probably.map(label));
     }
     Ok(Json(v))
 }
