@@ -2,14 +2,16 @@ import { useEffect, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { api, Session, SessionStatus, AttentionState, Workspace } from "../api";
-import { daemonLabel, Target, targetOf, useConnStore } from "../connectionStore";
+import { DaemonConn, daemonLabel, Target, targetOf, useConnStore } from "../connectionStore";
 import { useUiStore } from "../store";
 import { triggerDownload } from "../download";
 import { useIsPhone } from "../useIsPhone";
 import { askText, useSessionAsk } from "../useJobAsks";
 import { ConfigButton, JobsButton, ManageButton, SessionJobsBadge } from "./HostButtons";
 import { HostSignIn } from "./HostSignIn";
-import { DaemonState, useDaemonPlugins, useDaemonStates } from "../useDaemons";
+import { DaemonBundle, DaemonState, useDaemonPlugins, useDaemonStates } from "../useDaemons";
+import { daemonQueryKey } from "../useDaemonEvents";
+import { ReorderList } from "./ReorderList";
 import { canForkInto } from "./NewSessionDialog";
 import { StopSessionDialog } from "./StopSessionDialog";
 import { isBusy, isLive } from "../status";
@@ -188,6 +190,28 @@ export function SessionList() {
   const ack = useMutation({
     mutationFn: ({ target, id }: MutArgs) => api.ackAttention(target, id),
     onSuccess: refresh,
+  });
+  // The daemon keeps the order, so every client of it shows the same one. It is
+  // shown here at once rather than after the next fetch.
+  const move = useMutation({
+    mutationFn: (m: { daemon: DaemonConn; id: string; before: string | null }) =>
+      api.moveSession(targetOf(m.daemon), m.id, m.before),
+    onMutate: async ({ daemon, id, before }) => {
+      const queryKey = daemonQueryKey(daemon);
+      await qc.cancelQueries({ queryKey });
+      qc.setQueryData<DaemonBundle>(
+        queryKey,
+        (data) => data && { ...data, sessions: withMoved(data.sessions, id, before) },
+      );
+    },
+    onError: (e) =>
+      alert(
+        // An older daemon has no such route; one that serves the client says 405.
+        [404, 405].includes((e as { status?: number }).status ?? 0)
+          ? t("sessionList.moveUnsupported")
+          : t("sessionList.moveError", { message: e instanceof Error ? e.message : String(e) }),
+      ),
+    onSettled: refresh,
   });
   const removeWs = useMutation({
     mutationFn: ({ target, id }: MutArgs) => api.removeWorkspace(target, id),
@@ -440,12 +464,9 @@ export function SessionList() {
     );
   };
 
-  const workspaceNode = (
-    daemonId: string,
-    target: Target,
-    w: Workspace,
-    sessions: Session[],
-  ) => {
+  const workspaceNode = (daemon: DaemonConn, w: Workspace, sessions: Session[]) => {
+    const daemonId = daemon.id;
+    const target = targetOf(daemon);
     const key = daemonId + ":ws:" + w.id;
     const open = isOpen(key);
     const missing = w.root_exists === false;
@@ -512,17 +533,21 @@ export function SessionList() {
             </button>
           </div>
         </div>
-        {open && (
-          <div className="tree-leaves">
-            {sessions.length ? (
-              withCopilots(sessions).map((s) =>
-                row(daemonId, target, s, { workspaceName: w.name }),
-              )
-            ) : (
+        {open &&
+          (sessions.length ? (
+            <ReorderList
+              className="tree-leaves"
+              items={withCopilots(sessions).map((group) => ({
+                id: group[0].id,
+                node: group.map((s) => row(daemonId, target, s, { workspaceName: w.name })),
+              }))}
+              onMove={(id, before) => move.mutate({ daemon, id, before })}
+            />
+          ) : (
+            <div className="tree-leaves">
               <div className="tree-empty">{t("sessionList.noActiveSessions")}</div>
-            )}
-          </div>
-        )}
+            </div>
+          ))}
       </div>
     );
   };
@@ -623,8 +648,7 @@ export function SessionList() {
           <div className="tree-children">
             {bundle.workspaces.map((w) =>
               workspaceNode(
-                daemon.id,
-                target,
+                daemon,
                 w,
                 active.filter((s) => s.workspace_id === w.id),
               ),
@@ -809,18 +833,23 @@ function SessionInfo({ s }: { s: Session }) {
 }
 
 /**
- * List order with each copilot right under the session it reviews. A copilot
- * whose session isn't in the list keeps its own place at the end.
+ * The sessions in list order, each with its copilots right after it: a copilot
+ * shows under the session it reviews and moves along with it. One whose session
+ * isn't in the list has its own place.
  */
-export function withCopilots(sessions: Session[]): Session[] {
+function withCopilots(sessions: Session[]): Session[][] {
   const ids = new Set(sessions.map((s) => s.id));
-  const out: Session[] = [];
-  for (const s of sessions) {
-    if (s.copilot_of && ids.has(s.copilot_of)) continue;
-    out.push(s);
-    for (const c of sessions) if (c.copilot_of === s.id) out.push(c);
-  }
-  return out;
+  return sessions
+    .filter((s) => !s.copilot_of || !ids.has(s.copilot_of))
+    .map((s) => [s, ...sessions.filter((c) => c.copilot_of === s.id)]);
+}
+
+/** The list once the daemon has moved session `id` right before `before`. */
+function withMoved(sessions: Session[], id: string, before: string | null): Session[] {
+  const moved = sessions.filter((s) => s.id === id);
+  const rest = sessions.filter((s) => s.id !== id);
+  const at = before === null ? -1 : rest.findIndex((s) => s.id === before);
+  return at < 0 ? [...rest, ...moved] : [...rest.slice(0, at), ...moved, ...rest.slice(at)];
 }
 
 function basename(p: string): string {

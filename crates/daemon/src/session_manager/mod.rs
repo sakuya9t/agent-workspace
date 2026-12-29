@@ -398,6 +398,11 @@ impl SessionManager {
         self.db.list_sessions()
     }
 
+    /// See [`Db::move_session`].
+    pub fn move_session(&self, id: &str, before: Option<&str>) -> Result<()> {
+        self.db.move_session(id, before)
+    }
+
     pub fn get_session(&self, id: &str) -> Result<Option<Session>> {
         self.db.get_session(id)
     }

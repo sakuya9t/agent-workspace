@@ -1038,6 +1038,12 @@ export const api = {
     req<{ session: Session }>(t, `/api/sessions/${id}/ack`, { method: "POST" }).then(
       (r) => r.session,
     ),
+  /** Move a session right before another one of its workspace, or to the end. */
+  moveSession: (t: Target, id: string, before: string | null) =>
+    req<{ ok: boolean }>(t, `/api/sessions/${id}/move`, {
+      method: "POST",
+      body: JSON.stringify({ before }),
+    }),
   deckPrompt: (t: Target, id: string) =>
     req<{ prompt: DeckPrompt | null }>(t, `/api/sessions/${id}/deck`).then(
       (r) => r.prompt,

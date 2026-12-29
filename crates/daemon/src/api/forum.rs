@@ -435,7 +435,7 @@ pub async fn agent_who(
                     && s.status != SessionStatus::Archived
             })
             .collect();
-        // Live first, then most recently created (the list's own order).
+        // Live first, otherwise in the session list's order.
         peers.sort_by_key(|s| s.status.is_terminal());
         let rows: Vec<Value> = peers
             .iter()

@@ -658,7 +658,7 @@ at registration; a mismatched client entry reads as unreachable.
 | POST | `/api/workspaces/clone` | `git clone` a remote into a new folder and register it (`{url, parent?, folder?, name?}`; empty `parent` = home, `folder` = the name git picks from the URL, `name` = the folder). Uses the host's own git credentials; never prompts |
 | POST | `/api/workspaces/:id/init-git` | guided `git init` for a plain folder |
 | GET | `/api/workspaces/:id/branches` | local branches + current HEAD (for the branch picker) |
-| GET | `/api/sessions` | list sessions |
+| GET | `/api/sessions` | list sessions, in the session list's order: those never moved first (newest at the top), then the others by their place |
 | POST | `/api/sessions` | create a session |
 | GET | `/api/sessions/:id` | session detail |
 | GET | `/api/sessions/:id/summary` | structural summary record |
@@ -668,6 +668,7 @@ at registration; a mismatched client entry reads as unreachable.
 | POST | `/api/sessions/:id/cleanup?force=` | remove the session's worktree |
 | POST | `/api/sessions/:id/resize` | resize (`{rows, cols}`) |
 | POST | `/api/sessions/:id/ack` | acknowledge/clear attention |
+| POST | `/api/sessions/:id/move` | move it in the list, right before another session of its workspace (`{before: "<id>"}`) or to the end (`{before: null}`) |
 | GET | `/api/sessions/:id/deck` | structured, button-addressable approval prompt |
 | POST | `/api/sessions/:id/deck/respond` | revision-checked approval option response |
 | GET | `/api/sessions/:id/vscode-target` | path/user/host for the client's `vscode://` deep link |

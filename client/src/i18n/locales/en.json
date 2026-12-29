@@ -223,6 +223,8 @@
     "stateSinceTitle": "{{state}} since {{since}}",
     "historyHeader": "History",
     "newBtn": "+ New",
+    "moveError": "Couldn't move the session: {{message}}",
+    "moveUnsupported": "This host's daemon is too old to keep an order of sessions. Update and restart it.",
     "confirmTakeOver": "This session is open on another client.\n\nTake over? The other client will be disconnected from it.",
     "riskBadge": "⚠ unsafe",
     "riskTitle": "Launched with guardrails disabled (skip-permissions / bypass-sandbox)",

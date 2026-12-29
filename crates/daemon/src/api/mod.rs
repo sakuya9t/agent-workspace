@@ -166,6 +166,7 @@ pub fn router(state: AppState) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::max(paste::MAX_PASTE_BYTES + 512 * 1024)),
         )
         .route("/api/sessions/:id/ack", post(ack_attention))
+        .route("/api/sessions/:id/move", post(move_session))
         .route("/api/sessions/:id/deck", get(get_deck_prompt))
         .route(
             "/api/sessions/:id/deck/respond",
@@ -1126,6 +1127,21 @@ async fn ack_attention(
 ) -> Result<Json<serde_json::Value>, AppError> {
     let s = state.manager.acknowledge_attention(&id)?;
     Ok(Json(json!({ "session": s })))
+}
+
+#[derive(Debug, Deserialize)]
+struct MoveSessionBody {
+    /// The session of the same workspace it goes right before; `null` is the end.
+    before: Option<String>,
+}
+
+async fn move_session(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<MoveSessionBody>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    state.manager.move_session(&id, body.before.as_deref())?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 /// Describe where the *client's* VS Code should connect to reach this

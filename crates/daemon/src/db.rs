@@ -56,6 +56,11 @@ impl EventSink {
     }
 }
 
+/// The session list's order. Sessions that were given a place
+/// ([`Db::move_session`]) go by it. The others are newer than the last move in
+/// their workspace, or it had none: they come first, newest at the top.
+const LIST_ORDER: &str = "position IS NOT NULL, position, created_at DESC";
+
 impl Db {
     pub fn open(path: &Path) -> Result<Db> {
         let conn = Connection::open(path)
@@ -219,17 +224,58 @@ impl Db {
         rows.next().transpose().map_err(Into::into)
     }
 
+    /// Every session, in the order the session list shows them ([`LIST_ORDER`]).
     pub fn list_sessions(&self) -> Result<Vec<Session>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "SELECT id, agent_plugin_id, command, args, env, working_directory, workspace_id,
                     status, rows, cols, last_event_seq, exit_code, attention_state, attention_reason,
                     created_at, updated_at, last_activity_at, risky, agent_session_id, forked_from,
                     state_since
-             FROM sessions ORDER BY created_at DESC",
-        )?;
+             FROM sessions ORDER BY {LIST_ORDER}"
+        ))?;
         let rows = stmt.query_map([], row_to_session)?;
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    }
+
+    /// Move a session within its workspace's part of the list: right before the
+    /// session `before`, or to the end. Fixes the place of every session the
+    /// workspace has at that moment, ended ones included, so that a session
+    /// that is resumed comes back where it was.
+    pub fn move_session(&self, id: &str, before: Option<&str>) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let mut order: Vec<String> = tx
+            .prepare(&format!(
+                "SELECT id FROM sessions
+                 WHERE workspace_id = (SELECT workspace_id FROM sessions WHERE id = ?1)
+                   AND status != 'archived'
+                 ORDER BY {LIST_ORDER}"
+            ))?
+            .query_map([id], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let from = order
+            .iter()
+            .position(|other| other == id)
+            .context("no such session in a workspace")?;
+        let moved = order.remove(from);
+        let to = match before {
+            None => order.len(),
+            Some(before) => order
+                .iter()
+                .position(|other| other == before)
+                .context("the session to move it before is not another one of its workspace")?,
+        };
+        order.insert(to, moved);
+        {
+            let mut place = tx.prepare("UPDATE sessions SET position = ?2 WHERE id = ?1")?;
+            for (position, id) in order.iter().enumerate() {
+                place.execute(rusqlite::params![id, position as i64])?;
+            }
+        }
+        tx.commit()?;
+        self.touch();
+        Ok(())
     }
 
     pub fn get_session(&self, id: &str) -> Result<Option<Session>> {
@@ -1044,6 +1090,11 @@ fn migrate(conn: &Connection) -> Result<()> {
         conn.pragma_update(None, "user_version", 14)?;
         tracing::info!("applied schema migration v14");
     }
+    if version < 15 {
+        conn.execute_batch(SCHEMA_V15)?;
+        conn.pragma_update(None, "user_version", 15)?;
+        tracing::info!("applied schema migration v15");
+    }
     Ok(())
 }
 
@@ -1292,6 +1343,13 @@ const SCHEMA_V14: &str = r#"
 ALTER TABLE sessions ADD COLUMN jobs_note INTEGER NOT NULL DEFAULT 0;
 "#;
 
+/// v15: a session's place among those of its workspace in the session list
+/// ([`Db::move_session`]). `NULL`: not placed, as for every session until the
+/// user moves one in its workspace.
+const SCHEMA_V15: &str = r#"
+ALTER TABLE sessions ADD COLUMN position INTEGER;
+"#;
+
 /// Batches terminal events into transactions to keep write amplification low.
 fn event_writer_loop(mut conn: Connection, mut rx: UnboundedReceiver<EventMsg>) {
     // Block for the first event, then drain whatever else is queued.
@@ -1381,6 +1439,55 @@ mod tests {
         (Db::open(&dir.join("t.sqlite3")).unwrap(), dir)
     }
 
+    #[test]
+    fn sessions_are_listed_where_they_were_moved_to_and_new_ones_first() {
+        let (db, dir) = temp_db();
+        let add = |id: &str, workspace: &str, created_at: i64| {
+            seed_session(&db, id);
+            db.conn
+                .lock()
+                .execute(
+                    "UPDATE sessions SET workspace_id = ?2, created_at = ?3 WHERE id = ?1",
+                    rusqlite::params![id, workspace, created_at],
+                )
+                .unwrap();
+        };
+        let listed = |workspace: &str| -> String {
+            let all = db.list_sessions().unwrap();
+            let mine = all.iter().filter(|s| s.workspace_id.as_deref() == Some(workspace));
+            mine.map(|s| s.id.as_str()).collect::<Vec<_>>().join(" ")
+        };
+        for (i, id) in ["a", "b", "c", "d"].iter().enumerate() {
+            add(id, "ws", i as i64);
+        }
+        add("x", "other", 10);
+        add("y", "other", 11);
+        assert_eq!(listed("ws"), "d c b a");
+
+        let mut changes = db.subscribe_changes();
+        changes.mark_unchanged();
+        db.move_session("a", Some("c")).unwrap();
+        assert!(changes.has_changed().unwrap(), "clients must be told to fetch the list");
+        assert_eq!(listed("ws"), "d a c b");
+        db.move_session("d", None).unwrap();
+        assert_eq!(listed("ws"), "a c b d");
+        assert_eq!(listed("other"), "y x", "another workspace keeps its order");
+
+        // A new session has no place yet, and one that ended keeps its own.
+        add("e", "ws", 20);
+        db.update_status("c", SessionStatus::Stopped, None, 21).unwrap();
+        assert_eq!(listed("ws"), "e a c b d");
+        db.move_session("b", Some("e")).unwrap();
+        assert_eq!(listed("ws"), "b e a c d");
+
+        // Only within its workspace; a refused move changes nothing.
+        for (id, before) in [("a", Some("x")), ("a", Some("a")), ("a", Some("gone")), ("gone", None)] {
+            assert!(db.move_session(id, before).is_err(), "{id} before {before:?}");
+        }
+        assert_eq!(listed("ws"), "b e a c d");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Upgrading an existing install, not just creating a fresh one: a session
     /// row written before the state clock existed must come back with a
     /// plausible timestamp rather than the epoch.
@@ -1400,6 +1507,7 @@ mod tests {
                  ALTER TABLE sessions DROP COLUMN state_kind;
                  ALTER TABLE sessions DROP COLUMN boot_id;
                  ALTER TABLE sessions DROP COLUMN jobs_note;
+                 ALTER TABLE sessions DROP COLUMN position;
                  DROP TABLE session_titles;
                  DROP TABLE forum_threads;
                  DROP TABLE forum_posts;

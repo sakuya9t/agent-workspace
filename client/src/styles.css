@@ -1404,6 +1404,43 @@ body.col-resizing iframe {
 .tree-leaves {
   padding-left: 18px;
 }
+/* A list whose items can be dragged into another order (ReorderList). */
+.reorder-list {
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+.reorder-list > div {
+  position: relative;
+}
+.reorder-list > .held {
+  z-index: 1;
+  background: var(--panel-2);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.6);
+}
+.reorder-list > [data-drop]::after {
+  content: "";
+  position: absolute;
+  z-index: 2;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: var(--accent);
+}
+.reorder-list > [data-drop="before"]::after {
+  top: -1px;
+}
+.reorder-list > [data-drop="after"]::after {
+  bottom: 0;
+}
+body.reordering {
+  cursor: grabbing;
+  user-select: none;
+}
+/* Nothing under the pointer reacts to what is being dragged over it. */
+body.reordering .reorder-list {
+  pointer-events: none;
+}
 .tree-empty {
   padding: 6px 12px 8px 34px;
   color: var(--dim);
