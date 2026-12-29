@@ -48,6 +48,15 @@ pub struct GpuUse {
     pub gpu: String,
 }
 
+/// The time of one process.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ProcUse {
+    /// In seconds since the machine did.
+    pub started_s: u64,
+    /// Its own CPU time, without that of children that ended.
+    pub cpu_us: u64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProcInfo {
     pub pid: u32,
@@ -71,6 +80,10 @@ pub trait Host: Send + Sync {
     /// When the process started; `None` when there is none (or a zombie).
     fn started(&self, pid: u32) -> Option<u64>;
     fn process(&self, pid: u32) -> Option<ProcInfo>;
+    fn process_use(&self, pid: u32) -> Option<ProcUse>;
+    /// RAM of one process that the kernel can't take back. What processes share
+    /// counts in each.
+    fn process_held(&self, pid: u32) -> u64;
     fn terminate(&self, pids: &[u32]);
     fn kill_group(&self, cgroup: &str);
     /// Past `high` the kernel slows the job down, at `max` it kills it.
@@ -268,6 +281,24 @@ mod linux {
                 age_ms: ((up - start as f64 / TICKS_PER_SEC as f64).max(0.0) * 1000.0) as i64,
                 rss: field(&status, "VmRSS:").unwrap_or(0) * 1024,
             })
+        }
+
+        fn process_use(&self, pid: u32) -> Option<ProcUse> {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            let (_, start) = parse_stat(&stat)?;
+            // From the third field on, past a name that can have anything in it.
+            let mut fields = stat.get(stat.rfind(')')? + 1..)?.split_whitespace().skip(11);
+            let mut ticks = || fields.next()?.parse::<u64>().ok();
+            Some(ProcUse {
+                started_s: start / TICKS_PER_SEC,
+                cpu_us: (ticks()? + ticks()?) * (1_000_000 / TICKS_PER_SEC),
+            })
+        }
+
+        fn process_held(&self, pid: u32) -> u64 {
+            let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+            let kb = |key: &str| field(&status, key).unwrap_or(0);
+            (kb("RssAnon:") + kb("RssShmem:")) * 1024
         }
 
         fn terminate(&self, pids: &[u32]) {

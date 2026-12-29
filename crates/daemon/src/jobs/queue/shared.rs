@@ -5,6 +5,7 @@
 //! queue decides by what was last heard.
 
 use super::super::services::{self, Fate, Maintenance, Prompt, Service, Services};
+use super::share::COUNT_EVERY_MS;
 use super::*;
 use crate::jobs::host::Unit;
 
@@ -514,11 +515,14 @@ impl Owned {
             || self.jobs.iter().any(|j| {
                 j.state != State::Running || j.request.service.is_some() || matches!(&j.pause, Some(p) if p.why != PauseWhy::User)
             });
+        // Or whether somebody uses it without a job is what is asked.
+        let counting = self.tally.counts(now);
         let (jobs, watched) = (&self.jobs, &self.shared.watched);
         let mut out = Vec::new();
         for (name, s) in &mut self.shared.known {
             let left: Vec<String> = watched.iter().filter(|w| w.service == *name).map(|w| w.id.clone()).collect();
-            if s.restarting || (!matters && left.is_empty()) {
+            let due = counting && now - s.at >= COUNT_EVERY_MS;
+            if s.restarting || (!matters && !due && left.is_empty()) {
                 continue;
             }
             let mut ask = Ask {

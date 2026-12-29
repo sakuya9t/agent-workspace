@@ -36,6 +36,7 @@ use stops::{begin_stop, carry_on, helper_of, larger, requeue, runs_again, thaw};
 
 mod containers;
 mod room;
+pub mod share;
 mod shared;
 mod stops;
 
@@ -153,6 +154,8 @@ pub struct JobQueue {
     looking: Mutex<()>,
     /// When the queue's owner was last asked for notices.
     asked_at: Mutex<i64>,
+    /// Never locked while `owned` is.
+    outside: Mutex<share::Outside>,
     /// Wall clock, in ms. Tests set their own.
     clock: fn() -> i64,
 }
@@ -170,7 +173,10 @@ struct Owned {
     manager: Manager,
     manager_at: i64,
     gpus_at: i64,
+    /// What each process held of them then.
+    gpu_used: Vec<GpuUse>,
     containers: containers::Known,
+    tally: share::Tally,
     /// The journal's copy, to write only what changed.
     saved: HashMap<i64, String>,
     /// What needed the user at the last look.
@@ -315,6 +321,7 @@ impl JobQueue {
             poke_services: (Mutex::new(false), Condvar::new()),
             looking: Mutex::new(()),
             asked_at: Mutex::new(0),
+            outside: Mutex::default(),
             clock: crate::util::now_millis,
         }
     }
@@ -602,7 +609,9 @@ impl JobQueue {
             manager: host.manager(),
             manager_at: 0,
             gpus_at: 0,
+            gpu_used: Vec::new(),
             containers: containers::Known::default(),
+            tally: share::Tally::of(self.node.clone()),
             saved: HashMap::new(),
             needs: Vec::new(),
             untaken: Vec::new(),
@@ -2084,6 +2093,7 @@ impl Owned {
         let used = look.gpus.map(|(used, gpus)| {
             self.now.gpus = gpus;
             self.gpus_at = now;
+            self.gpu_used.clone_from(&used);
             used
         });
         if let Some(m) = look.manager {
@@ -2135,6 +2145,7 @@ impl Owned {
                     match group {
                         None => {}
                         Some(Some(g)) => {
+                            let before = (live.measured_at, live.cpu_us);
                             match service.filter(|_| job.request.in_service().is_some()) {
                                 Some(s) => {
                                     let g = Group { cpu_us: g.cpu_us + s.cpu_us, ..g.clone() };
@@ -2145,6 +2156,7 @@ impl Owned {
                                 }
                                 None => measure(job, live, g, used.as_deref(), now),
                             }
+                            self.tally.job(job, live, before, now);
                             if let Some(at) = self.papers.saved_at(&job.unit()) {
                                 job.saved_at = Some(at);
                             }

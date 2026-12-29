@@ -903,6 +903,21 @@
       "free": "What the next job can get",
       "asked": "A share each job counts on, not a limit"
     },
+    "tab": { "queue": "Queue", "metrics": "Metrics" },
+    "share": {
+      "title": "Through the queue, last 24 hours",
+      "hint": "How much of what sessions used went through the queue. The agents themselves don't count, nor does a service that only stands ready.",
+      "byDay": "By day",
+      "what": { "cpu": "CPU", "ram": "RAM", "vram": "GPU memory" },
+      "amount": { "cpu": "{{n}} h", "ram": "{{n}} GB h", "vram": "{{n}} GB h" },
+      "of": "of {{all}}",
+      "queued": "through the queue",
+      "outside": "outside it",
+      "none": "none used",
+      "who": "Most outside the queue, last 24 hours",
+      "cannot": "This daemon can't tell. An older one doesn't count it.",
+      "notNow": "Not counted now. It starts again within a minute, where sessions have a limit of their own."
+    },
     "needsYou": "Needs you",
     "managerDown": "Nothing can start: your systemd manager is down. Start it again with",
     "unanswered": "Nobody said whether job {{job}} is still needed. It keeps its memory until you decide.",

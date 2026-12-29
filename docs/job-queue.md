@@ -3,7 +3,8 @@
 Status: **JOBS-1, JOBS-UI and JOBS-2 are live** (since 2026-12-27), see
 [As built](#as-built), with ComfyUI as a service that Comfy Studio takes turns
 for. Of JOBS-3, the reminder for unqueued work and the badges are live since
-2026-12-28; the limits for sessions are built and not live yet.
+2026-12-28, the limits for sessions included. The
+[share of the queue](#the-share-of-the-queue) is built and not live yet.
 Backlog rows **JOBS-1**, **JOBS-UI**, **JOBS-2**, **JOBS-3**. Set-up:
 [`setup.md`](setup.md#the-job-queue).
 
@@ -1525,7 +1526,12 @@ waiting jobs, and an attention mark when the queue needs the user. It opens
 a dialog on the desktop and a full-screen sheet on a phone, as the forum and
 usage dialogs do.
 
-**What it shows**, top to bottom:
+**Two tabs.** It opens with **Queue**, which is what the rest of this section is
+about. **Metrics** has [the share of the queue](#the-share-of-the-queue) and
+nothing else, and is only asked for while it is open. While it is, "Needs you"
+stands on the Queue tab when something in there waits for the user.
+
+**What the queue's tab shows**, top to bottom:
 
 1. **Gauges.** A RAM bar split into: held by jobs, owed to jobs, used outside
    the queue, the reserve, free. A bar for each GPU's memory, split the same
@@ -1724,6 +1730,45 @@ credentials, toolchains, worktrees and the GPU.
 request stay behind, so the whole tree has to be listed; and memory already
 in use stays charged to the old cgroup, so a moved session is under-counted
 until it restarts.
+
+### The share of the queue
+
+How much of what sessions use goes through the queue, over time. It says whether
+the queue holds anyone to anything, and whether a change to the rules did.
+
+    share = used by jobs / (used by jobs + used by sessions outside the queue)
+
+One share each for CPU (core hours), RAM and GPU memory (GB hours). What was
+really used counts, not what was reserved, so a generous `--ram` doesn't raise
+it.
+
+| Counts as | What |
+| --- | --- |
+| Through the queue | What each job uses, with its containers. A job in a service counts the service's total while it has it |
+| Outside | What a session's processes use that aren't its agent; the containers it started past the queue; a service that works for somebody without a job |
+| Neither | The agents themselves: what started within 30 s of the session. A service or a container that only stands ready; a container is taken for one once it is 12 hours old. The desktop and the system |
+
+- **RAM outside** is the lesser of what the session's cgroup holds and what its
+  processes without the agent's hold. Processes that share memory each count it,
+  and the cgroup also has what the agent took.
+- **CPU time outside** is the cgroup's, less what the agent's own processes took.
+  So a compiler that ran for half a second counts too.
+- **Every 30 s**, and jobs at each look of the queue. CPU time is a sum that the
+  kernel keeps. RAM and GPU memory are samples: 40 s of them outside the queue
+  count as 30 s or as 60 s, which evens out over a day.
+- **Only while both can be measured.** Without cgroups of their own
+  ([above](#unqueued-work-and-limits-per-session)) a session's work can't be
+  told apart, and then jobs don't count either, or the share would be 100 %.
+  For the same reason only sessions of the daemon that keeps the queue count.
+- **An agent's helpers count as work** when they start later than 30 s after it,
+  like an MCP server that is started on first use. They hold little beside real
+  work.
+
+`asm-daemon job share [--days N]`, `GET /api/jobs/share?days=N` and the Metrics
+tab of the Jobs view show the last 24 hours, each day, and which sessions used
+most outside. The sums are kept by hour and session for 90 days, in the table
+`shares` of the queue's journal. An older daemon leaves the table alone. A daemon that dies loses up to
+a minute of them.
 
 ## Several GPUs
 
@@ -2399,6 +2444,19 @@ containers, so a daemon that takes over knows them. Pausing and stopping go
 through Docker's socket, and a job that is paused has its containers paused at
 the next look, a second later. Test: `scripts/job-docker-test.mjs`, with real
 containers.
+
+**The share of the queue** (`jobs/queue/share.rs`): as in
+[The share of the queue](#the-share-of-the-queue).
+
+- **It costs** about 0.2 % of one core with 15 sessions. A look every 10 s that
+  also read the agents' memory took 0.7 %.
+- **While it counts, each service is looked at every 30 s** also when no job
+  needs one. Otherwise work past the queue would be missed, or be taken for
+  going on long after it was over.
+- **The first half minute** of such work isn't counted.
+
+Tests: `scripts/job-share-test.mjs`, which runs the same work in a job and beside
+it and expects half each.
 
 ## Open decisions
 

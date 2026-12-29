@@ -58,6 +58,7 @@ fn routes(prefix: &str) -> Router<AppState> {
         .route(prefix, get(list).post(submit))
         .route(&format!("{prefix}/fit"), post(fit))
         .route(&format!("{prefix}/who"), get(who_is))
+        .route(&format!("{prefix}/share"), get(share))
         .route(&format!("{prefix}/history"), post(history))
         .route(&format!("{prefix}/services"), get(services))
         .route(&format!("{prefix}/services/:name/restart"), post(restart_service))
@@ -472,6 +473,17 @@ async fn who_is(
         v["probably"] = json!(probably.map(label));
     }
     Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct Days {
+    days: Option<u32>,
+}
+
+/// How much of what sessions use goes through the queue.
+async fn share(State(state): State<AppState>, Query(q): Query<Days>) -> Result<Json<Value>, AppError> {
+    let jobs = state.jobs.clone();
+    Ok(Json(off(move || jobs.share(q.days.unwrap_or(7))).await?))
 }
 
 // ---------- the user arranges the queue ----------

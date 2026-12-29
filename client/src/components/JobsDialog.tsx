@@ -1,4 +1,4 @@
-import { DragEvent, ReactNode, useEffect, useState } from "react";
+import { DragEvent, KeyboardEvent as KeyPress, ReactNode, useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { api, HostJob, HostJobs, JobGpu, JobService, JobWay } from "../api";
@@ -8,6 +8,7 @@ import { relTime } from "../i18n/time";
 import { useUiStore } from "../store";
 import { jobsQueryKey } from "../useDaemonEvents";
 import { useDaemonStates } from "../useDaemons";
+import { JobShare } from "./JobShare";
 
 /**
  * The Jobs view: what a host's job queue runs, what waits and why, and the
@@ -37,7 +38,7 @@ interface Ctx {
   open: (num: number | string, kind: Panel) => void;
   close: () => void;
   /** Opens the owning session, when this page can show it. */
-  sessionOf: (j: HostJob) => (() => void) | null;
+  sessionOf: (j: { session: string | null }) => (() => void) | null;
 }
 
 function JobsView({ daemon }: { daemon: DaemonConn }) {
@@ -60,6 +61,7 @@ function JobsView({ daemon }: { daemon: DaemonConn }) {
     onSettled: () => qc.invalidateQueries({ queryKey }),
   });
   const [panel, setPanel] = useState<Ctx["panel"]>(null);
+  const [tab, setTab] = useState<Tab>("queue");
   const sessions = useDaemonStates().find((s) => s.daemon.id === daemon.id)?.data?.sessions;
 
   useEffect(() => {
@@ -107,7 +109,8 @@ function JobsView({ daemon }: { daemon: DaemonConn }) {
             {t("common.close")}
           </button>
         </div>
-        <div className="jobs-body">
+        <Tabs tab={tab} pick={setTab} needs={!!data?.needs.length} />
+        <div className="jobs-body" role="tabpanel" id="jobs-panel" aria-labelledby={`jobs-tab-${tab}`}>
           {isLoading && <div className="dim">{t("jobs.loading")}</div>}
           {error && <div className="error">{(error as Error).message}</div>}
           {action.error && (
@@ -115,9 +118,49 @@ function JobsView({ daemon }: { daemon: DaemonConn }) {
               {(action.error as Error).message}
             </div>
           )}
-          {ctx && <Queue c={ctx} />}
+          {ctx && tab === "queue" && <Queue c={ctx} />}
+          {ctx && tab === "metrics" && (
+            <JobShare target={target} daemonId={daemon.id} sessionOf={ctx.sessionOf} />
+          )}
         </div>
       </div>
+    </div>
+  );
+}
+
+const TABS = ["queue", "metrics"] as const;
+type Tab = (typeof TABS)[number];
+
+/** `needs`: something in the queue waits for the user, whichever tab is open. */
+function Tabs(p: { tab: Tab; pick: (to: Tab) => void; needs: boolean }) {
+  const { t } = useTranslation();
+  const onKey = (e: KeyPress<HTMLDivElement>) => {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    e.preventDefault();
+    const to = TABS[(TABS.indexOf(p.tab) + 1) % TABS.length];
+    p.pick(to);
+    document.getElementById(`jobs-tab-${to}`)?.focus();
+  };
+  return (
+    <div className="jobs-tabs" role="tablist" aria-label={t("jobs.title")} onKeyDown={onKey}>
+      {TABS.map((k) => (
+        <button
+          key={k}
+          type="button"
+          role="tab"
+          id={`jobs-tab-${k}`}
+          aria-controls="jobs-panel"
+          aria-selected={k === p.tab}
+          tabIndex={k === p.tab ? 0 : -1}
+          className={k === p.tab ? "on" : undefined}
+          onClick={() => p.pick(k)}
+        >
+          {t(`jobs.tab.${k}`)}
+          {k === "queue" && p.needs && p.tab !== k && (
+            <span className="jobs-tab-needs">{t("jobs.needsYou")}</span>
+          )}
+        </button>
+      ))}
     </div>
   );
 }

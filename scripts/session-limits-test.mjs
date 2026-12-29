@@ -111,7 +111,7 @@ async function main() {
   const agentPid = spawnSync("pgrep", ["-f", `${sb.tmp}/bin/claude`], { encoding: "utf8" }).stdout.split("\n").map(Number)[0];
   await sleep(6000);
   const old = cgroupOf(childPid);
-  check("with both limits off, nothing is moved", !!old && !old.includes("asm-session-") && cgroupOf(shellPid) === old, old);
+  check("with both limits off, nothing is moved", !!old && old === cgroupOf(process.pid) && cgroupOf(shellPid) === old, old);
 
   // The upgrade: sessions that run get their limit without being restarted.
   await daemon("limited", { ASM_JOBS_SESSION_RAM: "400M" });

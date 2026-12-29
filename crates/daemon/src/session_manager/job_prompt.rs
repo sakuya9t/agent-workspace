@@ -69,6 +69,7 @@ impl SessionManager {
         self.introduce_jobs(now);
         let note = self.agent_api.lock().clone().and_then(|api| self.jobs_note(&api));
         self.limits_tick(now, &jobs, note.as_ref().map(|n| n.command.as_str()));
+        self.count_outside(&jobs);
         if let Some(note) = note {
             self.unqueued_tick(now, jobs.unqueued_limit(), &note.command);
         }

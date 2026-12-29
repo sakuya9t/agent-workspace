@@ -7,7 +7,8 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 
 use super::super::docker::{Container, DockerCommand, Tell};
-use super::super::host::{ProcInfo, Unit};
+use super::super::host::{ProcInfo, ProcUse, Unit};
+use super::share::Placed;
 use super::*;
 
 const GB: u64 = 1 << 30;
@@ -26,6 +27,10 @@ struct Machine {
     procs: HashMap<u32, String>,
     held: HashMap<String, u64>,
     cpu_us: HashMap<String, u64>,
+    /// Of single processes. Any other started with the machine and takes nothing.
+    uses: HashMap<u32, ProcUse>,
+    /// What single processes hold.
+    holds: HashMap<u32, u64>,
     manager: Manager,
     oom: bool,
     terminated: Vec<u32>,
@@ -117,6 +122,13 @@ impl Host for Fake {
             age_ms: 1000,
             rss: GB,
         })
+    }
+    fn process_use(&self, pid: u32) -> Option<ProcUse> {
+        let m = self.0.lock();
+        m.procs.contains_key(&pid).then(|| m.uses.get(&pid).copied().unwrap_or_default())
+    }
+    fn process_held(&self, pid: u32) -> u64 {
+        self.0.lock().holds.get(&pid).copied().unwrap_or(0)
     }
     fn terminate(&self, pids: &[u32]) {
         self.0.lock().terminated.extend(pids);
@@ -2637,4 +2649,264 @@ fn of_a_container_without_a_job_there_is_what_docker_knows() {
     assert_eq!(stray, Some(Stray { name: "db".into(), by: Some(by), folders: vec!["/work/a".into()] }));
     r.host.0.lock().docker_silent = true;
     assert_eq!(r.q.who(inside).unwrap().2, None);
+}
+
+// ---------- the share of the queue ----------
+
+/// A session `id` whose agent started with the machine, in a cgroup of its own.
+fn placed(r: &Rig, id: &str) -> Placed {
+    let cgroup = format!("/s/asm-session-{id}.scope");
+    let root = r.pid(&cgroup);
+    Placed { session: id.into(), root, cgroup }
+}
+
+/// Something in this cgroup that started later. `gb` is what it holds.
+fn started_there(r: &Rig, cgroup: &str, gb: u64) -> u32 {
+    let pid = r.pid(cgroup);
+    let mut m = r.host.0.lock();
+    m.uses.insert(pid, ProcUse { started_s: 100, cpu_us: 0 });
+    m.holds.insert(pid, gb * GB);
+    pid
+}
+
+fn count(r: &Rig, there: &[Placed]) {
+    r.q.count_outside(there.len(), there, |id| (id != "other").then(|| format!("claude ({id})")), |f| f.first().cloned());
+}
+
+/// Time passes, in looks a second apart, with 2 CPUs busy in each of `busy`.
+fn time(r: &Rig, there: &[Placed], seconds: i64, busy: &[&str]) {
+    for s in 1..=seconds {
+        for c in busy {
+            *r.host.0.lock().cpu_us.entry(c.to_string()).or_default() += 2_000_000;
+        }
+        r.pass(1000);
+        if s % 10 == 0 {
+            count(r, there);
+        }
+    }
+}
+
+/// CPU, RAM and GPU memory of the last 24 hours, through the queue and outside.
+fn shares(r: &Rig) -> [[f64; 3]; 2] {
+    let v = r.q.share(7).unwrap();
+    ["queued", "outside"].map(|q| ["cpu", "ram", "vram"].map(|what| v["last_24h"][q][what].as_f64().unwrap()))
+}
+
+fn near(is: [f64; 3], should: [f64; 3]) -> bool {
+    is.iter().zip(should).all(|(a, b)| (a - b).abs() <= 0.02 * b.max(0.05))
+}
+
+#[test]
+fn what_jobs_use_is_set_against_what_sessions_use_without_them() {
+    let r = Rig::new();
+    let a = session("a");
+    let there = [placed(&r, "a"), placed(&r, "b")];
+    count(&r, &there);
+    let (_, cgroup, pid) = r.running(&a, Request { vram: 4 * GB, ..ask(8) });
+    started_there(&r, &there[1].cgroup, 6);
+    let gpu = started_there(&r, &there[1].cgroup, 0);
+    let (_, others, _) = r.running(&Caller { node: "another".into(), ..session("c") }, ask(8));
+    {
+        let mut m = r.host.0.lock();
+        m.held.extend([(others, 8 * GB), (cgroup.clone(), 6 * GB), (there[1].cgroup.clone(), 6 * GB)]);
+        m.vram.extend([(pid, 3 * GB), (gpu, GB)]);
+    }
+    time(&r, &there, 600, &[&cgroup, &there[1].cgroup]);
+    // Ten minutes: a third of a core hour, one GB hour of RAM, half a one of the GPU's.
+    let [queued, outside] = shares(&r);
+    assert!(near(queued, [1.0 / 3.0, 1.0, 0.5]), "{queued:?}");
+    assert!(near(outside, [1.0 / 3.0, 1.0, 1.0 / 6.0]), "{outside:?}");
+    let v = r.q.share(7).unwrap();
+    assert_eq!(v["counting"], true);
+    assert_eq!(v["who"].as_array().unwrap().len(), 1, "who used nothing outside isn't named: {v}");
+    assert_eq!((&v["who"][0]["session"], &v["who"][0]["label"]), (&json!("b"), &json!("claude (b)")));
+    let days = v["days"].as_array().unwrap();
+    assert_eq!((days.len(), &days[0]["outside"]), (1, &v["last_24h"]["outside"]));
+}
+
+#[test]
+fn an_agent_itself_is_no_work() {
+    let r = Rig::new();
+    let there = [placed(&r, "a")];
+    let (own, root) = (there[0].cgroup.clone(), there[0].root);
+    r.host.0.lock().held.insert(own.clone(), 2 * GB);
+    r.host.0.lock().holds.insert(root, 2 * GB);
+    count(&r, &there);
+    for s in 1..=60u64 {
+        let mut m = r.host.0.lock();
+        m.uses.insert(root, ProcUse { started_s: 0, cpu_us: s * 10_000_000 });
+        m.cpu_us.insert(own.clone(), s * 10_000_000);
+        drop(m);
+        r.pass(10_000);
+        count(&r, &there);
+    }
+    assert_eq!(shares(&r), [[0.0; 3]; 2]);
+
+    // Four workers that share 3 GB hold them once, whatever each is said to.
+    for _ in 0..4 {
+        started_there(&r, &own, 3);
+    }
+    r.host.0.lock().held.insert(own.clone(), 5 * GB);
+    time(&r, &there, 600, &[]);
+    let [_, outside] = shares(&r);
+    assert!(near(outside, [0.0, 5.0 / 6.0, 0.0]), "{outside:?}");
+}
+
+#[test]
+fn nothing_is_counted_while_only_the_queue_can_be_measured() {
+    let r = Rig::new();
+    let (_, cgroup, _) = r.running(&session("a"), ask(8));
+    r.host.0.lock().held.insert(cgroup.clone(), 6 * GB);
+    // A session there is, but in no cgroup of its own.
+    for _ in 0..60 {
+        r.pass(10_000);
+        r.q.count_outside(1, &[], |_| None, |_| None);
+    }
+    assert_eq!(shares(&r), [[0.0; 3]; 2]);
+    assert_eq!(r.q.share(7).unwrap()["counting"], false);
+
+    // From when it can be. And a time without looks isn't made up.
+    let there = [placed(&r, "a")];
+    count(&r, &there);
+    time(&r, &there, 60, &[]);
+    r.pass(30 * MIN);
+    count(&r, &there);
+    let [queued, _] = shares(&r);
+    assert!(near(queued, [0.0, 0.1, 0.0]), "{queued:?}");
+}
+
+#[test]
+fn a_container_counts_to_the_session_that_started_it() {
+    let r = Rig::new();
+    let there = [placed(&r, "a")];
+    let (_, cgroup, _) = r.running(&session("a"), ask(24));
+    docker_run(&r, &cgroup, "docker run --rm --name jobs wine game", "jobs", 6);
+    docker_run(&r, &there[0].cgroup, "docker run --rm --name stray wine game", "stray", 12);
+    let (by, _) = docker_run(&r, "/elsewhere", "docker run -d --name left wine game", "left", 3);
+    let (gone, _) = docker_run(&r, "/elsewhere", "docker run -d --name server db", "server", 40);
+    let (nobody, _) = docker_run(&r, "/elsewhere", "docker run -d --name nobody db", "nobody", 40);
+    // Of a session of another daemon.
+    docker_run(&r, "/s/asm-session-other.scope", "docker run --name others wine game", "others", 40);
+    for pid in [by, gone, nobody] {
+        r.gone(pid);
+    }
+    {
+        let mut m = r.host.0.lock();
+        for c in &mut m.containers {
+            match c.name.as_str() {
+                "left" => c.folders = vec!["b".into()],
+                "server" => (c.folders, c.created_ms) = (vec!["b".into()], clock() - 13 * 60 * MIN),
+                _ => {}
+            }
+        }
+    }
+    count(&r, &there);
+    time(&r, &there, 600, &["/docker/stray"]);
+    let [queued, outside] = shares(&r);
+    assert!(near(queued, [0.0, 1.0, 0.0]), "{queued:?}");
+    assert!(near(outside, [1.0 / 3.0, 2.5, 0.0]), "{outside:?}");
+    let who = r.q.share(7).unwrap()["who"].clone();
+    assert_eq!((&who[0]["session"], &who[1]["session"]), (&json!("a"), &json!("b")));
+    let asked = r.host.0.lock().docker_asked;
+    time(&r, &there, 60, &[]);
+    assert_eq!(r.host.0.lock().docker_asked, asked, "only of new ones");
+
+    // One that comes and goes between two counts but for a moment counts from
+    // when it was made.
+    let before = shares(&r)[1][0];
+    r.pass(5_000);
+    docker_run(&r, &there[0].cgroup, "docker run --rm --name short wine game", "short", 1);
+    time(&r, &there, 30, &["/docker/short"]);
+    let short = shares(&r)[1][0] - before;
+    assert!((short - 60.0 / 3600.0).abs() < 0.004, "{short}");
+}
+
+#[test]
+fn a_service_counts_to_its_job_and_past_the_queue_to_nobody() {
+    let r = Rig::with_comfy(12);
+    let a = session("a");
+    let comfy = |r: &Rig, seconds: i64| {
+        for s in 1..=seconds {
+            *r.host.0.lock().cpu_us.entry("/comfy".into()).or_default() += 2_000_000;
+            r.look(1000);
+            if s % 10 == 0 {
+                count(r, &[]);
+            }
+        }
+    };
+    // It stands ready: nobody's.
+    count(&r, &[]);
+    comfy(&r, 60);
+    assert_eq!(shares(&r), [[0.0; 3]; 2]);
+
+    let id = ("past".to_string(), "someone".to_string());
+    r.comfy(|c| c.running.push(id));
+    comfy(&r, 600);
+    r.comfy(|c| c.running.clear());
+    r.look(1000);
+    let [queued, outside] = shares(&r);
+    assert_eq!(queued, [0.0; 3]);
+    assert!((outside[1] - 1.9).abs() < 0.12, "{outside:?}");
+    let who = r.q.share(7).unwrap()["who"][0].clone();
+    assert_eq!((&who["session"], &who["service"]), (&Value::Null, &json!("comfyui")));
+
+    let (n, cgroup, pid) = r.running(&a, render(1));
+    let j = Runs { n, cgroup, pid };
+    r.sends(&a, &j);
+    comfy(&r, 600);
+    let [queued, _] = shares(&r);
+    assert!((queued[0] - 1.0 / 3.0).abs() < 0.03 && (queued[1] - 2.0).abs() < 0.1, "{queued:?}");
+}
+
+#[test]
+fn a_service_is_looked_at_for_the_count_when_no_job_needs_it() {
+    let r = Rig::with_comfy(12);
+    let there = [placed(&r, "a")];
+    let idle = |r: &Rig, seconds: i64| {
+        for s in 1..=seconds {
+            CLOCK.with(|c| c.set(c.get() + 1000));
+            r.q.look_at_services(false);
+            r.q.tick();
+            if s % 10 == 0 {
+                count(r, &there);
+            }
+        }
+    };
+    count(&r, &there);
+    idle(&r, 60);
+    r.comfy(|c| c.running.push(("past".into(), "someone".into())));
+    idle(&r, 600);
+    let used = shares(&r)[1][1];
+    // All but the first half minute, in which it isn't known yet.
+    assert!((used - 1.9).abs() < 0.12, "{used}");
+    // And it is seen to be over, not taken for going on.
+    r.comfy(|c| c.running.clear());
+    idle(&r, 600);
+    assert!(shares(&r)[1][1] - used < 0.1);
+}
+
+#[test]
+fn the_shares_outlive_the_daemon_and_are_kept_by_day() {
+    let mut r = Rig::new();
+    let there = [placed(&r, "a")];
+    let own = there[0].cgroup.clone();
+    started_there(&r, &own, 6);
+    r.host.0.lock().held.insert(own, 6 * GB);
+    count(&r, &there);
+    time(&r, &there, 600, &[]);
+    r.restart();
+    count(&r, &there);
+    CLOCK.with(|c| c.set(c.get() + 48 * 60 * MIN));
+    count(&r, &there);
+    time(&r, &there, 300, &[]);
+    let v = r.q.share(7).unwrap();
+    let days: Vec<f64> = v["days"].as_array().unwrap().iter().map(|d| d["outside"]["ram"].as_f64().unwrap()).collect();
+    assert!(days.len() == 2 && (days[0] - 1.0).abs() < 0.12 && (days[1] - 0.5).abs() < 0.02, "{days:?}");
+    assert_eq!(shares(&r)[1][1], days[1], "the first day is over");
+    assert_eq!(r.q.share(1).unwrap()["days"].as_array().unwrap().len(), 1);
+
+    CLOCK.with(|c| c.set(c.get() + 91 * 24 * 60 * MIN));
+    count(&r, &there);
+    time(&r, &there, 120, &[]);
+    assert_eq!(r.q.share(90).unwrap()["days"].as_array().unwrap().len(), 1, "what is older than 90 days is forgotten");
 }

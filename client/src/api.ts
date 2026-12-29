@@ -859,6 +859,24 @@ export interface HostJobs {
   ended: HostJob[];
 }
 
+/** Core hours, and GB hours of memory. */
+export interface JobUse {
+  cpu: number;
+  ram: number;
+  vram: number;
+}
+
+/** What sessions used through the queue and outside it. */
+export interface JobShare {
+  /** What goes on outside can be measured now. */
+  counting: boolean;
+  last_24h: { queued: JobUse; outside: JobUse };
+  /** Of the host's calendar, oldest first. */
+  days: { day: string; queued: JobUse; outside: JobUse }[];
+  /** In the last 24 hours, those that used most outside first. */
+  who: { session: string | null; service: string | null; label: string; queued: JobUse; outside: JobUse }[];
+}
+
 const jobPost = (t: Target, path: string, body: object = {}) =>
   req<unknown>(t, `/api/jobs/${path}`, { method: "POST", body: JSON.stringify(body) });
 
@@ -876,6 +894,7 @@ export const api = {
       services_error: r.services_error ?? null,
       host: { ...r.host, gpus: r.host.gpus.map((g) => ({ ...g, owed: g.owed ?? 0 })) },
     })),
+  jobsShare: (t: Target) => req<JobShare>(t, "/api/jobs/share?days=7"),
   moveJob: (t: Target, num: number, place: number) => jobPost(t, `${num}/move`, { place }),
   holdJob: (t: Target, num: number, held: boolean) => jobPost(t, `${num}/${held ? "hold" : "release"}`),
   setJobPriority: (t: Target, num: number, priority: number) =>

@@ -10,6 +10,7 @@ use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use super::job::{Job, Request};
+use super::queue::share::{Entry, Used};
 
 /// 2: jobs can be frozen. A daemon that doesn't know would leave them so.
 const VERSION: i64 = 2;
@@ -59,6 +60,16 @@ impl Journal {
                 session TEXT NOT NULL,
                 text    TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS shares (
+                hour   INTEGER NOT NULL,
+                who    TEXT NOT NULL,
+                queued INTEGER NOT NULL,
+                label  TEXT NOT NULL,
+                cpu    REAL NOT NULL,
+                ram    REAL NOT NULL,
+                vram   REAL NOT NULL,
+                PRIMARY KEY (hour, who, queued)
+             ) WITHOUT ROWID;
              PRAGMA user_version = {VERSION};"
         ))?;
         Ok(Journal { conn })
@@ -168,6 +179,62 @@ impl Journal {
             None => self.conn.execute("DELETE FROM notes WHERE name = ?1", [name])?,
         };
         Ok(())
+    }
+
+    /// Add to what was used in each hour, and forget the hours before `keep`.
+    pub fn add_shares(&self, rows: &[(i64, Entry)], keep: i64) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        for (hour, e) in rows {
+            tx.execute(
+                "INSERT INTO shares (hour, who, queued, label, cpu, ram, vram) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT (hour, who, queued) DO UPDATE SET label = excluded.label,
+                   cpu = cpu + excluded.cpu, ram = ram + excluded.ram, vram = vram + excluded.vram",
+                params![hour, e.who, e.queued, e.label, e.used.cpu, e.used.ram, e.used.vram],
+            )?;
+        }
+        tx.execute("DELETE FROM shares WHERE hour < ?1", [keep])?;
+        Ok(tx.commit()?)
+    }
+
+    /// What each used from this hour on, oldest first.
+    pub fn shares(&self, from: i64) -> Result<Vec<Entry>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT who, label, queued, cpu, ram, vram FROM shares WHERE hour >= ?1 ORDER BY hour",
+        )?;
+        let rows = stmt.query_map([from], |r| {
+            Ok(Entry {
+                who: r.get(0)?,
+                label: r.get(1)?,
+                queued: r.get(2)?,
+                used: Used { cpu: r.get(3)?, ram: r.get(4)?, vram: r.get(5)? },
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The last `n` days of this host's calendar on which something was counted,
+    /// oldest first: through the queue, and outside it.
+    pub fn shares_by_day(&self, n: u32) -> Result<Vec<(String, Used, Used)>> {
+        let sum = |what: &str, queued: u8| format!("total(CASE queued WHEN {queued} THEN {what} END)");
+        let sums: Vec<String> =
+            [1, 0].iter().flat_map(|&q| ["cpu", "ram", "vram"].map(|what| sum(what, q))).collect();
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT date(hour * 3600, 'unixepoch', 'localtime') AS day, {} FROM shares
+             GROUP BY day ORDER BY day DESC LIMIT ?1",
+            sums.join(", ")
+        ))?;
+        let rows = stmt.query_map([n], |r| {
+            let used = |at: usize| -> rusqlite::Result<Used> {
+                Ok(Used { cpu: r.get(at)?, ram: r.get(at + 1)?, vram: r.get(at + 2)? })
+            };
+            Ok((r.get(0)?, used(1)?, used(4)?))
+        })?;
+        let mut days: Vec<_> = rows.collect::<rusqlite::Result<_>>()?;
+        days.reverse();
+        Ok(days)
     }
 
     /// `node`: the daemon that runs the session.

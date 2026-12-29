@@ -246,6 +246,12 @@ async function main() {
   check("the button is marked when a job needs the user", await waitFor("document.querySelector('.jobs-btn').classList.contains('needs')", 12000));
   check("…and the view says why", await waitFor("/Nobody said whether job \\d+ forgotten is still needed/.test(J.text())"));
   await shot("3-needs-you");
+  // The other tab doesn't hide that something waits for the user.
+  const TABS = "document.querySelector('.jobs-tabs')";
+  await click(TABS, "Metrics");
+  check("the Queue tab is marked while another is open", await waitFor(`${TABS}.firstChild.innerText.includes("Needs you") && !document.querySelector('.jobs-needs')`), await evalJs(`${TABS}.innerText`));
+  await click(TABS, /^Queue/);
+  check("…and not while it is open itself", await waitFor(`!!document.querySelector('.jobs-needs') && ${TABS}.firstChild.innerText === "Queue"`));
   await click("document.querySelector('.jobs-needs')", "Keep");
   check("…and asks right there for how long", await waitFor("!!document.querySelector('.jobs-needs .jobs-fields')"));
   await evalJs("document.querySelector('.jobs-needs .jobs-fields input').focus(), 1");

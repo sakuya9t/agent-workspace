@@ -42,7 +42,7 @@ const ABSENT_MS: i64 = 10_000;
 const MOVES: u32 = 5;
 /// What an agent starts within this many seconds is part of it: its real program
 /// under a wrapper, and its tools' servers. The rest is work.
-const AGENT_STARTS: u64 = 30;
+pub(super) const AGENT_STARTS: u64 = 30;
 /// The `oom_score_adj` of what is killed first: at a limit it counts like half
 /// that limit on top of the size of the process.
 pub const KILL_FIRST: &str = "500";
@@ -247,6 +247,12 @@ impl Sessions {
                 }
             }
         }
+    }
+
+    /// The sessions that are in a scope of their own.
+    pub fn placed(&self) -> Vec<super::Placed> {
+        let one = |(id, p): (&String, &Placed)| super::Placed { session: id.clone(), root: p.root, cgroup: p.cgroup.clone() };
+        self.placed.iter().map(one).collect()
     }
 
     pub fn any(&self) -> bool {

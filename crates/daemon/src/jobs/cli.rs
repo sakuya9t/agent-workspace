@@ -40,6 +40,7 @@ job when what it needs is free, so jobs don't get each other killed.
   history [--name N]   what past runs asked for and took, and what to ask for
   fit --ram <peak> …   whether such a job would start now
   who <pid>            whose a process is
+  share [--days N]     how much of what sessions use goes through the queue
   service [name]       the shared services jobs can use, and what they do now
   service restart <name>
                        restart one, once nobody uses it, or start one that is down
@@ -169,6 +170,7 @@ pub fn run(args: Vec<String>) -> i32 {
         "cancel" | "stop" => cancel(&client, &rest),
         "fit" => fit(&client, &rest),
         "who" => who(&client, &rest),
+        "share" => share(&client, &rest),
         "service" | "services" if rest.first().is_some_and(|w| w == "restart") => {
             return report(restart(&client, &rest[1..]))
         }
@@ -1339,6 +1341,63 @@ fn fit(client: &Client, args: &[String]) -> Outcome {
     })
 }
 
+fn share(client: &Client, args: &[String]) -> Outcome {
+    let f = Flags::parse(args, &["days"], &[])?;
+    let days = match f.get("days") {
+        Some(d) => d.parse::<u32>().ok().filter(|d| (1..=90).contains(d)).ok_or_else(|| Failure::usage("--days takes 1 to 90"))?,
+        None => 7,
+    };
+    Ok(share_text(&client.get(&format!("/share?days={days}"))?))
+}
+
+fn share_text(v: &Value) -> String {
+    const WHAT: [(&str, &str, &str); 3] = [("cpu", "CPU", "h"), ("ram", "RAM", "GB h"), ("vram", "GPU memory", "GB h")];
+    let n = |v: &Value, key: &str| v[key].as_f64().unwrap_or(0.0);
+    let part = |v: &Value, key: &str| {
+        let (queued, all) = (n(&v["queued"], key), n(&v["queued"], key) + n(&v["outside"], key));
+        (all >= 0.05).then(|| (queued / all * 100.0, all))
+    };
+    let row = |name: &str, v: &Value| {
+        let cells = WHAT.map(|(key, _, unit)| match part(v, key) {
+            Some((share, all)) => format!("{share:.0}% of {all:.1} {unit}"),
+            None => "-".into(),
+        });
+        format!("  {name:<12}{:<20}{:<20}{}\n", cells[0], cells[1], cells[2])
+    };
+    let mut out = String::from("How much of what sessions use goes through the queue. The agents themselves don't count.\n\n");
+    let none = Vec::new();
+    let days = v["days"].as_array().unwrap_or(&none);
+    if v["counting"] != true {
+        out += "Not counted now: it takes sessions with a limit of their own (docs/setup.md), and a minute after a start.\n\n";
+    }
+    if days.is_empty() {
+        return out + "Nothing was counted yet.";
+    }
+    out += &format!("  {:<12}{:<20}{:<20}{}\n", "", WHAT[0].1, WHAT[1].1, WHAT[2].1);
+    out += &row("last 24 h", &v["last_24h"]);
+    for d in days.iter().rev() {
+        out += &row(d["day"].as_str().unwrap_or(""), d);
+    }
+    let who = v["who"].as_array().unwrap_or(&none);
+    if !who.is_empty() {
+        out += "\nMost outside the queue in the last 24 h:\n";
+    }
+    for w in who {
+        let used: Vec<String> = WHAT
+            .iter()
+            .filter(|(key, _, _)| n(&w["outside"], key) >= 0.05)
+            .map(|(key, what, unit)| {
+                let through = part(w, key).map_or(0.0, |(share, _)| share);
+                format!("{:.1} {unit} of {what} ({through:.0}% of its {what} is queued)", n(&w["outside"], key))
+            })
+            .collect();
+        if !used.is_empty() {
+            out += &format!("  {}: {}\n", w["label"].as_str().unwrap_or(""), used.join(", "));
+        }
+    }
+    out
+}
+
 fn who(client: &Client, args: &[String]) -> Outcome {
     let (pid, _) = number(args, &[]).map_err(|_| Failure::usage("name a process: job who <pid>"))?;
     let v = client.get(&format!("/who?pid={pid}"))?;
@@ -1396,6 +1455,28 @@ mod tests {
         // The daemon reads exactly this.
         let parsed: super::super::Request = serde_json::from_value(r).unwrap();
         assert_eq!(parsed.cpus, 8);
+    }
+
+    #[test]
+    fn the_share_is_told_by_day_and_by_who_goes_past_the_queue() {
+        let use_of = |cpu: f64, ram: f64, vram: f64| json!({ "cpu": cpu, "ram": ram, "vram": vram });
+        let day = json!({ "day": "2026-12-28", "queued": use_of(56.0, 90.0, 12.0), "outside": use_of(18.7, 10.0, 0.0) });
+        let v = json!({
+            "counting": true,
+            "last_24h": { "queued": use_of(56.0, 90.0, 0.0), "outside": use_of(18.7, 10.0, 0.0) },
+            "days": [day],
+            "who": [
+                { "label": "claude (b)", "queued": use_of(1.0, 0.0, 0.0), "outside": use_of(3.0, 0.04, 0.0) },
+                { "label": "claude (c)", "queued": use_of(0.0, 0.0, 0.0), "outside": use_of(0.01, 0.0, 0.0) },
+            ],
+        });
+        let text = share_text(&v);
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        assert_eq!(lines[3], "last 24 h   75% of 74.7 h       90% of 100.0 GB h   -");
+        assert_eq!(lines[4], "2026-12-28  75% of 74.7 h       90% of 100.0 GB h   100% of 12.0 GB h");
+        assert_eq!(lines[7..], ["claude (b): 3.0 h of CPU (25% of its CPU is queued)"]);
+        let none = share_text(&json!({ "counting": false, "last_24h": {}, "days": [], "who": [] }));
+        assert!(none.contains("Not counted now") && none.contains("Nothing was counted yet"));
     }
 
     #[test]

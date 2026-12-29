@@ -109,6 +109,18 @@ impl SessionManager {
         }
     }
 
+    /// Have the queue count what sessions use past it. Blocking.
+    pub(super) fn count_outside(&self, jobs: &JobQueue) {
+        let placed = self.limits.lock().sessions.placed();
+        let live = self.live.lock().len();
+        let label = |id: &str| {
+            let s = self.db.get_session(id).ok()??;
+            Some(crate::forum::Author::session(&s.id, &s.agent_plugin_id).label)
+        };
+        let by_folders = |folders: &[String]| Some(self.session_by_folders(folders).ok()??.id);
+        jobs.count_outside(live, &placed, label, by_folders);
+    }
+
     fn place_sessions(
         &self,
         now: i64,

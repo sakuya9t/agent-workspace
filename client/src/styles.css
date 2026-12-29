@@ -4742,12 +4742,47 @@ body.col-resizing iframe {
   flex-direction: column;
   width: min(760px, calc(100vw - 40px));
   max-height: min(86vh, 900px);
+  /* Not centred: its tabs would move with the height of what they show. */
+  align-self: start;
+  margin-top: 7vh;
 }
 .jobs-modal .modal-title {
   display: flex;
   justify-content: space-between;
   align-items: center;
   gap: 8px;
+}
+.jobs-tabs {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+.jobs-tabs button {
+  margin-bottom: -1px;
+  padding: 6px 10px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: none;
+  color: var(--dim);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.jobs-tabs button:hover,
+.jobs-tabs button.on {
+  color: var(--text);
+}
+.jobs-tabs button.on {
+  border-bottom-color: var(--accent);
+}
+.jobs-tabs button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.jobs-tab-needs {
+  margin-left: 6px;
+  color: #e0af68;
 }
 .jobs-body {
   display: flex;
@@ -4888,6 +4923,34 @@ body.col-resizing iframe {
 .jobs-job.drop-after::after {
   bottom: -6px;
 }
+.jobs-share-now b {
+  margin-left: 4px;
+}
+.jobs-share-table {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+}
+.jobs-share-table th {
+  font-weight: normal;
+  text-align: left;
+}
+.jobs-share-table thead th {
+  color: var(--dim);
+}
+.jobs-share-table th,
+.jobs-share-table td {
+  padding: 5px 12px 5px 0;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+.jobs-share-table tbody tr {
+  border-top: 1px solid var(--border);
+}
+.jobs-share-table .jobs-uses-bar {
+  display: block;
+  margin-top: 3px;
+}
 .jobs-head {
   display: flex;
   align-items: baseline;
@@ -5006,6 +5069,8 @@ body.col-resizing iframe {
 }
 @media (max-width: 599px), (max-height: 599px) and (pointer: coarse) {
   .jobs-modal {
+    align-self: auto;
+    margin-top: 0;
     width: 100vw;
     max-height: none;
     height: 92dvh;
@@ -5022,5 +5087,8 @@ body.col-resizing iframe {
   }
   .jobs-head {
     flex-wrap: wrap;
+  }
+  .jobs-share-of {
+    display: block;
   }
 }
