@@ -1733,10 +1733,10 @@ until it restarts.
 
 ### The share of the queue
 
-How much of what sessions use goes through the queue, over time. It says whether
-the queue holds anyone to anything, and whether a change to the rules did.
+How much of what agents' sessions use goes through the queue, over time. It says
+whether the queue holds anyone to anything, and whether a change to the rules did.
 
-    share = used by jobs / (used by jobs + used by sessions outside the queue)
+    share = used by their jobs / (used by their jobs + used by them outside the queue)
 
 One share each for CPU (core hours), RAM and GPU memory (GB hours). What was
 really used counts, not what was reserved, so a generous `--ram` doesn't raise
@@ -1746,7 +1746,7 @@ it.
 | --- | --- |
 | Through the queue | What each job uses, with its containers. A job in a service counts the service's total while it has it |
 | Outside | What a session's processes use that aren't its agent; the containers it started past the queue; a service that works for somebody without a job |
-| Neither | The agents themselves: what started within 30 s of the session. A service or a container that only stands ready; a container is taken for one once it is 12 hours old. The desktop and the system |
+| Neither | Shell sessions and custom commands, with their jobs, and jobs of the user: only agents are told to use the queue. The agents themselves: what started within 30 s of the session. A service or a container that only stands ready; a container is taken for one once it is 12 hours old. The desktop and the system |
 
 - **RAM outside** is the lesser of what the session's cgroup holds and what its
   processes without the agent's hold. Processes that share memory each count it,
@@ -1763,6 +1763,10 @@ it.
 - **An agent's helpers count as work** when they start later than 30 s after it,
   like an MCP server that is started on first use. They hold little beside real
   work.
+- **Shells are written down all the same** and left out when the figures are read
+  (`journal::of_agents`), so days counted before they were left out are right too.
+  A service that worked for somebody without a job stays in: it can't be told
+  whether that was an agent.
 
 `asm-daemon job share [--days N]`, `GET /api/jobs/share?days=N` and the Metrics
 tab of the Jobs view show the last 24 hours, each day, and which sessions used
@@ -2456,7 +2460,7 @@ containers.
 - **The first half minute** of such work isn't counted.
 
 Tests: `scripts/job-share-test.mjs`, which runs the same work in a job and beside
-it and expects half each.
+it and expects half each, and in a shell too, which must change nothing.
 
 ## Open decisions
 

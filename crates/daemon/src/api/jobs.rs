@@ -480,7 +480,7 @@ struct Days {
     days: Option<u32>,
 }
 
-/// How much of what sessions use goes through the queue.
+/// How much of what agents' sessions use goes through the queue.
 async fn share(State(state): State<AppState>, Query(q): Query<Days>) -> Result<Json<Value>, AppError> {
     let jobs = state.jobs.clone();
     Ok(Json(off(move || jobs.share(q.days.unwrap_or(7))).await?))

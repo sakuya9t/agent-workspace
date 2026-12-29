@@ -23,7 +23,7 @@ const through = (b: Both, what: What) =>
   all(b, what) < LEAST ? null : Math.round((b.queued[what] / all(b, what)) * 100);
 
 /**
- * How much of what sessions use goes through the queue, and who goes past it
+ * How much of what agents' sessions use goes through the queue, and who goes past it
  * most (docs/job-queue.md → The share of the queue).
  */
 export function JobShare(p: {

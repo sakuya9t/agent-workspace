@@ -1,10 +1,11 @@
-//! How much of what sessions use goes through the queue (docs/job-queue.md →
-//! The share of the queue).
+//! How much of what agents' sessions use goes through the queue
+//! (docs/job-queue.md → The share of the queue).
 //!
 //! Two sums over time, for CPU, RAM and GPU memory: what jobs used, and what
 //! sessions used without the queue. Both are what was really used, not what was
 //! reserved. What nobody chose to run isn't in either: the agents themselves,
-//! and a shared service or a container that only stands ready.
+//! and a shared service or a container that only stands ready. Shells and the
+//! user are summed up too, but not shown (`journal::of_agents`).
 //!
 //! What jobs use is added at every look of the queue, and the rest every
 //! [`COUNT_EVERY_MS`]. While the rest can't be measured nothing is added, or

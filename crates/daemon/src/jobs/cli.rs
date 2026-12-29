@@ -40,7 +40,7 @@ job when what it needs is free, so jobs don't get each other killed.
   history [--name N]   what past runs asked for and took, and what to ask for
   fit --ram <peak> …   whether such a job would start now
   who <pid>            whose a process is
-  share [--days N]     how much of what sessions use goes through the queue
+  share [--days N]     how much of what agents use goes through the queue
   service [name]       the shared services jobs can use, and what they do now
   service restart <name>
                        restart one, once nobody uses it, or start one that is down
@@ -1364,7 +1364,7 @@ fn share_text(v: &Value) -> String {
         });
         format!("  {name:<12}{:<20}{:<20}{}\n", cells[0], cells[1], cells[2])
     };
-    let mut out = String::from("How much of what sessions use goes through the queue. The agents themselves don't count.\n\n");
+    let mut out = String::from("How much of the work of agents' sessions goes through the queue. Shells and the agents' own programs don't count.\n\n");
     let none = Vec::new();
     let days = v["days"].as_array().unwrap_or(&none);
     if v["counting"] != true {

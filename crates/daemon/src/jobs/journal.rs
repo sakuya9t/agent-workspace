@@ -11,6 +11,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use super::job::{Job, Request};
 use super::queue::share::{Entry, Used};
+use crate::copilot::AGENTS;
 
 /// 2: jobs can be frozen. A daemon that doesn't know would leave them so.
 const VERSION: i64 = 2;
@@ -25,6 +26,15 @@ pub struct Letter {
     pub id: i64,
     pub session: String,
     pub text: String,
+}
+
+/// Which rows of `shares` are of agents: only they are told to use the queue. A
+/// shell, a custom command and the user are written down too and left out here,
+/// so days that were counted before this was so are right as well. A service that
+/// was used past the queue stays in: nobody can tell by whom.
+fn of_agents() -> String {
+    let agents: Vec<String> = AGENTS.iter().map(|a| format!("label LIKE '{a} (%'")).collect();
+    format!("who LIKE 'service:%' OR {}", agents.join(" OR "))
 }
 
 impl Journal {
@@ -199,11 +209,12 @@ impl Journal {
         Ok(tx.commit()?)
     }
 
-    /// What each used from this hour on, oldest first.
+    /// What each agent used from this hour on, oldest first.
     pub fn shares(&self, from: i64) -> Result<Vec<Entry>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT who, label, queued, cpu, ram, vram FROM shares WHERE hour >= ?1 ORDER BY hour",
-        )?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT who, label, queued, cpu, ram, vram FROM shares WHERE hour >= ?1 AND ({}) ORDER BY hour",
+            of_agents()
+        ))?;
         let rows = stmt.query_map([from], |r| {
             Ok(Entry {
                 who: r.get(0)?,
@@ -215,16 +226,17 @@ impl Journal {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// The last `n` days of this host's calendar on which something was counted,
-    /// oldest first: through the queue, and outside it.
+    /// The last `n` days of this host's calendar on which something of an agent's
+    /// was counted, oldest first: through the queue, and outside it.
     pub fn shares_by_day(&self, n: u32) -> Result<Vec<(String, Used, Used)>> {
         let sum = |what: &str, queued: u8| format!("total(CASE queued WHEN {queued} THEN {what} END)");
         let sums: Vec<String> =
             [1, 0].iter().flat_map(|&q| ["cpu", "ram", "vram"].map(|what| sum(what, q))).collect();
         let mut stmt = self.conn.prepare(&format!(
             "SELECT date(hour * 3600, 'unixepoch', 'localtime') AS day, {} FROM shares
-             GROUP BY day ORDER BY day DESC LIMIT ?1",
-            sums.join(", ")
+             WHERE {} GROUP BY day ORDER BY day DESC LIMIT ?1",
+            sums.join(", "),
+            of_agents()
         ))?;
         let rows = stmt.query_map([n], |r| {
             let used = |at: usize| -> rusqlite::Result<Used> {

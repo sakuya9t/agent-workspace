@@ -1,21 +1,22 @@
-// End-to-end proof that the daemon counts how much of what sessions use goes
-// through the job queue (docs/job-queue.md → The share of the queue): a job and
-// the same work beside it make half each, the agent itself doesn't count, and
-// the count is on the page, on the command line and there after a restart.
+// End-to-end proof that the daemon counts how much of what agents' sessions use
+// goes through the job queue (docs/job-queue.md → The share of the queue): a job
+// and the same work beside it make half each. The agent itself doesn't count, nor
+// does the same again in a shell session or in a job of the user. The count is on
+// the page, on the command line and there after a restart.
 //
 //   cargo build && (cd client && npm run build)
 //   node scripts/job-share-test.mjs [folder for screenshots]
 //
 // Needs Linux with a running user systemd manager that is protected as in
-// docs/setup.md; it is skipped elsewhere. Two processes hold 400 MB and one CPU
+// docs/setup.md; it is skipped elsewhere. Six processes hold 400 MB and one CPU
 // each for some 40 s. Two minutes: what a session starts in its first 30 s counts
 // as a part of its agent, and the use outside the queue is measured every 30 s.
 
 import fs from "node:fs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
-import { createSandbox, checker, sleep } from "./lib/testenv.mjs";
-import { jobsView, needSystemd, queueOf, until } from "./lib/jobs.mjs";
+import { createSandbox, checker, DAEMON_BIN, sleep } from "./lib/testenv.mjs";
+import { jobsView, needSystemd, queueOf, standInAgents, until } from "./lib/jobs.mjs";
 
 needSystemd();
 const manager = spawnSync("systemctl", ["show", `user@${process.getuid()}.service`, "-p", "OOMScoreAdjust", "--value"], { encoding: "utf8" });
@@ -28,6 +29,7 @@ const { check, report } = checker();
 const shots = process.argv[2];
 const sb = await createSandbox("asm-share");
 const q = queueOf(sb);
+const { env, tell, agentFile } = standInAgents(sb.tmp);
 
 // Holds memory and keeps one CPU busy, for so many seconds.
 const BUSY = join(sb.tmp, "busy.py");
@@ -48,27 +50,47 @@ const daemon = (name) =>
     ASM_JOBS_DIR: q.dir,
     ASM_JOBS_RESERVE_RAM: "512M",
     ASM_JOBS_UNQUEUED_RAM: "0",
+    ...env,
   });
 const share = () => sb.api("/api/jobs/share?days=7");
 const part = (b, what) => b.queued[what] / (b.queued[what] + b.outside[what]);
+/** Run SQL on the queue's journal; a query prints its rows as JSON. */
+const sql = (text) =>
+  spawnSync("python3", ["-c", "import json,sqlite3,sys; c=sqlite3.connect(sys.argv[1],timeout=10)\nif sys.argv[2].startswith('SELECT'): print(json.dumps(c.execute(sys.argv[2]).fetchall()))\nelse: c.executescript(sys.argv[2])", join(q.dir, "jobs.sqlite3"), text], { encoding: "utf8" });
+
+/** Type a line into session `id`, as the user would from its terminal. */
+async function typeInto(id, text) {
+  const ws = new WebSocket(`ws://${sb.base}/api/sessions/${id}/stream`);
+  await new Promise((r, j) => ((ws.onopen = r), (ws.onerror = j)));
+  await sleep(300);
+  ws.send(JSON.stringify({ t: "i", d: `${text}\r` }));
+  await sleep(300);
+  ws.close();
+}
 
 async function main() {
-  await sb.startAsmux();
+  await sb.startAsmux(env); // agents get their environment from it
   await daemon("d1");
-  const go = join(sb.tmp, "go");
-  // Its first process is busy all the time, and so is what it starts at once.
-  const agent = `python3 ${BUSY} 300 & while [ ! -e ${go} ]; do sleep .2; done; python3 ${BUSY} 38; sleep 600`;
   const started = Date.now();
-  const { session } = await sb.api("/api/sessions", {
-    method: "POST",
-    body: JSON.stringify({ agent_plugin_id: "custom_command", cwd: sb.cwd, command: "/bin/bash", args: ["-c", agent], approve_custom: true }),
-  });
+  const start = async (agent) =>
+    (await sb.api("/api/sessions", { method: "POST", body: JSON.stringify({ agent_plugin_id: agent, cwd: sb.cwd }) })).session;
+  const [session, shell] = [await start("claude"), await start("shell")];
+  check("(the agent runs)", await until(() => agentFile(session, "note")));
+  // The agent is busy itself all the time: what it starts at once is part of it.
+  tell(session, `python3 ${BUSY} 300`);
   const ready = await until(async () => (await share()).counting, 45000);
   check("it counts once the session has a cgroup of its own", ready);
   await sleep(Math.max(0, started + 32000 - Date.now()));
-  const job = q.run(["--ram", "600M", "--name", "same"], ["python3", BUSY, "38"]);
-  fs.writeFileSync(go, "");
-  await job.done;
+  // The same work in a job and beside it, by the agent and in the shell, and in
+  // a job of the user.
+  const work = `python3 ${BUSY} 38`;
+  const asJob = (name) => `'${DAEMON_BIN}' job run --ram 600M --name ${name} -- ${work}`;
+  tell(session, asJob("agents"), work);
+  await typeInto(shell.id, `${asJob("shells")} >/dev/null 2>&1 & ${work}`);
+  const users = q.run(["--ram", "600M", "--name", "users"], ["python3", BUSY, "38"]);
+  const all = await until(async () => (await Promise.all(["agents", "shells", "users"].map((n) => q.named(n)))).every((j) => j?.state === "running"));
+  check("(three jobs run)", all, JSON.stringify((await q.jobs()).map((j) => [j.name, j.owner, j.state])));
+  await users.done;
   await sleep(36000);
   const v = await share();
   const [cpu, ram] = [part(v.last_24h, "cpu"), part(v.last_24h, "ram")];
@@ -78,7 +100,8 @@ async function main() {
   const should = 38 / 3600;
   check("…and as much as it was, without the agent, that was busy itself all along", [v.last_24h.queued.cpu, v.last_24h.outside.cpu].every((n) => Math.abs(n / should - 1) < 0.2), `${should} core hours each`);
   check("the session is named", v.who.length === 1 && v.who[0].session === session.id, JSON.stringify(v.who));
-  check("…and the user, who only ran a job, isn't", !v.who.some((w) => w.label === "user"));
+  const kinds = JSON.parse(sql("SELECT DISTINCT substr(label, 1, 5), queued FROM shares WHERE label NOT LIKE 'claude%' ORDER BY 1, 2").stdout);
+  check("…and neither the shell nor the user, whose work was measured too", JSON.stringify(kinds) === '[["shell",0],["shell",1],["user",1]]', JSON.stringify(kinds));
   check("there is a sum for the day", v.days.length === 1 && v.days[0].queued.cpu === v.last_24h.queued.cpu, JSON.stringify(v.days));
 
   sb.stop("d1");
@@ -88,19 +111,19 @@ async function main() {
   check("a restart of the daemon loses none of it", kept.last_24h.queued.cpu === v.last_24h.queued.cpu && kept.last_24h.outside.ram >= v.last_24h.outside.ram, JSON.stringify(kept.last_24h));
 
   // More than there was time to run: a week of it, for what people see.
-  const db = join(q.dir, "jobs.sqlite3");
   const hour = Math.floor(Date.now() / 3.6e6);
   const rows = [...Array(7)].flatMap((_, d) => [
     [hour - d * 24, "x", 1, "claude (x)", 40 + d, 90, 12 + d],
-    [hour - d * 24, session.id, 0, `custom_command (${session.id.slice(0, 8)})`, 10 + 6 * d, 12, d],
+    [hour - d * 24, session.id, 0, `claude (${session.id.slice(0, 8)})`, 10 + 6 * d, 12, d],
+    [hour - d * 24, "y", 0, "shell (y)", 500, 500, 500],
   ]);
-  const sql = rows.map((r) => `INSERT OR REPLACE INTO shares VALUES (${r.map((x) => (typeof x === "string" ? `'${x}'` : x)).join(",")});`).join("");
-  const wrote = spawnSync("python3", ["-c", "import sqlite3,sys; c=sqlite3.connect(sys.argv[1],timeout=10); c.executescript(sys.argv[2])", db, sql], { encoding: "utf8" });
+  const week = rows.map((r) => `INSERT OR REPLACE INTO shares VALUES (${r.map((x) => (typeof x === "string" ? `'${x}'` : x)).join(",")});`).join("");
+  const wrote = sql(week);
   check("(the week is written)", wrote.status === 0, wrote.stderr);
   const told = await q.job(["share"]).done;
   console.log(told.out);
   check("`job share` tells it by day", /last 24 h\s+80% of 50\.\d h\s+88% of 102\.\d GB h\s+100% of 12\.0 GB h/.test(told.out) && (told.out.match(/^  20\d\d-/gm) ?? []).length === 7, told.out);
-  check("…and who goes past the queue", told.out.includes(`custom_command (${session.id.slice(0, 8)}): 10.0 h of CPU`), told.out);
+  check("…and who goes past the queue", told.out.includes(`claude (${session.id.slice(0, 8)}): 10.0 h of CPU`) && !told.out.includes("shell ("), told.out);
 
   const chrome = await sb.startChrome();
   const page = await chrome.openPage(`${sb.http}/`);

@@ -2670,7 +2670,13 @@ fn started_there(r: &Rig, cgroup: &str, gb: u64) -> u32 {
 }
 
 fn count(r: &Rig, there: &[Placed]) {
-    r.q.count_outside(there.len(), there, |id| (id != "other").then(|| format!("claude ({id})")), |f| f.first().cloned());
+    let label = |id: &str| match id {
+        "other" => None,
+        "sh" => Some("shell (sh)".to_string()),
+        "own" => Some("custom_command (own)".to_string()),
+        _ => Some(format!("claude ({id})")),
+    };
+    r.q.count_outside(there.len(), there, label, |f| f.first().cloned());
 }
 
 /// Time passes, in looks a second apart, with 2 CPUs busy in each of `busy`.
@@ -2722,6 +2728,43 @@ fn what_jobs_use_is_set_against_what_sessions_use_without_them() {
     assert_eq!((&v["who"][0]["session"], &v["who"][0]["label"]), (&json!("b"), &json!("claude (b)")));
     let days = v["days"].as_array().unwrap();
     assert_eq!((days.len(), &days[0]["outside"]), (1, &v["last_24h"]["outside"]));
+}
+
+#[test]
+fn only_what_agents_use_is_in_the_share() {
+    let r = Rig::new();
+    let there = [placed(&r, "a"), placed(&r, "sh"), placed(&r, "own")];
+    count(&r, &there);
+    // Each holds 6 GB outside, and so does a job of each and one of the user.
+    let shell = Caller { label: "shell (sh)".into(), ..session("sh") };
+    let jobs = [session("a"), shell, user()].map(|who| r.running(&who, ask(8)).1);
+    for p in &there {
+        started_there(&r, &p.cgroup, 6);
+    }
+    r.host.0.lock().held.extend(there.iter().map(|p| p.cgroup.clone()).chain(jobs.clone()).map(|c| (c, 6 * GB)));
+    time(&r, &there, 600, &[&jobs[0], &jobs[1], &jobs[2], &there[0].cgroup, &there[1].cgroup, &there[2].cgroup]);
+    // Ten minutes of one job and one session.
+    let [queued, outside] = shares(&r);
+    assert!(near(queued, [1.0 / 3.0, 1.0, 0.0]), "{queued:?}");
+    assert!(near(outside, [1.0 / 3.0, 1.0, 0.0]), "{outside:?}");
+    let v = r.q.share(7).unwrap();
+    let day = &v["days"][0];
+    assert_eq!((&day["queued"], &day["outside"]), (&v["last_24h"]["queued"], &v["last_24h"]["outside"]));
+    let who: Vec<_> = v["who"].as_array().unwrap().iter().map(|w| &w["label"]).collect();
+    assert_eq!(who, ["claude (a)"]);
+}
+
+#[test]
+fn a_day_with_nothing_but_shells_is_none() {
+    let r = Rig::new();
+    let there = [placed(&r, "sh")];
+    started_there(&r, &there[0].cgroup, 6);
+    r.host.0.lock().held.insert(there[0].cgroup.clone(), 6 * GB);
+    count(&r, &there);
+    time(&r, &there, 600, &[]);
+    let v = r.q.share(7).unwrap();
+    assert_eq!((&v["counting"], &v["days"], &v["who"]), (&json!(true), &json!([]), &json!([])));
+    assert_eq!(shares(&r), [[0.0; 3]; 2]);
 }
 
 #[test]

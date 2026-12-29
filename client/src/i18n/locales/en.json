@@ -906,7 +906,7 @@
     "tab": { "queue": "Queue", "metrics": "Metrics" },
     "share": {
       "title": "Through the queue, last 24 hours",
-      "hint": "How much of what sessions used went through the queue. The agents themselves don't count, nor does a service that only stands ready.",
+      "hint": "How much of the work of agent sessions went through the queue. Shell sessions don't count, nor do the agents' own programs or a service that only stands ready.",
       "byDay": "By day",
       "what": { "cpu": "CPU", "ram": "RAM", "vram": "GPU memory" },
       "amount": { "cpu": "{{n}} h", "ram": "{{n}} GB h", "vram": "{{n}} GB h" },
