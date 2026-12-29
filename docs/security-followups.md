@@ -219,6 +219,12 @@ fix through the daemon's own listener again.
   click opens it in a new tab with `noopener,noreferrer`. The press is never
   reported to the TUI. xterm's `confirm()` before opening is gone: the tooltip
   shows the destination first, and the link opens in its own tab.
+- **OSC 8 file links (2026-12-29):** a `file://` target on this host is a link
+  too (agy draws its file links that way). It goes the way of a printed path,
+  not of a web link: the daemon confirms it names a regular file before anything
+  is underlined, the tooltip shows the file's real name, and a click previews or
+  downloads it through the routes in section 2. The browser never navigates to
+  it. Every other scheme (`javascript:`, `file://otherhost/…`) is still no link.
 - **Guidance:** enforce dangerous-sequence policy at capture/replay too, and
   add the hostile-escape fuzz tests called for in the plan.
 

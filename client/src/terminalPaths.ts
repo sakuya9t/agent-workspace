@@ -61,6 +61,9 @@ export interface PathCandidate {
   end: CellPos;
   /** Spellings to ask the daemon about, best first. */
   paths: string[];
+  /** The program named this file as the text's target (an OSC 8 hyperlink), so
+   *  it wins over any path the text itself spells. */
+  declared?: boolean;
 }
 
 /** Longest path worth asking about; the daemon refuses longer ones anyway. */
@@ -215,9 +218,10 @@ function spellings(text: string): string[] {
   const path = fromFileUrl(text);
   if (path === null) return [];
   const out = [path];
-  // `src/main.rs:42` / `src/main.rs:42:7` — a location, not part of the name.
-  // Kept second so a file whose name really ends in `:42` still wins.
-  const located = path.match(/^(.+?)(?::\d+){1,2}$/);
+  // `src/main.rs:42` / `src/main.rs:42:7` / `src/main.rs#L42-L50` — a location,
+  // not part of the name. Kept second so a file whose name really ends in `:42`
+  // still wins.
+  const located = path.match(/^(.+?)(?:(?::\d+){1,2}|#L\d+(?:-L?\d+)?)$/);
   if (located) out.push(located[1]);
   return out.filter(looksLikePath);
 }
@@ -485,13 +489,39 @@ function spacedCandidates(lines: LineTokens[], cols: number): PathCandidate[] {
   return [...out, ...pieces.sort(bySeams).map((p) => p.candidate)];
 }
 
+/**
+ * The local files that row `row`'s OSC 8 hyperlinks point to; `hrefs` holds each
+ * cell's target, if it has one. agy draws every Markdown link to a file this
+ * way. In a table it cuts the text to the column's width, so the path on screen
+ * is in pieces between other cells, and only the target has it whole:
+ *
+ *     │ work/gemini-tripo-turnarounds/05_ou │
+ *     │ ter_sleeve_left_turnaround.jpg      │
+ *
+ * Each row's piece is a link of its own, as a web link's is.
+ */
+export function findFileHyperlinks(hrefs: (string | undefined)[], row: number): PathCandidate[] {
+  const out: PathCandidate[] = [];
+  for (let x = 0; x < hrefs.length; ) {
+    const href = hrefs[x];
+    const start = x;
+    while (x < hrefs.length && hrefs[x] === href) x++;
+    if (!href || !/^file:/i.test(href)) continue;
+    const paths = spellings(href);
+    if (paths.length === 0) continue;
+    out.push({ start: { x: start, row }, end: { x: x - 1, row }, paths, declared: true });
+  }
+  return out;
+}
+
 /** Position of a cell in reading order, for comparing spans. */
 const linear = (p: CellPos, cols: number) => p.row * cols + p.x;
 
 /**
  * Keep the candidates that name files, one link per stretch of text: where two
  * overlap (a joined spelling and its pieces), the longer wins, because the
- * daemon has just confirmed the rows really do belong together. `resolve`
+ * daemon has just confirmed the rows really do belong together. A declared
+ * target comes before any of them. `resolve`
  * returns what the daemon said about one spelling, or null for "no file".
  */
 export function pickLinks<T>(
@@ -510,7 +540,11 @@ export function pickLinks<T>(
     }
   }
   const len = (c: PathCandidate) => linear(c.end, cols) - linear(c.start, cols);
-  hits.sort((a, b) => len(b.candidate) - len(a.candidate));
+  const declared = (c: PathCandidate) => Number(!!c.declared);
+  hits.sort(
+    (a, b) =>
+      declared(b.candidate) - declared(a.candidate) || len(b.candidate) - len(a.candidate),
+  );
   const kept: typeof hits = [];
   for (const h of hits) {
     const s = linear(h.candidate.start, cols);

@@ -1,6 +1,7 @@
 import type { IBufferCell, IBufferRange, IDisposable, ILink, Terminal } from "@xterm/xterm";
 import { MAX_STAT_PATHS, type HostFile } from "./api";
 import {
+  findFileHyperlinks,
   findPathCandidates,
   findUnderlinedRuns,
   normalizeLabel,
@@ -20,6 +21,11 @@ import {
  * rows around the hovered line, ask the daemon which candidates are real files,
  * and own the click. The web links are xterm's own (its OSC 8 provider); only
  * their click is taken over, through `linkHandler`.
+ *
+ * A file can be an OSC 8 hyperlink too: agy draws every Markdown link to one as
+ * a `file://` hyperlink. xterm's provider only takes http and https, and stays
+ * that way (nothing else may become a link unchecked). The target is read from
+ * the cells here instead, and is asked about and opened like a printed path.
  *
  * The click is handled here rather than through xterm's `ILink.activate`, for
  * two reasons. xterm activates only when the *same link object* is current at
@@ -157,24 +163,48 @@ export function attachTerminalLinks(
   };
 
   const reusable: { cell?: IBufferCell } = {};
-  /** Row `y`'s characters, and which cells are underlined. */
-  const rowCells = (y: number): { chars: RowCells; under: boolean[] } | null => {
+  /** The target of the OSC 8 hyperlink `cell` is part of. xterm's API has no
+   *  way to ask (5.5.0), so this reads what its own provider reads. */
+  const hrefOf = (cell: IBufferCell): string | undefined => {
+    const c = cell as IBufferCell & {
+      hasExtendedAttrs?: () => number;
+      extended?: { urlId?: number };
+    };
+    // Without them `extended` is left over from the cell read before.
+    if (!c.hasExtendedAttrs?.() || !c.extended?.urlId) return undefined;
+    const links = (
+      term as unknown as {
+        _core?: { _oscLinkService?: { getLinkData?: (id: number) => { uri: string } | undefined } };
+      }
+    )._core?._oscLinkService;
+    return links?.getLinkData?.(c.extended.urlId)?.uri;
+  };
+
+  /** Row `y`'s characters, the hyperlink target of each cell that has one, and
+   *  which cells are underlined with none: those may be a link's label. */
+  const rowCells = (
+    y: number,
+  ): { chars: RowCells; hrefs: (string | undefined)[]; under: boolean[] } | null => {
     const line = term.buffer.active.getLine(y);
     if (!line) return null;
     const chars: RowCells = [];
+    const hrefs: (string | undefined)[] = [];
     const under: boolean[] = [];
     for (let x = 0; x < term.cols; x++) {
       const cell = line.getCell(x, reusable.cell);
       if (!cell) {
         chars.push(" ");
+        hrefs.push(undefined);
         under.push(false);
         continue;
       }
       reusable.cell = cell;
       chars.push(cell.getWidth() === 0 ? "" : cell.getChars() || " ");
-      under.push(cell.isUnderline() !== 0);
+      const href = hrefOf(cell);
+      hrefs.push(href);
+      under.push(cell.isUnderline() !== 0 && !href);
     }
-    return { chars, under };
+    return { chars, hrefs, under };
   };
 
   /**
@@ -227,25 +257,28 @@ export function attachTerminalLinks(
     const rows: RowCells[] = [];
     const underlined: boolean[][] = [];
     const wrapped: boolean[] = [];
+    let declared: PathCandidate[] = [];
     for (let r = top; r <= bottom; r++) {
       const cells = rowCells(r);
       if (!cells) break;
       rows.push(cells.chars);
       underlined.push(cells.under);
+      if (r === y) declared = findFileHyperlinks(cells.hrefs, r - top);
       // The window's first row starts a line even if it continues one above.
       wrapped.push(r > top && !!buf.getLine(r)?.isWrapped);
     }
     const here = y - top;
     const covers = (c: { start: { row: number }; end: { row: number } }) =>
       c.start.row <= here && here <= c.end.row;
-    const printed = findPathCandidates(rows, wrapped, cols).filter(covers);
+    // Declared first: a stat request holds only so many paths.
+    const found = [...declared, ...findPathCandidates(rows, wrapped, cols).filter(covers)];
     const runs = findUnderlinedRuns(rows, underlined).filter(covers);
-    if (printed.length === 0 && runs.length === 0) {
+    if (found.length === 0 && runs.length === 0) {
       callback(undefined);
       return;
     }
     if (runs.length === 0) {
-      withCandidates(printed);
+      withCandidates(found);
       return;
     }
     const wanted = runs.map((r) => normalizeLabel(r.text));
@@ -257,7 +290,7 @@ export function attachTerminalLinks(
         const target = known.get(wanted[i]);
         if (target) labelled.push({ start: r.start, end: r.end, paths: [target] });
       });
-      withCandidates([...labelled, ...printed]);
+      withCandidates([...labelled, ...found]);
     });
 
     function withCandidates(candidates: PathCandidate[]) {

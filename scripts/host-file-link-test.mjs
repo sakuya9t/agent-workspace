@@ -25,7 +25,8 @@
 // (round 1e) an HTML page: it must find the files around it, and must not reach
 // the daemon's API, this client, or the local network. And (round 1f) a video,
 // which must play and seek, and one that no browser can play. And (round 1g) the
-// same for a sound.
+// same for a sound. And (round 1h) a table drawn the way agy draws one (session
+// 3dc154c5): each path is an OSC 8 `file://` hyperlink, cut to its column's width.
 //
 //   cargo build -p asm-daemon && (cd client && npm run build)
 //   node scripts/host-file-link-test.mjs     # sandboxed: daemon + chrome
@@ -582,6 +583,65 @@ async function main() {
     await click(p);
     check("sound: one that can't be played says so", await waitFor("/can't play this file/.test(document.querySelector('.audio-modal')?.textContent)"));
     await escapePreview(page);
+  }
+
+  // ── round 1h: file hyperlinks in a table ───────────────────────────────────
+  // No piece of a path on screen names a file; only the hyperlink's target does.
+  fs.mkdirSync(join(sb.cwd, "work", "turn arounds"), { recursive: true });
+  const sleevePath = join(sb.cwd, "work", "turn arounds", "05_outer_sleeve_left.png");
+  fs.writeFileSync(sleevePath, TINY_PNG);
+  const notesPath = join(sb.cwd, "work", "notes.txt");
+  fs.writeFileSync(notesPath, "declared\n");
+  fs.writeFileSync(join(sb.cwd, "work", "decoy.txt"), "printed\n");
+  // (No spaces in the labels hovered below: xterm draws an underlined one as a
+  // non-breaking space, which `cellOf` would not find.)
+  // agy's escapes: blue underlined text, the same id on every row of a link.
+  const osc8 = (id, uri, text) => `\x1b[34;4m\x1b]8;id=${id};${uri}\x07${text}\x1b[m\x1b]8;;\x07`;
+  const sleeveUri = `file://${encodeURI(sleevePath)}`;
+  const jsUri = "javascript:document.title='ran'";
+  fs.writeFileSync(
+    join(sb.cwd, "table.txt"),
+    [
+      `  Part    │ Views                │ Note`,
+      `  ────────┼──────────────────────┼──────`,
+      `  Sleeve  │ ${osc8("jk1", sleeveUri, "work/turn arounds/05")} │ left`,
+      `          │ ${osc8("jk1", sleeveUri, "_outer_sleeve_left.p")} │ only`,
+      `          │ ${osc8("jk1", sleeveUri, "ng")}                   │`,
+      `  Lines   │ ${osc8("jk2", `file://${notesPath}#L1-L3`, "work/decoy.txt")}       │`,
+      `  Gone    │ ${osc8("jk3", `file://${join(sb.cwd, "work", "gone.png")}`, "no-such-picture")}      │`,
+      `  Script  │ ${osc8("jk4", jsUri, "run-me")}               │`,
+      `TABLE-DONE`,
+    ].join("\n") + "\n",
+  );
+  await type("clear; cat table.txt");
+  check("round-1h output rendered", await waitFor(`document.querySelector('.terminal-host .xterm-rows')?.textContent.includes('TABLE-DONE')`));
+  for (const [where, piece] of [["first", "arounds/05"], ["second", "_outer_sleeve_left.p"], ["last", "ng   "]]) {
+    const { p, state } = await hover(piece, 1);
+    check(`table: the ${where} row of a cut path links the file`, state?.pointer && /^Preview 05_outer_sleeve_left\.png/.test(state.title ?? ""), JSON.stringify(state));
+    if (p) await click(p);
+    check(`table: a click on its ${where} row opens it`, await waitFor("document.querySelector('.image-modal img')?.naturalWidth === 1"));
+    await escapePreview(page);
+  }
+  {
+    const { p, state } = await hover("work/decoy.txt", 3);
+    check("table: the hyperlink's target wins over the text's path", /notes\.txt/.test(state?.title ?? ""), JSON.stringify(state));
+    const since = events.length;
+    if (p) await click(p);
+    const dl = await nextDownload(since);
+    check("table: a target with line numbers downloads its file", dl?.name === "notes.txt" && dl.bytes.toString() === "declared\n", dl?.name);
+  }
+  {
+    const { state } = await hover("no-such-picture", 2);
+    check("table: a hyperlink to a missing file is not a link", state && !state.pointer && !state.title, JSON.stringify(state));
+  }
+  {
+    const { state } = await hover("Sleeve", 2);
+    check("table: the other cells are not links", state && !state.pointer && !state.title, JSON.stringify(state));
+  }
+  {
+    const { p, state } = await hover("run-me", 2);
+    if (p) await click(p);
+    check("table: a script hyperlink is not a link", state && !state.pointer && !state.title && (await evalJs("document.title !== 'ran'")), JSON.stringify(state));
   }
 
   // ── round 2: Claude-style hard wrap under mouse reporting ──────────────────

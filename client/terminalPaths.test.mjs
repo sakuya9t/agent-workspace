@@ -1,5 +1,11 @@
 import assert from "node:assert/strict";
-import { findPathCandidates, findUnderlinedRuns, looksLikePath, pickLinks } from "./src/terminalPaths.ts";
+import {
+  findFileHyperlinks,
+  findPathCandidates,
+  findUnderlinedRuns,
+  looksLikePath,
+  pickLinks,
+} from "./src/terminalPaths.ts";
 
 let failures = 0;
 function check(name, fn) {
@@ -414,6 +420,66 @@ check("plain text and runs split by more than a space are not joined", () => {
   const cols = 40;
   const runs = runsOf([styledRow([["see "], ["a.png", true], ["  "], ["b.png", true], [" and c.png"]], cols)]);
   assert.deepEqual(runs.map((r) => r.text), ["a.png", "b.png"]);
+});
+
+// ── files a TUI links with OSC 8 (agy, session 3dc154c5) ─────────────────────
+
+/** A row's cells and their hyperlink targets, from `[text, href?]` parts. */
+function linkedRow(parts, cols) {
+  const hrefs = parts.flatMap(([text, href]) => Array.from(text, () => href));
+  while (hrefs.length < cols) hrefs.push(undefined);
+  return { cells: row(parts.map(([t]) => t).join(""), cols), hrefs };
+}
+
+const SLEEVE = "/w/work/gemini-tripo-turnarounds/05_outer_sleeve_left_turnaround.jpg";
+const sleeveRows = [
+  linkedRow([["  Sleeve │ "], ["work/gemini-tripo-turnarounds/05_ou", `file://${SLEEVE}`], [" │ left"]], 60),
+  linkedRow([["         │ "], ["ter_sleeve_left_turnaround.jpg", `file://${SLEEVE}`], ["      │ only"]], 60),
+];
+
+check("a path cut up in a table cell is linked by its hyperlink, on each row", () => {
+  const printed = findPathCandidates(sleeveRows.map((r) => r.cells), [false, false], 60);
+  assert.equal(pickLinks(printed, 60, files(SLEEVE)).length, 0, "the text alone names no file");
+  const links = sleeveRows.flatMap((r, i) => pickLinks(findFileHyperlinks(r.hrefs, i), 60, files(SLEEVE)));
+  assert.deepEqual(
+    links.map((l) => [l.path, l.candidate.start, l.candidate.end]),
+    [
+      [SLEEVE, { x: 11, row: 0 }, { x: 45, row: 0 }],
+      [SLEEVE, { x: 11, row: 1 }, { x: 40, row: 1 }],
+    ],
+  );
+});
+
+check("two hyperlinks side by side stay two links", () => {
+  const { hrefs } = linkedRow([["a", "file:///w/a.png"], ["b", "file:///w/b.png"]], 10);
+  assert.deepEqual(
+    findFileHyperlinks(hrefs, 0).map((c) => [c.paths[0], c.start.x, c.end.x]),
+    [["/w/a.png", 0, 0], ["/w/b.png", 1, 1]],
+  );
+});
+
+check("a hyperlink's escapes and line numbers are read off its target", () => {
+  const paths = (href) => findFileHyperlinks(linkedRow([["x", href]], 4).hrefs, 0).map((c) => c.paths);
+  assert.deepEqual(paths("file:///w/my%20report%231.md"), [["/w/my report#1.md"]]);
+  assert.deepEqual(paths("file:///w/app.py#L12"), [["/w/app.py#L12", "/w/app.py"]]);
+  assert.deepEqual(paths("file:///w/app.py#L12-L20"), [["/w/app.py#L12-L20", "/w/app.py"]]);
+  assert.deepEqual(paths("file:///w/app.py#L12-20"), [["/w/app.py#L12-20", "/w/app.py"]]);
+});
+
+check("only files on this host are taken from hyperlinks", () => {
+  for (const href of ["https://x.com/a.png", "javascript:alert(1)", "file://otherhost/x/a.png", "mailto:a@b.c"]) {
+    assert.deepEqual(findFileHyperlinks(linkedRow([["a.png", href]], 10).hrefs, 0), [], href);
+  }
+});
+
+check("a hyperlink's target wins over a longer path its text is part of", () => {
+  const { cells, hrefs } = linkedRow([["see docs/"], ["a.md", "file:///w/other/a.md"]], 30);
+  const printed = findPathCandidates([cells], [false], 30);
+  const links = pickLinks([...printed, ...findFileHyperlinks(hrefs, 0)], 30, files("docs/a.md", "/w/other/a.md"));
+  assert.deepEqual(links.map((l) => l.path), ["/w/other/a.md"]);
+  // …but a target that names nothing takes nothing away.
+  const dead = pickLinks([...printed, ...findFileHyperlinks(hrefs, 0)], 30, files("docs/a.md"));
+  assert.deepEqual(dead.map((l) => l.path), ["docs/a.md"]);
 });
 
 if (failures) {
