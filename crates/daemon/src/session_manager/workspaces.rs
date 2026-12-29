@@ -621,11 +621,15 @@ impl SessionManager {
                 report.skipped_dirty.push(wt.path.clone());
                 continue;
             }
-            if workspace::remove_worktree(root, path, force).is_ok() {
-                report.removed_worktrees.push(wt.path.clone());
-                delete_orphan_branch(root, branch, force, &mut report);
-            } else {
-                report.skipped_dirty.push(wt.path.clone());
+            match workspace::remove_worktree(root, path, force) {
+                Ok(()) => {
+                    report.removed_worktrees.push(wt.path.clone());
+                    delete_orphan_branch(root, branch, force, &mut report);
+                }
+                Err(e) => {
+                    tracing::warn!(path = %wt.path, "removing orphaned worktree failed: {e:#}");
+                    report.skipped_dirty.push(wt.path.clone());
+                }
             }
         }
 

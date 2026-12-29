@@ -219,20 +219,198 @@ pub fn worktree_is_dirty(instance_path: &Path) -> bool {
 }
 
 /// Remove a managed worktree. Refuses a dirty worktree unless `force`.
+///
+/// `git worktree remove` stops at the first entry it cannot delete, but drops
+/// the worktree's registration all the same. What is left is a folder that git
+/// answers every later attempt about with "is not a working tree". So when git
+/// has let go of a worktree and its folder is still there, the rest is deleted
+/// here, and an error names what could not be. A folder that is already gone
+/// counts as removed, so the user can delete it by hand and try again.
 pub fn remove_worktree(root: &Path, instance_path: &Path, force: bool) -> Result<()> {
-    if !force && worktree_is_dirty(instance_path) {
-        bail!("worktree has uncommitted changes; pass force to remove it");
-    }
     let path_str = instance_path
         .to_str()
         .ok_or_else(|| anyhow!("non-UTF8 worktree path"))?;
+    if !is_registered_worktree(root, instance_path)? {
+        if instance_path.symlink_metadata().is_err() {
+            return Ok(());
+        }
+        if !is_leftover_worktree(root, instance_path) {
+            bail!(
+                "worktree remove failed: git does not list {path_str} as a worktree of {}, and \
+                 nothing in it shows that it was one. Delete the folder yourself if you no \
+                 longer need it, then try again",
+                root.display()
+            );
+        }
+        if !force {
+            bail!(
+                "git no longer lists {path_str} as a worktree, so its changes cannot be checked; \
+                 pass force to remove it"
+            );
+        }
+        return delete_leftover_worktree(instance_path, None);
+    }
+
+    if !force && worktree_is_dirty(instance_path) {
+        bail!("worktree has uncommitted changes; pass force to remove it");
+    }
     let mut args = vec!["worktree", "remove"];
     if force {
         args.push("--force");
     }
     args.push(path_str);
-    git(root, &args).map_err(|e| anyhow!("worktree remove failed: {e}"))?;
+    let marker = std::fs::read(instance_path.join(".git")).ok();
+    if let Err(e) = git(root, &args) {
+        // Still registered: git refused before it deleted anything.
+        if is_registered_worktree(root, instance_path).unwrap_or(true) {
+            bail!("worktree remove failed: {e}");
+        }
+        return delete_leftover_worktree(instance_path, marker.as_deref());
+    }
     Ok(())
+}
+
+/// Whether git lists `path` among the worktrees of `root`.
+fn is_registered_worktree(root: &Path, path: &Path) -> Result<bool> {
+    let real = path.canonicalize().ok();
+    Ok(list_worktrees(root)?.iter().any(|wt| {
+        let listed = Path::new(&wt.path);
+        listed == path || (real.is_some() && listed.canonicalize().ok() == real)
+    }))
+}
+
+/// Whether `path` was a worktree of `root` that git has dropped: its `.git`
+/// file still names a registration in this repository, which no longer exists.
+/// Anything else (a repository of its own, a worktree of another repository, or
+/// one that was only moved) is not ours to delete.
+fn is_leftover_worktree(root: &Path, path: &Path) -> bool {
+    let Ok(pointer) = std::fs::read_to_string(path.join(".git")) else {
+        return false;
+    };
+    let Some(admin_dir) = pointer.trim().strip_prefix("gitdir:") else {
+        return false;
+    };
+    let admin_dir = path.join(admin_dir.trim());
+    if admin_dir.exists() {
+        return false;
+    }
+    let Some(worktrees) = admin_dir.parent() else {
+        return false;
+    };
+    // Git removes `worktrees` itself along with its last entry, so compare the
+    // directory above it.
+    let owner = worktrees.parent().and_then(|dir| dir.canonicalize().ok());
+    let common = git(root, &["rev-parse", "--git-common-dir"])
+        .ok()
+        .and_then(|dir| root.join(dir.trim()).canonicalize().ok());
+    worktrees.ends_with("worktrees") && owner.is_some() && owner == common
+}
+
+/// Delete the folder of a worktree that git no longer has registered.
+///
+/// Its `.git` file tells a later attempt whose folder this is
+/// ([`is_leftover_worktree`]), so it goes last. `git_file` is what it held, to
+/// put it back when git deleted it before it failed.
+fn delete_leftover_worktree(path: &Path, git_file: Option<&[u8]>) -> Result<()> {
+    let mut left = Undeleted::default();
+    let marker = path.join(".git");
+    for entry in dir_entries(path) {
+        if entry != marker {
+            delete_tree(&entry, &mut left);
+        }
+    }
+    if left.count == 0 {
+        delete_tree(path, &mut left);
+    }
+    let Some((first, error)) = left.first else {
+        return Ok(());
+    };
+    if let Some(git_file) = git_file.filter(|_| !marker.exists()) {
+        let _ = std::fs::write(&marker, git_file);
+    }
+    let owner = match foreign_owner(&first) {
+        Some(uid) => format!(", owned by uid {uid}, as files made in a container often are"),
+        None => String::new(),
+    };
+    bail!(
+        "worktree remove failed: git no longer lists {path}, but {count} of the entries in its \
+         folder could not be deleted. The first is {first} ({error}{owner}). Delete the folder \
+         with enough rights (`sudo rm -rf '{path}'`), then try again",
+        path = path.display(),
+        count = left.count,
+        first = first.strip_prefix(path).unwrap_or(&first).display(),
+    )
+}
+
+/// What [`delete_tree`] had to leave behind.
+#[derive(Default)]
+struct Undeleted {
+    count: usize,
+    first: Option<(PathBuf, std::io::Error)>,
+}
+
+/// Delete `path` and everything below it, without following symlinks. Goes on
+/// past an entry that cannot be deleted, and records it in `left`.
+fn delete_tree(path: &Path, left: &mut Undeleted) {
+    let Ok(meta) = path.symlink_metadata() else {
+        return; // already gone
+    };
+    let deleted = if meta.is_dir() {
+        make_dir_deletable(path, &meta);
+        let before = left.count;
+        for entry in dir_entries(path) {
+            delete_tree(&entry, left);
+        }
+        if left.count > before {
+            return; // stays because of what is in it, which is recorded already
+        }
+        // Also deletes an empty directory that could not be read.
+        std::fs::remove_dir(path)
+    } else {
+        std::fs::remove_file(path)
+    };
+    if let Err(e) = deleted {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            left.count += 1;
+            left.first.get_or_insert_with(|| (path.to_path_buf(), e));
+        }
+    }
+}
+
+/// The paths in `dir`; none when it cannot be read.
+fn dir_entries(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+        .unwrap_or_default()
+}
+
+/// Give the owner back the rights that deleting a directory's entries takes
+/// (a read-only module cache, for example). Fails silently on a directory of
+/// another user, which `delete_tree` then reports.
+#[cfg(unix)]
+fn make_dir_deletable(dir: &Path, meta: &std::fs::Metadata) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = meta.permissions().mode();
+    if mode & 0o700 != 0o700 {
+        let _ = std::fs::set_permissions(dir, PermissionsExt::from_mode(mode | 0o700));
+    }
+}
+
+#[cfg(not(unix))]
+fn make_dir_deletable(_dir: &Path, _meta: &std::fs::Metadata) {}
+
+/// The uid that owns `path`, when it is not the one that owns its directory.
+#[cfg(unix)]
+fn foreign_owner(path: &Path) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = path.symlink_metadata().ok()?.uid();
+    let parent = path.parent()?.symlink_metadata().ok()?.uid();
+    (uid != parent).then_some(uid)
+}
+
+#[cfg(not(unix))]
+fn foreign_owner(_path: &Path) -> Option<u32> {
+    None
 }
 
 /// One entry from `git worktree list --porcelain`.
@@ -464,6 +642,79 @@ mod tests {
 
         remove_worktree(&root, &worktree, true).unwrap();
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Leave `worktree` the way a `git worktree remove` that could not delete
+    /// everything does: the folder is there, the registration is not.
+    fn drop_registration(worktree: &Path) {
+        let pointer = fs::read_to_string(worktree.join(".git")).unwrap();
+        let admin_dir = pointer.trim().strip_prefix("gitdir: ").unwrap();
+        fs::remove_dir_all(admin_dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_finishes_what_git_could_not_delete() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, worktree) = test_repo("remove-readonly");
+        let readonly = worktree.join("cache/readonly");
+        fs::create_dir_all(&readonly).unwrap();
+        fs::write(readonly.join("file"), "x").unwrap();
+        fs::set_permissions(&readonly, PermissionsExt::from_mode(0o555)).unwrap();
+        // A link out of the worktree is deleted, not followed.
+        std::os::unix::fs::symlink(&root, worktree.join("link")).unwrap();
+
+        remove_worktree(&root, &worktree, true).unwrap();
+        assert!(!worktree.exists());
+        assert!(root.join("tracked.txt").exists());
+        assert!(!is_registered_worktree(&root, &worktree).unwrap());
+        // Removing what is gone already is not an error.
+        remove_worktree(&root, &worktree, false).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn remove_deletes_the_leftovers_of_an_earlier_attempt_only_with_force() {
+        let (root, worktree) = test_repo("remove-leftover");
+        drop_registration(&worktree);
+        let error = git(&root, &["worktree", "remove", "--force", worktree.to_str().unwrap()])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("is not a working tree"), "{error}");
+
+        let error = remove_worktree(&root, &worktree, false).unwrap_err().to_string();
+        assert!(error.contains("pass force"), "{error}");
+        assert!(worktree.join("tracked.txt").exists());
+
+        remove_worktree(&root, &worktree, true).unwrap();
+        assert!(!worktree.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn remove_leaves_folders_that_were_not_worktrees_of_the_repository() {
+        let (root, worktree) = test_repo("remove-foreign");
+        let (other_root, other_worktree) = test_repo("remove-foreign-other");
+        drop_registration(&other_worktree);
+        let plain = root.join("plain");
+        fs::create_dir_all(&plain).unwrap();
+        fs::write(plain.join("file"), "precious").unwrap();
+        // A worktree that was moved by hand is still registered, elsewhere.
+        let moved = worktree.with_extension("moved");
+        fs::rename(&worktree, &moved).unwrap();
+
+        for path in [&other_root, &other_worktree, &plain, &moved] {
+            let error = remove_worktree(&root, path, true).unwrap_err().to_string();
+            assert!(error.contains("does not list"), "{error}");
+        }
+        assert!(other_root.join("tracked.txt").exists());
+        assert!(other_worktree.join("tracked.txt").exists());
+        assert!(plain.join("file").exists());
+        assert!(moved.join("tracked.txt").exists());
+
+        for path in [root, other_root, other_worktree, moved] {
+            fs::remove_dir_all(path).unwrap();
+        }
     }
 
     #[test]
