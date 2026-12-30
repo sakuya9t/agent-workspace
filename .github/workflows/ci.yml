@@ -75,6 +75,11 @@ jobs:
           CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}
         run: node scripts/codex-file-link-test.mjs
 
+      - name: Test host-file links in a Claude Code session
+        env:
+          CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}
+        run: node scripts/claude-file-link-test.mjs
+
       - name: Test previews in the source control panel
         env:
           CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}

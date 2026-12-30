@@ -499,6 +499,10 @@ function spacedCandidates(lines: LineTokens[], cols: number): PathCandidate[] {
  *     │ ter_sleeve_left_turnaround.jpg      │
  *
  * Each row's piece is a link of its own, as a web link's is.
+ *
+ * Claude Code links a label the same way, but to the target as the reply spells
+ * it: `[the page](notes/page.html)` points to `notes/page.html`. So a target
+ * without a scheme is a path too, taken against the working directory.
  */
 export function findFileHyperlinks(hrefs: (string | undefined)[], row: number): PathCandidate[] {
   const out: PathCandidate[] = [];
@@ -506,12 +510,31 @@ export function findFileHyperlinks(hrefs: (string | undefined)[], row: number): 
     const href = hrefs[x];
     const start = x;
     while (x < hrefs.length && hrefs[x] === href) x++;
-    if (!href || !/^file:/i.test(href)) continue;
-    const paths = spellings(href);
+    if (!href) continue;
+    const paths = /^file:/i.test(href) ? spellings(href) : writtenTarget(href);
     if (paths.length === 0) continue;
     out.push({ start: { x: start, row }, end: { x: x - 1, row }, paths, declared: true });
   }
   return out;
+}
+
+/** What a hyperlink's target may name when it is a path as a Markdown link
+ *  spells one, best first: as it stands, then with its `%20`s decoded and an
+ *  `#anchor` dropped. None for a target with a scheme (`https:`, `mailto:`),
+ *  which `C:\x` and the line number in `app.py:12` are not. */
+function writtenTarget(href: string): string[] {
+  if (/^[a-z][a-z0-9+.-]+:(?!\d+(?::\d+)?$)/i.test(href)) return [];
+  const out = spellings(href);
+  const bare = href.replace(/#.*$/, "");
+  for (const text of [href, bare]) {
+    try {
+      out.push(...spellings(decodeURIComponent(text)));
+    } catch {
+      // A `%` that escapes nothing: only the name as it stands.
+    }
+  }
+  out.push(...spellings(bare));
+  return [...new Set(out)];
 }
 
 /** Position of a cell in reading order, for comparing spans. */

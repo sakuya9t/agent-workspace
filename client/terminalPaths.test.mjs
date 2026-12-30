@@ -466,8 +466,22 @@ check("a hyperlink's escapes and line numbers are read off its target", () => {
   assert.deepEqual(paths("file:///w/app.py#L12-20"), [["/w/app.py#L12-20", "/w/app.py"]]);
 });
 
+// Claude Code 2.1.358 links a Markdown label to the target as the reply wrote it.
+check("a hyperlink to a path as written names that path", () => {
+  const paths = (href) => findFileHyperlinks(linkedRow([["x", href]], 4).hrefs, 0).flatMap((c) => c.paths);
+  assert.deepEqual(paths("notes/page.html"), ["notes/page.html"]);
+  assert.deepEqual(paths("/w/notes/page.html"), ["/w/notes/page.html"]);
+  assert.deepEqual(paths("app.py:12"), ["app.py"]);
+  assert.deepEqual(paths("src/app.py#L12"), ["src/app.py#L12", "src/app.py"]);
+  assert.deepEqual(paths("my%20notes/a.md"), ["my%20notes/a.md", "my notes/a.md"]);
+  assert.deepEqual(paths("README.md#set-up"), ["README.md"]);
+  assert.deepEqual(paths("docs/100%.md"), ["docs/100%.md"]);
+  assert.deepEqual(paths("C:\\w\\a.md"), ["C:\\w\\a.md"]);
+  assert.deepEqual(paths("#set-up"), []);
+});
+
 check("only files on this host are taken from hyperlinks", () => {
-  for (const href of ["https://x.com/a.png", "javascript:alert(1)", "file://otherhost/x/a.png", "mailto:a@b.c"]) {
+  for (const href of ["https://x.com/a.png", "javascript:alert(1)", "file://otherhost/x/a.png", "mailto:a@b.c", "data:text/plain,a.png"]) {
     assert.deepEqual(findFileHyperlinks(linkedRow([["a.png", href]], 10).hrefs, 0), [], href);
   }
 });

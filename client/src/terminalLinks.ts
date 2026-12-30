@@ -6,8 +6,10 @@ import {
   findUnderlinedRuns,
   normalizeLabel,
   pickLinks,
+  type CellPos,
   type PathCandidate,
   type RowCells,
+  type TextRun,
 } from "./terminalPaths";
 
 /**
@@ -23,9 +25,10 @@ import {
  * their click is taken over, through `linkHandler`.
  *
  * A file can be an OSC 8 hyperlink too: agy draws every Markdown link to one as
- * a `file://` hyperlink. xterm's provider only takes http and https, and stays
- * that way (nothing else may become a link unchecked). The target is read from
- * the cells here instead, and is asked about and opened like a printed path.
+ * a `file://` hyperlink, and Claude Code as one to the path as written. xterm's
+ * provider only takes http and https, and stays that way (nothing else may
+ * become a link unchecked). The target is read from the cells here instead, and
+ * is asked about and opened like a printed path.
  *
  * The click is handled here rather than through xterm's `ILink.activate`, for
  * two reasons. xterm activates only when the *same link object* is current at
@@ -37,6 +40,13 @@ import {
  * mouse reporting, which acts on it. So a press on a link is caught in the
  * capture phase and kept from xterm entirely; the release activates if the
  * pointer is still on a link to the same target.
+ *
+ * A press can also come while xterm knows of no link: the TUI has just redrawn
+ * the row (Claude Code underlines a path under the pointer), or the daemon is
+ * still being asked. Passed on, it would open Claude Code's own view of the file
+ * beside the chat, which no setting turns off. So a press reads the row for
+ * itself (`linkAt`), and while a mouse-reporting TUI would get it and the answer
+ * is still out, it is held: then it opens the link, or is played to the TUI.
  *
  * Codex draws a Markdown link to a local file as its underlined label, with no
  * path on screen at all. For those the daemon reads the label → path pairs from
@@ -77,6 +87,8 @@ const MISS_TTL_MS = 4_000;
 /** How soon underlined text that matches no known label asks for the labels
  *  again: the agent may have just written the reply that holds it. */
 const LABELS_RETRY_MS = 5_000;
+/** How long a press waits for the daemon to say whether it is on a link. */
+const HOLD_MS = 1_500;
 
 export function attachTerminalLinks(
   term: Terminal,
@@ -129,11 +141,13 @@ export function attachTerminalLinks(
   let labels = new Map<string, string>();
   let labelsAt = 0;
   let labelsInFlight: Promise<void> | null = null;
-  /** The labels, fetched again first if `wanted` holds one we don't know and
-   *  the last fetch is old enough. */
+  /** Does `wanted` hold a label we don't know, and is the last fetch old enough
+   *  to ask again? */
+  const labelsDue = (wanted: string[]): boolean =>
+    Date.now() - labelsAt > LABELS_RETRY_MS && !wanted.every((w) => labels.has(w));
+  /** The labels, fetched again first if they are due. */
   const labelsFor = (wanted: string[]): Promise<Map<string, string>> => {
-    const stale = Date.now() - labelsAt > LABELS_RETRY_MS;
-    if (!stale || wanted.every((w) => labels.has(w))) return Promise.resolve(labels);
+    if (!labelsDue(wanted)) return Promise.resolve(labels);
     labelsInFlight ??= opts
       .labels()
       .then(
@@ -152,8 +166,8 @@ export function attachTerminalLinks(
   };
 
   let hovered: HoveredLink | null = null;
-  /** The key of the link a press landed on, until the release. */
-  let pressed: string | null = null;
+  /** The link a press landed on, until the release. */
+  let pressed: HoveredLink | null = null;
 
   const setTitle = (text: string | null) => {
     const el = term.element;
@@ -248,10 +262,18 @@ export function attachTerminalLinks(
     },
   });
 
-  function findLinks(bufferLineNumber: number, callback: (links: ILink[] | undefined) => void) {
+  /** What row `y` (0-based) may link: the text around it, not yet asked about. */
+  interface RowText {
+    /** The buffer row that the candidates' row 0 is. */
+    top: number;
+    found: PathCandidate[];
+    /** Underlined text, by the label it may be. */
+    runs: { run: TextRun; label: string }[];
+  }
+
+  const readRow = (y: number): RowText => {
     const buf = term.buffer.active;
     const cols = term.cols;
-    const y = bufferLineNumber - 1; // 0-based buffer row
     const top = Math.max(0, y - WINDOW_ROWS);
     const bottom = Math.min(buf.length - 1, y + WINDOW_ROWS);
     const rows: RowCells[] = [];
@@ -270,73 +292,130 @@ export function attachTerminalLinks(
     const here = y - top;
     const covers = (c: { start: { row: number }; end: { row: number } }) =>
       c.start.row <= here && here <= c.end.row;
-    // Declared first: a stat request holds only so many paths.
-    const found = [...declared, ...findPathCandidates(rows, wrapped, cols).filter(covers)];
-    const runs = findUnderlinedRuns(rows, underlined).filter(covers);
-    if (found.length === 0 && runs.length === 0) {
+    return {
+      top,
+      // Declared first: a stat request holds only so many paths.
+      found: [...declared, ...findPathCandidates(rows, wrapped, cols).filter(covers)],
+      runs: findUnderlinedRuns(rows, underlined)
+        .filter(covers)
+        .map((run) => ({ run, label: normalizeLabel(run.text) })),
+    };
+  };
+
+  /** The row's candidates, with the labels known so far. Those come first, so a
+   *  label wins over a bare file name in it (`app.py`) that happens to name a
+   *  file in the working directory too. */
+  const candidatesIn = (text: RowText): PathCandidate[] => {
+    const labelled: PathCandidate[] = [];
+    for (const { run, label } of text.runs) {
+      const target = labels.get(label);
+      if (target) labelled.push({ start: run.start, end: run.end, paths: [target] });
+    }
+    return [...labelled, ...text.found];
+  };
+
+  const pathsIn = (candidates: PathCandidate[]): string[] =>
+    [...new Set(candidates.flatMap((c) => c.paths))].slice(0, MAX_STAT_PATHS);
+
+  /** Ask the daemon whatever isn't known about the row. */
+  const askAbout = (text: RowText): Promise<void> =>
+    labelsFor(text.runs.map((r) => r.label)).then(() => ask(pathsIn(candidatesIn(text))));
+
+  /** The row's links, going by `answer` for what each path names. */
+  const linksIn = (
+    text: RowText,
+    answer: (path: string) => HostFile | null | undefined,
+  ): { file: HostFile; link: HoveredLink }[] =>
+    pickLinks(candidatesIn(text), term.cols, (p) => answer(p) ?? null).map(
+      ({ candidate: c, file }) => ({
+        file,
+        link: {
+          key: `file:${file.path}`,
+          range: {
+            start: { x: c.start.x + 1, y: text.top + c.start.row + 1 },
+            end: { x: c.end.x + 1, y: text.top + c.end.row + 1 },
+          },
+          open: () => opts.open(file),
+        },
+      }),
+    );
+
+  function findLinks(bufferLineNumber: number, callback: (links: ILink[] | undefined) => void) {
+    const text = readRow(bufferLineNumber - 1);
+    if (text.found.length === 0 && text.runs.length === 0) {
       callback(undefined);
       return;
     }
-    if (runs.length === 0) {
-      withCandidates(found);
-      return;
-    }
-    const wanted = runs.map((r) => normalizeLabel(r.text));
-    void labelsFor(wanted).then((known) => {
-      // First, so a label wins over a bare file name in it (`app.py`) that
-      // happens to name a file in the working directory too.
-      const labelled: PathCandidate[] = [];
-      runs.forEach((r, i) => {
-        const target = known.get(wanted[i]);
-        if (target) labelled.push({ start: r.start, end: r.end, paths: [target] });
-      });
-      withCandidates([...labelled, ...found]);
-    });
+    // Answered at once when all is known: until it is, there is no link.
+    const known =
+      !labelsDue(text.runs.map((r) => r.label)) &&
+      pathsIn(candidatesIn(text)).every((p) => lookup(p) !== undefined);
+    if (known) answer();
+    else void askAbout(text).then(answer);
 
-    function withCandidates(candidates: PathCandidate[]) {
-      if (candidates.length === 0) {
-        callback(undefined);
-        return;
-      }
-      const paths = [...new Set(candidates.flatMap((c) => c.paths))].slice(0, MAX_STAT_PATHS);
-      if (paths.every((p) => lookup(p) !== undefined)) answer(candidates);
-      else void ask(paths).then(() => answer(candidates));
-    }
-
-    function answer(candidates: PathCandidate[]) {
-      const hits = pickLinks(candidates, cols, (p) => lookup(p) ?? null);
-      if (hits.length === 0) {
+    function answer() {
+      const links = linksIn(text, lookup);
+      if (links.length === 0) {
         callback(undefined);
         return;
       }
       callback(
-        hits.map(({ candidate: c, file }) => {
-          const range: IBufferRange = {
-            start: { x: c.start.x + 1, y: top + c.start.row + 1 },
-            end: { x: c.end.x + 1, y: top + c.end.row + 1 },
-          };
-          return {
-            range,
-            text: file.path,
-            decorations: { pointerCursor: true, underline: true },
-            // The click is ours (see the module comment); xterm's own
-            // activation would fire a second download, or none at all.
-            activate: () => {},
-            hover: () => {
-              hovered = { key: `file:${file.path}`, range, open: () => opts.open(file) };
-              setTitle(opts.title(file));
-            },
-            leave: () => {
-              if (hovered?.range === range) {
-                hovered = null;
-                setTitle(null);
-              }
-            },
-          };
-        }),
+        links.map(({ file, link }) => ({
+          range: link.range,
+          text: file.path,
+          decorations: { pointerCursor: true, underline: true },
+          // The click is ours (see the module comment); xterm's own
+          // activation would fire a second download, or none at all.
+          activate: () => {},
+          hover: () => {
+            hovered = link;
+            setTitle(opts.title(file));
+          },
+          leave: () => {
+            if (hovered === link) {
+              hovered = null;
+              setTitle(null);
+            }
+          },
+        })),
       );
     }
   }
+
+  /** A cell as xterm's ranges count them: both from 1. */
+  interface Cell {
+    x: number;
+    y: number;
+  }
+
+  const within = (cell: Cell, range: IBufferRange): boolean => {
+    const at = cell.y * term.cols + cell.x;
+    return (
+      range.start.y * term.cols + range.start.x <= at && at <= range.end.y * term.cols + range.end.x
+    );
+  };
+
+  /**
+   * The file link at `cell`, found without xterm: null when there is none, a
+   * promise when the daemon has to be asked first. A file it has confirmed
+   * before still counts, however long ago: opening it asks again anyway.
+   */
+  const linkAt = (cell: Cell): HoveredLink | null | Promise<HoveredLink | null> => {
+    const text = readRow(cell.y - 1);
+    const pick = (answer: (path: string) => HostFile | null | undefined) =>
+      linksIn(text, answer).find(({ link }) => within(cell, link.range))?.link ?? null;
+    const hit = pick((p) => known.get(p)?.file);
+    if (hit) return hit;
+    const covers = (c: { start: CellPos; end: CellPos }) =>
+      within(cell, {
+        start: { x: c.start.x + 1, y: text.top + c.start.row + 1 },
+        end: { x: c.end.x + 1, y: text.top + c.end.row + 1 },
+      });
+    const open =
+      labelsDue(text.runs.filter((r) => covers(r.run)).map((r) => r.label)) ||
+      pathsIn(candidatesIn(text).filter(covers)).some((p) => lookup(p) === undefined);
+    return open ? askAbout(text).then(() => pick(lookup)) : null;
+  };
 
   // OSC 8 links: xterm finds them and reports hover and leave; the click is
   // ours, as above. Left at xterm's default, a click that did get through
@@ -355,40 +434,107 @@ export function attachTerminalLinks(
     },
   };
 
-  /** Is the pointer of `e` on a cell inside `range`? */
-  const inside = (e: MouseEvent, range: IBufferRange): boolean => {
-    const screen = term.element?.querySelector(".xterm-screen");
-    const r = screen?.getBoundingClientRect();
-    if (!r || r.width <= 0 || r.height <= 0) return false;
-    const col = Math.floor(((e.clientX - r.left) / r.width) * term.cols) + 1;
+  /** The cell the pointer of `e` is on. */
+  const cellAt = (e: MouseEvent): Cell | null => {
+    const r = term.element?.querySelector(".xterm-screen")?.getBoundingClientRect();
+    if (!r || r.width <= 0 || r.height <= 0) return null;
+    const x = Math.floor(((e.clientX - r.left) / r.width) * term.cols) + 1;
     const row = Math.floor(((e.clientY - r.top) / r.height) * term.rows);
-    if (col < 1 || col > term.cols || row < 0 || row >= term.rows) return false;
-    const y = term.buffer.active.viewportY + row + 1;
-    const at = y * term.cols + col;
-    return (
-      range.start.y * term.cols + range.start.x <= at && at <= range.end.y * term.cols + range.end.x
-    );
+    if (x < 1 || x > term.cols || row < 0 || row >= term.rows) return null;
+    return { x, y: term.buffer.active.viewportY + row + 1 };
+  };
+
+  /** A press kept from the TUI until the daemon says whether it is on a link. */
+  interface HeldPress {
+    down: MouseEvent;
+    cell: Cell;
+    /** The release, if it came first. */
+    up: MouseEvent | null;
+    timer: number;
+  }
+  let held: HeldPress | null = null;
+  /** True while a held event is being played to xterm, past the handlers here. */
+  let replaying = false;
+
+  const replay = (e: MouseEvent) => {
+    replaying = true;
+    try {
+      // Not `e.target`: the row it was in may have been redrawn since.
+      term.element?.querySelector(".xterm-screen")?.dispatchEvent(new MouseEvent(e.type, e));
+    } finally {
+      replaying = false;
+    }
+  };
+
+  /** End the wait of `press`: on `link`, or, with none, as the TUI's own. */
+  const settle = (press: HeldPress, link: HoveredLink | null) => {
+    if (held !== press) return; // settled before
+    held = null;
+    window.clearTimeout(press.timer);
+    if (link) {
+      pressed = link;
+      if (press.up) release(press.up);
+      return;
+    }
+    replay(press.down);
+    if (press.up) replay(press.up);
+  };
+
+  const release = (e: MouseEvent) => {
+    const link = pressed;
+    pressed = null;
+    const cell = cellAt(e);
+    if (e.button !== 0 || !link || !cell) return;
+    // Where it was pressed, or wherever a redraw has put the same link since.
+    const same = hovered?.key === link.key && within(cell, hovered.range);
+    if (same || within(cell, link.range)) link.open();
   };
 
   const onMouseDown = (e: MouseEvent) => {
+    if (replaying) return;
+    // The first click of a double click is still waiting: the TUI's, in order.
+    if (held) settle(held, null);
     // Shift (and Option on a Mac) is the force-selection gesture: a drag that
     // starts on a path must still be able to select it.
-    if (e.button !== 0 || e.shiftKey || e.altKey || !hovered || !inside(e, hovered.range)) return;
-    pressed = hovered.key;
+    if (e.button !== 0 || e.shiftKey || e.altKey) return;
+    const cell = cellAt(e);
+    if (!cell) return;
+    const link = hovered && within(cell, hovered.range) ? hovered : linkAt(cell);
+    if (!link) return;
+    if (link instanceof Promise) {
+      // Without mouse reporting there is no TUI to keep it from, only xterm's
+      // selection, which must not wait.
+      if (term.modes.mouseTrackingMode === "none") return;
+      const press: HeldPress = {
+        down: e,
+        cell,
+        up: null,
+        timer: window.setTimeout(() => settle(press, null), HOLD_MS),
+      };
+      held = press;
+      void link.then((l) => settle(press, l));
+    } else {
+      pressed = link;
+    }
     // Keep the press from the TUI's mouse reporting and from xterm's selection.
     e.preventDefault();
     e.stopPropagation();
     term.focus();
   };
+  const onMouseMove = (e: MouseEvent) => {
+    if (!held || held.up) return;
+    const cell = cellAt(e);
+    // A drag is no click on a link: the TUI's from here on, this move included.
+    if (cell?.x !== held.cell.x || cell.y !== held.cell.y) settle(held, null);
+  };
   const onMouseUp = (e: MouseEvent) => {
-    if (pressed === null) return;
-    const key = pressed;
-    pressed = null;
-    if (e.button !== 0 || !hovered || hovered.key !== key || !inside(e, hovered.range)) return;
-    hovered.open();
+    if (replaying || e.button !== 0) return;
+    if (held) held.up ??= e;
+    else release(e);
   };
 
   container.addEventListener("mousedown", onMouseDown, true);
+  window.addEventListener("mousemove", onMouseMove, true);
   window.addEventListener("mouseup", onMouseUp, true);
   return {
     dispose() {
@@ -396,7 +542,10 @@ export function attachTerminalLinks(
       provider.dispose();
       term.options.linkHandler = null;
       container.removeEventListener("mousedown", onMouseDown, true);
+      window.removeEventListener("mousemove", onMouseMove, true);
       window.removeEventListener("mouseup", onMouseUp, true);
+      if (held) window.clearTimeout(held.timer);
+      held = null;
       setTitle(null);
       hovered = null;
     },
