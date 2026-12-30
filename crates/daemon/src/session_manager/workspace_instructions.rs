@@ -79,12 +79,21 @@ pub(super) struct JobsNote {
     pub session_limit: Option<u64>,
 }
 
+/// Counts up when what agents are asked to put through the queue changes.
+const RULES: i64 = 2;
+
 impl JobsNote {
     /// Of what it tells. An agent that was told of less is told once more
     /// (`job_prompt.rs`).
     pub fn version(&self) -> i64 {
-        1 + i64::from(!self.services.is_empty())
+        2 * RULES - 1 + i64::from(!self.services.is_empty())
     }
+}
+
+/// Whether an agent that was told version `told` knows the rules as they are
+/// now, and of services.
+pub(super) fn knows(told: i64) -> (bool, bool) {
+    ((told + 1) / 2 >= RULES, told > 0 && told % 2 == 0)
 }
 
 /// The job queue in one paragraph, since every session carries it whether or
@@ -94,25 +103,41 @@ pub(super) fn jobs_note(note: &JobsNote) -> String {
     let cmd = &note.command;
     let queue = format!(
         "Job queue: this machine's memory and GPU are shared with other sessions, and work that doesn't \
-         fit gets processes killed. Run anything that may use more than about 4 GB of RAM, or any GPU \
-         memory, through `{cmd} run --ram <peak> [--vram <peak>] -- <command>`. It waits until the job \
-         fits, then runs it. Start it in the background, because the wait can outlast a tool timeout. \
-         Before your first job read `{cmd} help`. Never stop, restart or interrupt a shared service, and \
-         never kill a process you didn't start, even to free memory: other sessions' work is in them. \
-         `{cmd} who <pid>` says whose a process is; leave it alone when the answer is another session or \
-         \"owner unknown\"."
+         fit gets processes killed. {} Before your first job read `{cmd} help`. Never stop, restart or \
+         interrupt a shared service, and never kill a process you didn't start, even to free memory: other \
+         sessions' work is in them. `{cmd} who <pid>` says whose a process is; leave it alone when the \
+         answer is another session or \"owner unknown\".",
+        jobs_rules(note)
     );
-    let queue = match note.session_limit {
-        Some(max) => format!(
-            "{queue} What this session runs outside the queue may hold {} of RAM together; past that the \
-             kernel kills one of its processes.",
-            crate::jobs::size(max)
-        ),
-        None => queue,
-    };
     match services_note(note) {
         Some(services) => format!("{queue} {services}"),
         None => queue,
+    }
+}
+
+/// What goes through the queue, how, and what holds the rest. [`RULES`] is its
+/// version.
+///
+/// Agents weighed each process alone and started ten of 1 GB beside the queue,
+/// and a promise to do better didn't last, but a script that queues itself did.
+pub(super) fn jobs_rules(note: &JobsNote) -> String {
+    let cmd = &note.command;
+    let rules = format!(
+        "Run work that may use more than about 4 GB of RAM, more than 4 CPUs for longer than half a minute, \
+         or any GPU memory through `{cmd} run --ram <peak> [--vram <peak>] [--cpus <n>] -- <command>`. What \
+         counts is all you have running at once: ten processes of 1 GB are 10 GB, so put the loop that \
+         starts them into a script and run that as one job. A job waits until it fits, then runs, and a \
+         small one mostly starts at once. Start it in the background, because the wait can outlast a tool \
+         timeout. Where you do such work again and again, put `{cmd} run` into its script, so that it \
+         queues by itself."
+    );
+    match note.session_limit {
+        Some(max) => format!(
+            "{rules} What this session runs outside the queue may hold {} of RAM together, and the Docker \
+             containers it starts there as much again; past that the kernel kills one of its processes.",
+            crate::jobs::size(max)
+        ),
+        None => rules,
     }
 }
 
@@ -402,6 +427,16 @@ mod tests {
         assert!(both.contains("Workspace forum") && both.contains("Job queue:"));
         assert!(!note(Some(&forum()), None, &[]).contains("Job queue:"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn what_an_agent_was_told_of_the_queue_is_in_the_notes_version() {
+        let mut note = JobsNote { command: "asm job".into(), services: vec![], session_limit: None };
+        assert_eq!((note.version(), knows(note.version())), (3, (true, false)));
+        note.services.push("comfyui".into());
+        assert_eq!((note.version(), knows(note.version())), (4, (true, true)));
+        // By a daemon from before the rules changed.
+        assert_eq!([0, 1, 2].map(knows), [(false, false), (false, false), (false, true)]);
     }
 
     fn launch(args: &[&str]) -> LaunchSpec {

@@ -5,7 +5,7 @@
 //! each job is a transient scope under that manager, whose files the user owns.
 
 use anyhow::Result;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use super::admit::GpuNow;
 use super::docker::{Container, DockerCommand, Tell};
@@ -110,6 +110,14 @@ pub trait Host: Send + Sync {
     /// The containers that run, as Docker describes them.
     fn containers(&self) -> Result<Vec<Container>>;
     fn tell_container(&self, id: &str, what: Tell) -> Result<()>;
+    /// The RAM a container may hold. `None`: it has no limit.
+    fn container_limit(&self, cgroup: &str) -> Option<u64>;
+    /// Let a container hold this much, and swap out nothing. Docker can raise it
+    /// again, but not take it off.
+    fn limit_container(&self, id: &str, max: u64) -> Result<()>;
+    /// Whether the kernel killed a process in a container for want of memory
+    /// after `since_ms`. Also of one that is gone.
+    fn container_ran_out(&self, id: &str, since_ms: i64) -> bool;
     /// The status and the body of the answer.
     fn http(&self, method: &str, url: &str, body: Option<&Value>) -> Result<(u16, Vec<u8>)>;
 }
@@ -408,7 +416,7 @@ mod linux {
         }
 
         fn containers(&self) -> Result<Vec<Container>> {
-            match docker("GET", "/containers/json").context("asking Docker")? {
+            match docker("GET", "/containers/json", None).context("asking Docker")? {
                 (200, body) => super::super::docker::parse(&body).context("reading Docker's list"),
                 (status, _) => bail!("Docker answered {status}"),
             }
@@ -421,11 +429,35 @@ mod linux {
                 Tell::Pause => "pause",
                 Tell::GoOn => "unpause",
             };
-            match docker("POST", &format!("/containers/{id}/{act}"))? {
+            match docker("POST", &format!("/containers/{id}/{act}"), None)? {
                 // It is gone, or as it was told to be.
                 (200..=299 | 304 | 404 | 409, _) => Ok(()),
                 (status, body) => bail!("Docker answered {status}: {}", String::from_utf8_lossy(&body).trim()),
             }
+        }
+
+        fn container_limit(&self, cgroup: &str) -> Option<u64> {
+            Systemd.max(cgroup).flatten()
+        }
+
+        fn limit_container(&self, id: &str, max: u64) -> Result<()> {
+            // Docker wants the limit of RAM and swap together to be no less.
+            let body = json!({ "Memory": max, "MemorySwap": max }).to_string();
+            match docker("POST", &format!("/containers/{id}/update"), Some(&body))? {
+                // It is gone, or about to be.
+                (200..=299 | 404 | 409, _) => Ok(()),
+                (status, body) => bail!("Docker answered {status}: {}", String::from_utf8_lossy(&body).trim()),
+            }
+        }
+
+        fn container_ran_out(&self, id: &str, since_ms: i64) -> bool {
+            let at = |ms: i64| format!("{}.{:03}", ms / 1000, ms % 1000);
+            let (since, until) = (at(since_ms), at(crate::util::now_millis()));
+            // {"container":["<id>"],"event":["oom"]}
+            let only = format!("%7B%22container%22%3A%5B%22{id}%22%5D%2C%22event%22%3A%5B%22oom%22%5D%7D");
+            let path = format!("/events?since={since}&until={until}&filters={only}");
+            // One line for each event.
+            docker("GET", &path, None).is_ok_and(|(status, body)| status == 200 && !body.trim_ascii().is_empty())
         }
 
         fn http(&self, method: &str, url: &str, body: Option<&Value>) -> Result<(u16, Vec<u8>)> {
@@ -603,11 +635,12 @@ mod linux {
 
     /// One request to Docker. In HTTP/1.0, so that the answer ends where the
     /// connection does.
-    fn docker(method: &str, path: &str) -> std::io::Result<(u16, Vec<u8>)> {
+    fn docker(method: &str, path: &str, json: Option<&str>) -> std::io::Result<(u16, Vec<u8>)> {
         let mut s = UnixStream::connect(DOCKER)?;
         s.set_read_timeout(Some(DOCKER_ANSWERS))?;
         s.set_write_timeout(Some(DOCKER_ANSWERS))?;
-        write!(s, "{method} {path} HTTP/1.0\r\nHost: docker\r\nContent-Length: 0\r\n\r\n")?;
+        let (kind, body) = json.map_or(("", ""), |j| ("Content-Type: application/json\r\n", j));
+        write!(s, "{method} {path} HTTP/1.0\r\nHost: docker\r\n{kind}Content-Length: {}\r\n\r\n{body}", body.len())?;
         let mut out = Vec::new();
         s.take(MOST_BODY).read_to_end(&mut out)?;
         parse_answer(&out).ok_or_else(|| ErrorKind::InvalidData.into())

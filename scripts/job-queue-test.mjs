@@ -17,6 +17,7 @@ import fs from "node:fs";
 import os from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
 import { createSandbox, checker, sleep, DAEMON_BIN } from "./lib/testenv.mjs";
 import { needSystemd, queueOf, standInAgents, until } from "./lib/jobs.mjs";
 
@@ -328,6 +329,25 @@ async function forwarded() {
   check("told once and asked once", typed(c).length === 2, String(typed(c).length));
 }
 
+// ── an agent that was told the rules as they were ────────────────────────────
+
+async function upgraded() {
+  const [used, idle] = await Promise.all([startAgent(sb), startAgent(sb)]);
+  const db = new DatabaseSync(join(sb.dataDir, "asm.sqlite3"), { timeout: 5000 });
+  const noted = (s) => db.prepare("SELECT jobs_note AS v FROM sessions WHERE id = ?").get(s.id).v;
+  check("(the note an agent starts with is written down)", noted(used) === noted(idle) && noted(used) > 1, String(noted(used)));
+  for (const s of [used, idle]) db.prepare("UPDATE sessions SET jobs_note = 1 WHERE id = ?").run(s.id);
+  const line = sb.ws(used.id);
+  await new Promise((r) => (line.ws.onopen = r));
+  line.ws.send(JSON.stringify({ t: "i", d: "go on\r" }));
+  const told = await until(() => typed(used)[1], 50000);
+  line.ws.close();
+  check("one that knows older rules is told the new ones", /said more exactly/.test(told ?? "") && told.includes("4 CPUs") && !told.includes("job who"), told);
+  await sleep(6000);
+  check("…once, and only where the user is at work", typed(used).length === 2 && typed(idle).length === 0 && noted(idle) === 1, `${typed(used).length} ${typed(idle).length}`);
+  db.close();
+}
+
 // ── the daemon restarts under a running job ──────────────────────────────────
 
 async function restarted() {
@@ -359,7 +379,7 @@ try {
   await sb.startDaemon("daemon", DAEMON_ENV);
   const t0 = Date.now();
   await fits();
-  await Promise.all([transparent(), missing(), outgrown(), refused().then(() => Promise.all([busy(), logged()])), nested(), leftovers(), waiting().then(arranged).then(interrupted), reviewed(), forwarded()]);
+  await Promise.all([transparent(), missing(), outgrown(), refused().then(() => Promise.all([busy(), logged()])), nested(), leftovers(), waiting().then(arranged).then(interrupted), reviewed(), forwarded(), upgraded()]);
   await restarted();
   const left = await jobs();
   check("no job is left behind", left.length === 0, left.map((j) => j.name).join(" "));

@@ -861,6 +861,8 @@
     "title": "Jobs",
     "loading": "Asking the queue…",
     "button": "Jobs: {{running}} running, {{waiting}} waiting",
+    "host": "Whose job queue",
+    "hostJobs": "{{running}} running, {{waiting}} waiting",
     "needsCount_one": "{{count}} needs you",
     "needsCount_other": "{{count}} need you",
     "badge": {

@@ -99,6 +99,8 @@ pub struct Killed {
 pub enum Limit {
     Session,
     AllSessions,
+    /// Of the containers that one session started.
+    Containers,
     /// Not a limit: there was no memory left.
     Machine,
 }

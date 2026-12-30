@@ -43,13 +43,20 @@ impl Owed {
             Limit::AllSessions => "What all sessions run outside the job queue had together reached their limit, \
                                    and the kernel takes the largest."
                 .to_string(),
+            Limit::Containers => format!(
+                "It was in a Docker container that this session started outside the job queue. Those may hold \
+                 {} of RAM together, each its part of that. In a job they may hold what the job asks for, once \
+                 they have a --name, or with `docker run -d` the label from `{job} help`.",
+                size(one.unwrap_or(0))
+            ),
             Limit::Machine => "The machine had run out of memory.".to_string(),
         };
         format!(
             "[ASM] The kernel killed {what} of this session {} ago. {why} If work of yours died with it, run it \
              again through `{job} run --ram <peak> -- <command>`: a job waits until its memory is free, and \
-             doesn't count to this limit (`{job} help`). If nothing is missing, there is nothing to do.",
-            duration((now - self.when).max(1000))
+             doesn't count to this limit. {} If nothing is missing, there is nothing to do now.",
+            duration((now - self.when).max(1000)),
+            SessionManager::queues_by_itself(job)
         )
     }
 }
@@ -85,6 +92,7 @@ impl SessionManager {
                 match k.at {
                     Limit::Session => "it reached its limit",
                     Limit::AllSessions => "all sessions together reached theirs",
+                    Limit::Containers => "its containers reached theirs",
                     Limit::Machine => "the machine ran out of memory",
                 }
             );
@@ -102,6 +110,10 @@ impl SessionManager {
             tracing::info!(slice = %rules.slice, "sessions have limits outside the job queue: {} each, {} always for all", limit(rules.one), limit(rules.all));
         }
         state.one = rules.one.filter(|_| state.on);
+        let held = state.one.map(|_| state.sessions.placed().into_iter().map(|p| p.session).collect());
+        for session in jobs.limit_containers_of(held.unwrap_or_default()) {
+            state.owe(now, Killed { session, count: 1, at: Limit::Containers, ended: false });
+        }
         state.sessions.mark_work(&rules, cg);
         state.sessions.limit_all(&rules, cg);
         if let Some(job) = job {
@@ -117,8 +129,11 @@ impl SessionManager {
             let s = self.db.get_session(id).ok()??;
             Some(crate::forum::Author::session(&s.id, &s.agent_plugin_id).label)
         };
-        let by_folders = |folders: &[String]| Some(self.session_by_folders(folders).ok()??.id);
-        jobs.count_outside(live, &placed, label, by_folders);
+        jobs.count_outside(live, &placed, label, |folders| self.id_by_folders(folders));
+    }
+
+    pub(super) fn id_by_folders(&self, folders: &[String]) -> Option<String> {
+        Some(self.session_by_folders(folders).ok()??.id)
     }
 
     fn place_sessions(
@@ -203,5 +218,8 @@ mod tests {
         s.owe(62_000, killed(2, Limit::Machine));
         let text = s.owed["a"].text(62_000, None, "asm job");
         assert!(text.contains("killed 3 processes of this session 1 s ago. The machine had run out"), "{text}");
+        s.owe(63_000, killed(1, Limit::Containers));
+        let text = s.owed["a"].text(63_000, Some(12 << 30), "asm job");
+        assert!(text.contains("in a Docker container") && text.contains("may hold 12 GB of RAM together"), "{text}");
     }
 }

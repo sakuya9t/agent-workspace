@@ -4683,19 +4683,14 @@ body.reordering .reorder-list {
 /* Two hues, one for jobs and one for everything else; what jobs have reserved
    is theirs too, so it wears their hue, hatched. Checked for colour blindness
    on --panel. */
-.jobs-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 3px;
+.tip-icon-btn.jobs-btn {
+  gap: 4px;
   width: auto;
-  min-width: 20px;
-  padding: 0 3px;
-  font-size: 11px;
+  min-width: 30px;
+  padding: 0 6px;
+  font-size: 12px;
 }
 .jobs-btn svg {
-  width: 12px;
-  height: 12px;
   flex: none;
 }
 .jobs-btn.needs {
@@ -4788,6 +4783,17 @@ body.reordering .reorder-list {
   justify-content: space-between;
   align-items: center;
   gap: 8px;
+}
+/* Beside the title; the close button keeps the far end. */
+.jobs-modal .jobs-host {
+  flex: 0 1 auto;
+  width: auto;
+  min-width: 0;
+  max-width: 100%;
+  margin: 0 auto 0 0;
+  padding: 3px 6px;
+  font-size: 12px;
+  text-overflow: ellipsis;
 }
 .jobs-tabs {
   display: flex;
@@ -5113,14 +5119,13 @@ body.reordering .reorder-list {
     height: 92dvh;
     overflow: hidden;
   }
-  .jobs-btn {
-    width: auto;
-    min-width: 34px;
+  .tip-icon-btn.jobs-btn {
+    min-width: 36px;
     font-size: 13px;
   }
-  .jobs-btn svg {
-    width: 16px;
-    height: 16px;
+  /* Smaller, and iOS zooms in on it. */
+  .jobs-modal .jobs-host {
+    font-size: 16px;
   }
   .jobs-head {
     flex-wrap: wrap;

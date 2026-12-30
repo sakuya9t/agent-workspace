@@ -424,10 +424,10 @@ each when its declared peak fits in free memory
 needs Linux with cgroup v2 and a systemd user manager; elsewhere the daemon
 runs without it.
 
-The **Jobs button** on a host's row in the session list opens the queue: what
-runs, what waits and why, and what needs you. There you can reorder, hold, start
-and stop jobs. Sessions can't do that; they only keep or cancel their own. A
-session with jobs has a badge on its row.
+The **Jobs button** at the top of the page opens the queue: what runs, what waits
+and why, and what needs you. With several hosts, pick one beside the title. There
+you can reorder, hold, start and stop jobs. Sessions can't do that; they only keep
+or cancel their own. A session with jobs has a badge on its row.
 
 **Protect the user's systemd manager, once, as root.** Every job runs under
 it. By default it is among the first processes the kernel kills when memory
@@ -473,7 +473,7 @@ stay where they are and have no limit.
 | `ASM_JOBS_STUCK_WAIT` | `10m` | how long it asks before it stops one |
 | `ASM_JOBS_FLOOR` | `3G` | free RAM below which nothing more is lent, and a service's job that outgrew its size is stopped |
 | `ASM_JOBS_UNQUEUED_RAM` | `5G` | an agent whose session holds this much outside the queue is told to use it. `0`: never |
-| `ASM_JOBS_SESSION_RAM` | `12G`, at most half the RAM | what one session may hold outside the queue. Past it the kernel kills one of the session's processes. `0`: no limit |
+| `ASM_JOBS_SESSION_RAM` | `12G`, at most half the RAM | what one session may hold outside the queue. Past it the kernel kills one of the session's processes. The Docker containers it starts there may hold as much again. `0`: no limit |
 | `ASM_JOBS_ALL_SESSIONS_RAM` | a third of the RAM | what all sessions together may always hold. Past it they get only what is free and not owed to a job. `0`: no limit |
 | `ASM_JOBS_DIR` | — | keep a private queue in this directory, apart from the host's |
 

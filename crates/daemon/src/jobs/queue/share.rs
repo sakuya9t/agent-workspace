@@ -12,13 +12,12 @@
 //! the queue would seem to have it all. For the same reason only sessions of
 //! this daemon are in it: what those of another one do outside isn't seen here.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use serde::Serialize;
 
-use super::super::docker;
 use super::super::journal::Journal;
-use super::super::sessions::{self, AGENT_STARTS};
+use super::super::sessions::AGENT_STARTS;
 use super::*;
 
 /// Every sixth tick of the coordinator, 30 s. A tick can come a few ms early.
@@ -31,11 +30,6 @@ const FRESH_MS: i64 = 5_000;
 const WRITE_EVERY_MS: i64 = 60_000;
 pub(super) const HOUR_MS: i64 = 3_600_000;
 const KEEP_HOURS: i64 = 90 * 24;
-/// A container that is older serves something. It is no work that a job could
-/// have done: that is as long as a TTL can be.
-const SERVES_AFTER_MS: i64 = 12 * HOUR_MS;
-/// Docker lists a container a moment after its cgroup is there.
-const ASK_ABOUT: u32 = 3;
 const WHO_MOST: usize = 8;
 
 /// Core hours, and GB hours of memory.
@@ -164,15 +158,6 @@ pub(super) struct Outside {
     at: i64,
     /// By cgroup, the CPU time of all in it and of each process of an agent.
     cpu: HashMap<String, (u64, HashMap<u32, u64>)>,
-    containers: HashMap<String, Stranger>,
-}
-
-/// A container that no job has.
-#[derive(Default)]
-struct Stranger {
-    whose: Option<String>,
-    created_ms: i64,
-    asked: u32,
 }
 
 /// Something to measure.
@@ -206,12 +191,11 @@ impl JobQueue {
         if placed.is_empty() && live > 0 {
             return;
         }
-        let (of_jobs, services, fresh_gpus) = {
+        let (services, fresh_gpus) = {
             let owned = self.owned.lock();
             let Some(o) = owned.as_ref() else { return };
-            let of_jobs: HashSet<String> = o.jobs.iter().flat_map(|j| &j.containers).map(|c| c.id.clone()).collect();
             let gpus = (now - o.gpus_at < COUNT_EVERY_MS).then(|| o.gpu_used.clone());
-            (of_jobs, o.used_past_the_queue(now), gpus)
+            (o.used_past_the_queue(now), gpus)
         };
 
         let mut sources: Vec<Source> = placed
@@ -224,7 +208,12 @@ impl JobQueue {
             labels.insert(who.clone(), name);
             Source { who, cgroup, agent: None, made_at: None }
         }));
-        sources.extend(strangers(host, &mut seen.containers, &of_jobs, now, &by_folders));
+        sources.extend(self.loose_containers(by_folders).into_iter().map(|c| Source {
+            who: c.session,
+            cgroup: c.cgroup,
+            agent: None,
+            made_at: Some(c.created_ms),
+        }));
 
         let since = std::mem::replace(&mut seen.at, now);
         let known = std::mem::take(&mut seen.cpu);
@@ -358,53 +347,4 @@ impl Owned {
             .filter_map(|(name, s)| Some((name.clone(), s.unit.as_ref()?.cgroup.clone())))
             .collect()
     }
-}
-
-/// The containers that sessions started without the queue, by session.
-fn strangers(
-    host: &dyn Host,
-    known: &mut HashMap<String, Stranger>,
-    of_jobs: &HashSet<String>,
-    now: i64,
-    by_folders: &impl Fn(&[String]) -> Option<String>,
-) -> Vec<Source> {
-    let there = host.containers_there();
-    known.retain(|id, _| there.iter().any(|(t, _)| t == id));
-    for (id, _) in &there {
-        known.entry(id.clone()).or_default();
-    }
-    let open = |id: &str, s: &Stranger| s.whose.is_none() && s.asked < ASK_ABOUT && !of_jobs.contains(id);
-    if known.iter().any(|(id, s)| open(id, s)) {
-        // Unanswered, it was asked all the same: this isn't worth a wait each time.
-        let listed = host.containers().unwrap_or_default();
-        let commands = host.docker_commands(None);
-        for (id, s) in known.iter_mut() {
-            if !open(id, s) {
-                continue;
-            }
-            s.asked += 1;
-            let Some(c) = listed.iter().find(|c| c.id == *id) else { continue };
-            s.created_ms = c.created_ms;
-            if c.labels.contains_key(docker::LABEL) || now - c.created_ms > SERVES_AFTER_MS {
-                s.asked = ASK_ABOUT;
-                continue;
-            }
-            let by = commands.iter().filter_map(|cmd| Some((cmd.started(c)?, cmd.since_ms, cmd.pid))).max();
-            let cgroup = by.and_then(|(_, _, pid)| host.cgroup_of(pid));
-            s.whose = match cgroup.as_deref() {
-                // The queue finds it at its next look.
-                Some(c) if c.contains("/asm-job-") => None,
-                Some(c) if sessions::session_in(c).is_some() => sessions::session_in(c).map(str::to_owned),
-                _ => by_folders(&c.folders),
-            };
-        }
-    }
-    there
-        .into_iter()
-        .filter(|(id, _)| !of_jobs.contains(id))
-        .filter_map(|(id, cgroup)| {
-            let s = known.get(&id).filter(|s| now - s.created_ms <= SERVES_AFTER_MS)?;
-            Some(Source { who: s.whose.clone()?, cgroup, agent: None, made_at: Some(s.created_ms) })
-        })
-        .collect()
 }
