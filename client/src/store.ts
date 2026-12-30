@@ -120,6 +120,8 @@ interface UiState {
   setShowConnection: (v: boolean) => void;
   /** The daemon whose job queue the Jobs view shows. */
   jobsDaemonId: string | null;
+  /** The one it showed last, for the next time it is opened. */
+  lastJobsDaemonId: string | null;
   setJobsDaemon: (id: string | null) => void;
   /** Startup-settings dialog (the UI host + every connected daemon). */
   showConfig: boolean;
@@ -182,7 +184,8 @@ export const useUiStore = create<UiState>((set, get) => ({
   showConnection: false,
   setShowConnection: (v) => set({ showConnection: v }),
   jobsDaemonId: null,
-  setJobsDaemon: (id) => set({ jobsDaemonId: id }),
+  lastJobsDaemonId: null,
+  setJobsDaemon: (id) => set(id ? { jobsDaemonId: id, lastJobsDaemonId: id } : { jobsDaemonId: null }),
   showConfig: false,
   setShowConfig: (v) => set({ showConfig: v }),
   showBranchManager: false,

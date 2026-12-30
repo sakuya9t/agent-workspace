@@ -591,7 +591,6 @@ export function SessionList() {
           </span>
           <div className="tree-actions">
             {connected && bundle && <span className="tree-badge">{active.length}</span>}
-            {connected && bundle && <JobsButton daemonId={daemon.id} />}
             {connected && (
               <button
                 className="tree-add"
@@ -684,6 +683,7 @@ export function SessionList() {
       <div className="panel-header">
         <span>{t("sessionList.sessionsHeader")}</span>
         <div className="header-actions">
+          {isPhone && <JobsButton />}
           <ManageButton />
           {isPhone && <ConfigButton />}
           <button className="btn primary" onClick={() => openNewSession(null, null)}>

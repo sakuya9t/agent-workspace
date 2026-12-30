@@ -5,8 +5,8 @@ Status: **JOBS-1, JOBS-UI and JOBS-2 are live** (since 2026-12-27), see
 for. Of JOBS-3, the reminder for unqueued work and the badges are live since
 2026-12-28, the limits for sessions and the
 [share of the queue](#the-share-of-the-queue) included. Built on 2026-12-30 and
-not live yet: the limit for containers, and the new wording of
-[the note](#the-note) and of the reminder.
+not live yet: the limit for containers, the new wording of [the note](#the-note)
+and of the reminder, and one Jobs button for all hosts.
 Backlog rows **JOBS-1**, **JOBS-UI**, **JOBS-2**, **JOBS-3**. Set-up:
 [`setup.md`](setup.md#the-job-queue).
 
@@ -1555,11 +1555,18 @@ The queue decides by rule. The user needs a place to see what it decided and
 to overrule it: change the order, start or hold a job, and choose the way
 out when jobs are stuck. That place is a **Jobs** view in the web client.
 
-**Where.** A Jobs button beside the Connections and Config buttons
-(`HostButtons.tsx`), one per connected host. It shows a count of running and
-waiting jobs, and an attention mark when the queue needs the user. It opens
+**Where.** One Jobs button beside Deck, Connections and Config
+(`HostButtons.tsx`): in the top bar on the desktop, in the header of the session
+list on a phone. It shows how many jobs run and wait on all connected hosts
+together, and an attention mark when one of the queues needs the user. It opens
 a dialog on the desktop and a full-screen sheet on a phone, as the forum and
 usage dialogs do.
+
+**Which host.** The view shows one host's queue, and a picker beside its title
+changes to another's. It lists the connected hosts that have a queue, with what
+runs, waits and needs the user in each. The view opens on a host that needs the
+user, or else on the one that was looked at last. "Show" on a notice and the
+badge on a session's row open it on theirs.
 
 **Two tabs.** It opens with **Queue**, which is what the rest of this section is
 about. **Metrics** has [the share of the queue](#the-share-of-the-queue) and
@@ -2298,14 +2305,14 @@ runs real scopes, stand-in agents and a second daemon.
 
 **The Jobs view** (JOBS-UI):
 
-- **The button is on the host's row** in the session list, not beside the
-  Connections and Config buttons: those are about the page, and a page can show
-  several hosts. A host without a queue has none.
+- **One button for all hosts,** at the top since 2026-12-30. It was on each
+  host's row in the session list before, where it had to be looked for. It is
+  absent while no connected host has a queue.
 - **The `jobs` event carries counts**: `{"t":"jobs","running":n,"waiting":n,
   "needs":n}`, on connect and at most once a second after a change. The button
   shows them without fetching anything. A daemon that passes jobs on to another
   sends `"elsewhere":true` instead, because the owner's changes don't reach it,
-  and its button has no number.
+  and it adds nothing to the button's number.
 - **`needs`** in `GET /api/jobs` lists what waits for the user: `manager`,
   `review` with the job's number, and `outside`, a job that has been short for
   a minute of memory that no job holds. The daemon decides, so the button, the
@@ -2409,8 +2416,8 @@ Tests: `scripts/job-overrun-test.mjs` (jobs that grow, stop, save and go on),
   first, and the rest shows on hover. A click opens the Jobs view.
 - **It comes with the `jobs` event**, as `sessions`
   ([`session-events.md`](session-events.md)), so the page asks for nothing more.
-- **None for the sessions of a daemon that passes jobs on**, for the reason its
-  button has no number.
+- **None for the sessions of a daemon that passes jobs on**, for the reason it
+  adds nothing to the button's number.
 
 **The limits** (JOBS-3, `jobs/sessions.rs`, and `session_manager/limits.rs` for
 the processes and the notice):

@@ -2,12 +2,12 @@ import { useTranslation } from "react-i18next";
 import { useUiStore } from "../store";
 import { useEventsStore } from "../useDaemonEvents";
 import { formatSize } from "../format";
-import { askText, useSessionAsk } from "../useJobAsks";
+import { askText, useJobQueues, useSessionAsk } from "../useJobAsks";
 import { JobsIcon, ServersIcon, SlidersIcon } from "./icons";
 
-// The two host-level actions, as the same icon-only buttons wherever they
-// appear (desktop top bar, session list header on both shells). The label is
-// each button's accessible name and shows as a tip on hover / keyboard focus.
+// The host-level actions, as the same icon-only buttons wherever they appear
+// (desktop top bar, session list header on both shells). The label is each
+// button's accessible name and shows as a tip on hover / keyboard focus.
 
 /** Opens the Connections dialog (daemons and relays). */
 export function ManageButton() {
@@ -44,28 +44,28 @@ export function ConfigButton() {
 }
 
 /**
- * Opens one host's job queue, from its row in the session list. Shows how many
- * jobs it has, and a mark when something there waits for the user. Absent for
- * a host without a queue.
+ * Opens the job queues, on the host that needs the user, or else the one that
+ * was looked at last. Shows how many jobs all hosts have together, and a mark
+ * when something in one waits for the user. Absent while no host has a queue.
  */
-export function JobsButton({ daemonId }: { daemonId: string }) {
+export function JobsButton() {
   const { t } = useTranslation();
   const open = useUiStore((s) => s.setJobsDaemon);
-  const jobs = useEventsStore((s) => s.jobs[daemonId]);
-  if (!jobs) return null;
-  const { running, waiting, needs } = jobs;
+  const last = useUiStore((s) => s.lastJobsDaemonId);
+  const queues = useJobQueues();
+  if (!queues.length) return null;
+  const sum = (of: "running" | "waiting" | "needs") => queues.reduce((n, q) => n + q.jobs[of], 0);
+  const [running, waiting, needs] = [sum("running"), sum("waiting"), sum("needs")];
   const label =
     t("jobs.button", { running, waiting }) + (needs ? ` · ${t("jobs.needsCount", { count: needs })}` : "");
+  const first = queues.find((q) => q.jobs.needs) ?? queues.find((q) => q.daemon.id === last) ?? queues[0];
   return (
     <button
       type="button"
-      className={"tree-add jobs-btn" + (needs ? " needs" : "")}
-      onClick={(e) => {
-        e.stopPropagation();
-        open(daemonId);
-      }}
+      className={"tip-icon-btn jobs-btn" + (needs ? " needs" : "")}
+      onClick={() => open(first.daemon.id)}
       aria-label={label}
-      title={label}
+      data-tip={label}
     >
       <JobsIcon />
       {running + waiting > 0 && <span>{running + waiting}</span>}

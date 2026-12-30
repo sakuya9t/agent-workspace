@@ -8,18 +8,82 @@ import { relTime } from "../i18n/time";
 import { useUiStore } from "../store";
 import { jobsQueryKey } from "../useDaemonEvents";
 import { useDaemonStates } from "../useDaemons";
+import { useJobQueues } from "../useJobAsks";
 import { JobShare } from "./JobShare";
 
 /**
  * The Jobs view: what a host's job queue runs, what waits and why, and the
- * user's say over it (docs/job-queue.md → The Jobs view). The queue decides by
- * rule; everything here overrules it, and the session that owns a job is told.
+ * user's say over it (docs/job-queue.md → The Jobs view). One host at a time.
+ * The queue decides by rule; everything here overrules it, and the session that
+ * owns a job is told.
  */
 export function JobsDialog() {
   const daemonId = useUiStore((s) => s.jobsDaemonId);
   const daemon = useConnStore((s) => s.daemons.find((d) => d.id === daemonId));
-  if (!daemon) return null;
-  return <JobsView key={daemon.id} daemon={daemon} />;
+  return daemon ? <JobsFrame daemon={daemon} /> : null;
+}
+
+/** What stays while the user goes from one host's queue to another's. */
+function JobsFrame({ daemon }: { daemon: DaemonConn }) {
+  const { t } = useTranslation();
+  const show = useUiStore((s) => s.setJobsDaemon);
+  const [tab, setTab] = useState<Tab>("queue");
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && show(null);
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [show]);
+
+  return (
+    <div className="modal-backdrop" onClick={() => show(null)}>
+      <div
+        className="modal jobs-modal"
+        role="dialog"
+        aria-label={t("jobs.title")}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="modal-title">
+          <span>{t("jobs.title")}</span>
+          <HostPicker daemon={daemon} pick={show} />
+          <button className="btn tiny" onClick={() => show(null)}>
+            {t("common.close")}
+          </button>
+        </div>
+        <JobsView key={daemon.id} daemon={daemon} tab={tab} setTab={setTab} />
+      </div>
+    </div>
+  );
+}
+
+/** Whose queue it is. Says of each host how much is in it, to know where to look. */
+function HostPicker({ daemon, pick }: { daemon: DaemonConn; pick: (id: string) => void }) {
+  const { t } = useTranslation();
+  const queues = useJobQueues();
+  // The one on show may have lost its connection.
+  const there = queues.some((q) => q.daemon.id === daemon.id);
+  return (
+    <select
+      className="input jobs-host"
+      aria-label={t("jobs.host")}
+      title={t("jobs.host")}
+      value={daemon.id}
+      onChange={(e) => pick(e.target.value)}
+    >
+      {!there && <option value={daemon.id}>{daemonLabel(daemon)}</option>}
+      {queues.map(({ daemon: d, jobs: { running, waiting, needs } }) => (
+        <option key={d.id} value={d.id}>
+          {[
+            daemonLabel(d),
+            running + waiting > 0 && t("jobs.hostJobs", { running, waiting }),
+            needs > 0 && t("jobs.needsCount", { count: needs }),
+          ]
+            .filter(Boolean)
+            .join(" · ")}
+        </option>
+      ))}
+    </select>
+  );
 }
 
 // The same in every language.
@@ -41,7 +105,7 @@ interface Ctx {
   sessionOf: (j: { session: string | null }) => (() => void) | null;
 }
 
-function JobsView({ daemon }: { daemon: DaemonConn }) {
+function JobsView({ daemon, tab, setTab }: { daemon: DaemonConn; tab: Tab; setTab: (to: Tab) => void }) {
   const { t } = useTranslation();
   const close = useUiStore((s) => s.setJobsDaemon);
   const setActive = useUiStore((s) => s.setActive);
@@ -61,14 +125,7 @@ function JobsView({ daemon }: { daemon: DaemonConn }) {
     onSettled: () => qc.invalidateQueries({ queryKey }),
   });
   const [panel, setPanel] = useState<Ctx["panel"]>(null);
-  const [tab, setTab] = useState<Tab>("queue");
   const sessions = useDaemonStates().find((s) => s.daemon.id === daemon.id)?.data?.sessions;
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && close(null);
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [close]);
 
   const ctx: Ctx | null = data
     ? {
@@ -94,37 +151,22 @@ function JobsView({ daemon }: { daemon: DaemonConn }) {
     : null;
 
   return (
-    <div className="modal-backdrop" onClick={() => close(null)}>
-      <div
-        className="modal jobs-modal"
-        role="dialog"
-        aria-label={t("jobs.title")}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="modal-title">
-          <span>
-            {t("jobs.title")} <span className="dim">· {daemonLabel(daemon)}</span>
-          </span>
-          <button className="btn tiny" onClick={() => close(null)}>
-            {t("common.close")}
-          </button>
-        </div>
-        <Tabs tab={tab} pick={setTab} needs={!!data?.needs.length} />
-        <div className="jobs-body" role="tabpanel" id="jobs-panel" aria-labelledby={`jobs-tab-${tab}`}>
-          {isLoading && <div className="dim">{t("jobs.loading")}</div>}
-          {error && <div className="error">{(error as Error).message}</div>}
-          {action.error && (
-            <div className="error" role="alert">
-              {(action.error as Error).message}
-            </div>
-          )}
-          {ctx && tab === "queue" && <Queue c={ctx} />}
-          {ctx && tab === "metrics" && (
-            <JobShare target={target} daemonId={daemon.id} sessionOf={ctx.sessionOf} />
-          )}
-        </div>
+    <>
+      <Tabs tab={tab} pick={setTab} needs={!!data?.needs.length} />
+      <div className="jobs-body" role="tabpanel" id="jobs-panel" aria-labelledby={`jobs-tab-${tab}`}>
+        {isLoading && <div className="dim">{t("jobs.loading")}</div>}
+        {error && <div className="error">{(error as Error).message}</div>}
+        {action.error && (
+          <div className="error" role="alert">
+            {(action.error as Error).message}
+          </div>
+        )}
+        {ctx && tab === "queue" && <Queue c={ctx} />}
+        {ctx && tab === "metrics" && (
+          <JobShare target={target} daemonId={daemon.id} sessionOf={ctx.sessionOf} />
+        )}
       </div>
-    </div>
+    </>
   );
 }
 

@@ -1,8 +1,8 @@
 import { useMemo } from "react";
 import { TFunction } from "i18next";
 import { create } from "zustand";
-import { useConnStore } from "./connectionStore";
-import { JobAsk, useEventsStore } from "./useDaemonEvents";
+import { DaemonConn, useConnStore } from "./connectionStore";
+import { JobAsk, JobsSummary, useEventsStore } from "./useDaemonEvents";
 
 /** One ask, and which host's queue has it. */
 export interface HostAsk extends JobAsk {
@@ -35,6 +35,16 @@ function allAsks(jobs: Jobs, daemons: Daemons = useConnStore.getState().daemons)
     .flatMap((d) =>
       (jobs[d.id]?.asks ?? []).map((a) => ({ ...a, daemonId: d.id, key: `${d.id} ${a.kind} ${a.num ?? ""}` })),
     );
+}
+
+/** The connected hosts that have a job queue, in the order of the session list. */
+export function useJobQueues(): { daemon: DaemonConn; jobs: JobsSummary }[] {
+  const jobs = useEventsStore((s) => s.jobs);
+  const daemons = useConnStore((s) => s.daemons);
+  return useMemo(
+    () => daemons.filter((d) => d.connected && jobs[d.id]).map((daemon) => ({ daemon, jobs: jobs[daemon.id] })),
+    [jobs, daemons],
+  );
 }
 
 /** What the job queues of all hosts want to know, without what was put off. */
