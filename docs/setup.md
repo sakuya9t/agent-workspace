@@ -473,7 +473,7 @@ stay where they are and have no limit.
 | `ASM_JOBS_STUCK_WAIT` | `10m` | how long it asks before it stops one |
 | `ASM_JOBS_FLOOR` | `3G` | free RAM below which nothing more is lent, and a service's job that outgrew its size is stopped |
 | `ASM_JOBS_UNQUEUED_RAM` | `5G` | an agent whose session holds this much outside the queue is told to use it. `0`: never |
-| `ASM_JOBS_SESSION_RAM` | `12G`, at most half the RAM | what one session may hold outside the queue. Past it the kernel kills one of the session's processes. `0`: no limit |
+| `ASM_JOBS_SESSION_RAM` | `12G`, at most half the RAM | what one session may hold outside the queue. Past it the kernel kills one of the session's processes. The Docker containers it starts there may hold as much again. `0`: no limit |
 | `ASM_JOBS_ALL_SESSIONS_RAM` | a third of the RAM | what all sessions together may always hold. Past it they get only what is free and not owed to a job. `0`: no limit |
 | `ASM_JOBS_DIR` | — | keep a private queue in this directory, apart from the host's |
 

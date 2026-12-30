@@ -16,7 +16,7 @@
 //! once more.
 
 use super::*;
-use crate::jobs::size;
+use crate::jobs::{size, JobQueue};
 
 /// Every second tick of the coordinator, 10 s. A tick can come a few ms early.
 const LOOK_EVERY_MS: i64 = 9_500;
@@ -33,6 +33,8 @@ struct Proc {
     name: String,
     /// Memory the kernel can't just drop. What processes share counts in each.
     held: u64,
+    /// It stands for a whole container, whose first process this is.
+    container: bool,
 }
 
 #[derive(Default)]
@@ -118,18 +120,18 @@ impl Watched {
         let (held, what) = (size(self.peak), &self.what);
         let why = "The queue can't plan for work it doesn't know of, and when memory runs out, processes \
                    are killed: yours or another session's.";
+        let next = SessionManager::queues_by_itself(job);
         if self.over > 0 {
             format!(
                 "[ASM] This session's processes hold {held} of RAM outside the job queue: {what}. {why} If \
                  little is lost by it, stop that work and start it again through `{job} run --ram <peak> -- \
-                 <command>`. Otherwise let it finish. Run later work of this size through the queue \
-                 (`{job} help`)."
+                 <command>`. Otherwise let it finish. Run later work of this size through the queue. {next}"
             )
         } else {
             format!(
                 "[ASM] This session's processes held {held} of RAM outside the job queue: {what}. That is \
-                 over, and there is nothing to do now. {why} Run later work of this size through `{job} run \
-                 --ram <peak> -- <command>` (`{job} help`)."
+                 over, and nothing has to be stopped now. {why} Run later work of this size through `{job} \
+                 run --ram <peak> -- <command>`. {next}"
             )
         }
     }
@@ -138,14 +140,15 @@ impl Watched {
 impl SessionManager {
     /// Look at what sessions hold outside the queue, and tell the agents that
     /// are due and free. Blocking.
-    pub(super) fn unqueued_tick(&self, now: i64, limit: u64, job: &str) {
+    pub(super) fn unqueued_tick(&self, now: i64, jobs: &JobQueue, job: &str) {
+        let limit = jobs.unqueued_limit();
         let mut state = self.unqueued.lock();
         if limit == 0 {
             return;
         }
         if now - state.looked_at >= LOOK_EVERY_MS {
             state.looked_at = now;
-            self.look_at_unqueued(&mut state, limit);
+            self.look_at_unqueued(&mut state, jobs, limit);
         }
         for (id, w) in state.sessions.iter_mut().filter(|(_, w)| w.owed(limit)) {
             let Some(handle) = self.free_for_a_prompt(id, now) else {
@@ -159,7 +162,7 @@ impl SessionManager {
         }
     }
 
-    fn look_at_unqueued(&self, state: &mut Unqueued, limit: u64) {
+    fn look_at_unqueued(&self, state: &mut Unqueued, jobs: &JobQueue, limit: u64) {
         let roots = self.session_roots();
         // A copilot only reads and reviews.
         let told: HashSet<&String> = roots
@@ -174,6 +177,10 @@ impl SessionManager {
             return;
         }
         let mut held = outside_the_queue(&roots, &processes(), cgroup_of, session_named_by);
+        for c in jobs.loose_containers(|folders| self.id_by_folders(folders)) {
+            let name = format!("container {}", c.name);
+            held.entry(c.session).or_default().push(Proc { pid: c.pid, parent: 0, name, held: c.held, container: true });
+        }
         for id in told {
             let procs = held.remove(id).unwrap_or_default();
             let user_at = self
@@ -204,7 +211,7 @@ fn outside_the_queue(
         };
         let Some(own) = own.get(&id) else { continue };
         let cgroup = cgroup_of(p.pid);
-        if !in_a_job(&cgroup) && (cgroup == *own || !in_a_service(&cgroup)) {
+        if !in_a_job(&cgroup) && (cgroup == *own || !in_a_service(&cgroup)) && !in_a_container(&cgroup) {
             held.entry(id).or_default().push(p.clone());
         }
     }
@@ -215,6 +222,11 @@ fn in_a_job(cgroup: &str) -> bool {
     cgroup.split('/').any(|part| part.starts_with("asm-job-"))
 }
 
+/// Docker's. Those are counted whole.
+fn in_a_container(cgroup: &str) -> bool {
+    cgroup.starts_with("/docker/") || cgroup.starts_with("/system.slice/docker-")
+}
+
 fn in_a_service(cgroup: &str) -> bool {
     cgroup.split('/').any(|part| part.ends_with(".service") && !part.starts_with("user@"))
 }
@@ -222,7 +234,7 @@ fn in_a_service(cgroup: &str) -> bool {
 /// What `procs` hold together, and the largest of them by name.
 fn exactly(procs: &[Proc], unshared: impl Fn(u32) -> Option<u64>) -> (u64, String) {
     let mut procs = procs.to_vec();
-    for p in &mut procs {
+    for p in procs.iter_mut().filter(|p| !p.container) {
         p.held = unshared(p.pid).unwrap_or(p.held);
     }
     procs.sort_by_key(|p| (std::cmp::Reverse(p.held), p.pid));
@@ -261,6 +273,7 @@ fn parse_status(pid: u32, text: &str) -> Option<Proc> {
         parent: get("PPid")?.parse().ok()?,
         name: get("Name")?.to_string(),
         held: get("RssAnon").map_or(0, kilobytes) + get("RssShmem").map_or(0, kilobytes),
+        container: false,
     })
 }
 
@@ -298,7 +311,7 @@ mod tests {
     const LIMIT: u64 = 5 * GB;
 
     fn work(pid: u32, held: u64) -> Proc {
-        Proc { pid, parent: 1, name: "work".into(), held }
+        Proc { pid, parent: 1, name: "work".into(), held, container: false }
     }
 
     /// Looks that each find the agent, and a process `pid` with `held`.
@@ -326,7 +339,7 @@ mod tests {
         look(&mut w, &[GB], 0);
         assert!(w.owed(LIMIT));
         let text = w.text("asm job");
-        assert!(text.contains("held 6 GB") && text.contains("nothing to do now") && text.contains("`asm job run"), "{text}");
+        assert!(text.contains("held 6 GB") && text.contains("nothing has to be stopped now") && text.contains("`asm job run"), "{text}");
         w.tell(100);
         look(&mut w, &[GB, 6 * GB, 6 * GB, GB], 0);
         assert!(!w.owed(LIMIT), "the same again, and the user wasn't here");
@@ -400,7 +413,7 @@ mod tests {
 
     #[test]
     fn what_counts_is_a_sessions_own_and_outside_the_queue() {
-        let p = |pid, parent, held| (pid, Proc { pid, parent, name: format!("p{pid}"), held });
+        let p = |pid, parent, held| (pid, Proc { pid, parent, name: format!("p{pid}"), held, container: false });
         let all: HashMap<u32, Proc> = [
             p(10, 1, 0),       // the holder
             p(20, 10, GB),     // session a
@@ -433,10 +446,14 @@ mod tests {
 
     #[test]
     fn the_largest_are_named() {
-        let p = |pid, held| Proc { pid, parent: 1, name: "blender".into(), held };
+        let p = |pid, held| Proc { pid, parent: 1, name: "blender".into(), held, container: false };
         let (sum, what) = exactly(&[p(1, GB), p(2, 3 * GB), p(3, 9 * GB), p(4, GB)], |pid| (pid == 3).then_some(2 * GB));
         assert_eq!(sum, 7 * GB);
         assert_eq!(what, "blender (pid 2) 3 GB, blender (pid 3) 2 GB, blender (pid 1) 1 GB, and 1 more");
+
+        // A container is what all in it hold, not what its first process does.
+        let c = Proc { name: "container box".into(), container: true, ..p(5, 6 * GB) };
+        assert_eq!(exactly(&[c], |_| Some(GB)), (6 * GB, "container box (pid 5) 6 GB".into()));
     }
 
     #[test]

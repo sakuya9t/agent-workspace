@@ -71,12 +71,12 @@ impl SessionManager {
         self.limits_tick(now, &jobs, note.as_ref().map(|n| n.command.as_str()));
         self.count_outside(&jobs);
         if let Some(note) = note {
-            self.unqueued_tick(now, jobs.unqueued_limit(), &note.command);
+            self.unqueued_tick(now, &jobs, &note.command);
         }
     }
 
     /// Tell one agent about the queue that runs without the note, or was told
-    /// before there were services.
+    /// before there were services or the rules were as they are now.
     fn introduce_jobs(&self, now: i64) {
         if now - *self.jobs_told_at.lock() < NOTE_GAP_MS {
             return;
@@ -87,7 +87,12 @@ impl SessionManager {
         let ids: Vec<String> = self.live.lock().keys().cloned().collect();
         for id in ids {
             let Ok(told) = self.db.jobs_note(&id) else { continue };
+            let (rules, services) = workspace_instructions::knows(told);
+            let services = workspace_instructions::services_note(&note).filter(|_| !services);
             let due = told < note.version()
+                // Other rules alone are no reason to take a turn in a session that
+                // nobody works in: they wait for the user's next line there.
+                && (told == 0 || services.is_some() || self.user_was_there(&id))
                 && self.jobs_can_reach(&id).unwrap_or(false)
                 // A copilot only reads and reviews.
                 && self.db.copilot_seat(&id).is_ok_and(|seat| seat.is_none());
@@ -102,16 +107,30 @@ impl SessionManager {
             }
             *self.jobs_told_at.lock() = now;
             // The rest it has already.
-            let news = match workspace_instructions::services_note(&note).filter(|_| told > 0) {
-                Some(services) => format!("The job queue now takes work for shared services too. {services}"),
-                None => workspace_instructions::jobs_note(&note),
-            };
+            let mut news = Vec::new();
+            if told == 0 {
+                news.push(workspace_instructions::jobs_note(&note));
+            } else {
+                if !rules {
+                    let rules = workspace_instructions::jobs_rules(&note);
+                    news.push(format!("What belongs in the job queue is now said more exactly. {rules}"));
+                }
+                if let Some(services) = services {
+                    news.push(format!("The job queue now takes work for shared services too. {services}"));
+                }
+            }
+            let news = news.join(" ");
             let text = format!(
                 "[ASM] New on this machine, for your later work; nothing to do now but take note. {news}"
             );
             self.type_job_prompt(&id, handle.as_ref(), &text);
             return;
         }
+    }
+
+    /// Whether the user submitted a line to it since this daemon started.
+    fn user_was_there(&self, id: &str) -> bool {
+        self.interactions.lock().get(id).is_some_and(|sig| sig.user_turn_ms.load(Ordering::Relaxed) > 0)
     }
 
     /// Whether `id` is a live session of an agent ASM can instruct.
@@ -136,6 +155,16 @@ impl SessionManager {
         } else {
             None
         }
+    }
+
+    /// What to do so that it doesn't happen again. Agents that only promised to
+    /// think of it did it again within a day.
+    pub(super) fn queues_by_itself(job: &str) -> String {
+        format!(
+            "What counts is all that runs at once, so also many small processes together. Don't rely on \
+             remembering this: put `{job} run` into the script that starts this work, or write one, so that \
+             it queues by itself (`{job} help`)."
+        )
     }
 
     pub(super) fn type_job_prompt(&self, id: &str, handle: &dyn BackendSession, text: &str) {

@@ -3,8 +3,10 @@
 Status: **JOBS-1, JOBS-UI and JOBS-2 are live** (since 2026-12-27), see
 [As built](#as-built), with ComfyUI as a service that Comfy Studio takes turns
 for. Of JOBS-3, the reminder for unqueued work and the badges are live since
-2026-12-28, the limits for sessions included. The
-[share of the queue](#the-share-of-the-queue) is built and not live yet.
+2026-12-28, the limits for sessions and the
+[share of the queue](#the-share-of-the-queue) included. Built on 2026-12-30 and
+not live yet: the limit for containers, and the new wording of
+[the note](#the-note) and of the reminder.
 Backlog rows **JOBS-1**, **JOBS-UI**, **JOBS-2**, **JOBS-3**. Set-up:
 [`setup.md`](setup.md#the-job-queue).
 
@@ -347,8 +349,8 @@ looks for the containers of its jobs:
 
 Not covered: what `docker build` uses, Podman, a Docker whose containers aren't
 under `/system.slice` or `/docker` in the cgroup tree, and one that the daemon's
-user may not ask. Containers outside every job aren't in the
-[nudge](#unqueued-work-and-limits-per-session) either.
+user may not ask. Containers that a session starts outside every job have a
+limit and count in the [nudge](#unqueued-work-and-limits-per-session).
 
 ## When a job's TTL runs out
 
@@ -1158,17 +1160,44 @@ The paragraph is short, because every session carries it for its whole life
 whether or not it ever runs a heavy job:
 
 > Job queue: this machine's memory and GPU are shared with other sessions,
-> and work that doesn't fit gets processes killed. Run anything that may
-> use more than about 4 GB of RAM, or any GPU memory, through `<daemon
-> exe> job run --ram <peak> [--vram <peak>] -- <command>`. It waits until
-> the job fits, then runs it. Start it in the background, because the wait
-> can outlast a tool timeout. Work sent to ComfyUI or another shared
-> service needs `--service <name>`. Before your first job read `<daemon
-> exe> job help`: sizes, saving when asked to stop, and services. Never
-> stop, restart or interrupt a shared service, and never kill a process
-> you didn't start, even to free memory: other sessions' work is in them.
-> `<daemon exe> job who <pid>` says whose a process is; leave it alone
-> when the answer is another session or "owner unknown".
+> and work that doesn't fit gets processes killed. Run work that may use
+> more than about 4 GB of RAM, more than 4 CPUs for longer than half a
+> minute, or any GPU memory through `<daemon exe> job run --ram <peak>
+> [--vram <peak>] [--cpus <n>] -- <command>`. What counts is all you have
+> running at once: ten processes of 1 GB are 10 GB, so put the loop that
+> starts them into a script and run that as one job. A job waits until it
+> fits, then runs, and a small one mostly starts at once. Start it in the
+> background, because the wait can outlast a tool timeout. Where you do such
+> work again and again, put `<daemon exe> job run` into its script, so that
+> it queues by itself. What this session runs outside the queue may hold
+> 12 GB of RAM together, and the Docker containers it starts there as much
+> again; past that the kernel kills one of its processes. Before your first
+> job read `<daemon exe> job help`. Never stop, restart or interrupt a
+> shared service, and never kill a process you didn't start, even to free
+> memory: other sessions' work is in them. `<daemon exe> job who <pid>` says
+> whose a process is; leave it alone when the answer is another session or
+> "owner unknown".
+
+With services in the queue, a few sentences on those follow.
+
+**Why it says more than the 4 GB** (since 2026-12-30). In the first 35 hours in
+which the [share](#the-share-of-the-queue) was measured, 69 % of the CPU time and
+86 % of the RAM of agents' work went through the queue, not counting the largest
+job. Four sessions had used four fifths of the CPU time beside it:
+
+- They weighed each process alone. The usual case was four to ten at once, of 1
+  to 2.5 GB each.
+- Nothing asked for CPUs, so a session that used 8.6 core hours with little memory
+  broke no rule.
+- A promise to use the queue from then on didn't last a day in one session. In
+  another the start script got `job run` in it, and the share of its CPU time
+  went from 73 % to 91 %. That is one case, but it costs nothing to ask for.
+- Small jobs don't wait long: of those without a GPU that took under 2 minutes
+  and 8 GB, 76 % started within 2 s, and 14 % waited for more than 30 s.
+
+A hard limit on CPUs outside the queue was put off: jobs were hardly ever short of
+them. It is worth another look if the share of the CPU time, without the largest job, is
+still under 80 % a week after the new note is live.
 
 - **`<daemon exe>`** is the path of the daemon that started the session, as
   in the forum note. A dev daemon's session calls its own daemon, which
@@ -1188,7 +1217,9 @@ whether or not it ever runs a heavy job:
   part of the help about saving only when stops are built. An agent is never
   told to pass an option the daemon would refuse, or to send ComfyUI work
   through a queue that would count only the small submitting client.
-- **The note has a version,** which changes when a capability adds to it.
+- **The note has a version,** which changes when a capability adds to it or the
+  rules change. It says which rules an agent knows, and whether it knows of
+  services.
 
 ### Agents that are already running
 
@@ -1209,6 +1240,10 @@ capability.
   agent is prompted when both are older than the current note. A daemon
   restart therefore doesn't prompt an agent again, and a note that gains a
   capability reaches each running agent one more time.
+- **Other rules alone wait for the user.** An agent that knows the older rules is
+  told the new ones after the next line the user submits to it. Reading them
+  takes a turn with the whole conversation in it, which a session that nobody
+  works in needn't spend.
 - **The note, for good.** A relaunch builds the agent's command line again,
   and the note with it. After a host restart, or when the user restarts a
   session, it is in the instructions.
@@ -2409,10 +2444,11 @@ the processes and the notice):
   the manager, which would do its sessions no good. `scripts/start.sh` and the
   others start the install's own programs outside the cgroup of the session that
   runs them.
-- **Not covered:** GPU memory, containers (Docker's, outside every session), and
-  what a session puts into a systemd unit of its own. Of those, the reminder still
-  counts a scope. A session that ends leaves what detached from it running, in its
-  scope.
+- **Containers have a limit of their own,** see below: Docker runs them outside
+  every session.
+- **Not covered:** GPU memory, and what a session puts into a systemd unit of its
+  own. Of those, the reminder still counts a scope. A session that ends leaves
+  what detached from it running, in its scope.
 - **CPU:** every session has the same weight. Sessions together and jobs together
   have the same as well.
 - **Rolling back:** an older daemon leaves the scopes and their limits, and no
@@ -2421,11 +2457,48 @@ the processes and the notice):
 
 Test: `scripts/session-limits-test.mjs`.
 
+**The limit for containers** (JOBS-3, `jobs/queue/loose.rs`), since 2026-12-30:
+
+- **What it is for.** A container that a session starts outside the queue is in
+  a cgroup of Docker's, so the session's limit doesn't hold it. Early on
+  2026-12-28 the machine ran out of memory and ComfyUI was killed, most likely
+  because of such containers.
+- **Those of one session may hold together what the session may,** 12 GB, in
+  equal parts. Only the ones that are younger than a minute or hold 1 GB take a
+  part, so a few small ones don't cost the large one its room.
+- **Set through Docker** (`POST /containers/<id>/update`), since the cgroup
+  belongs to root. New ones are looked for every second, which reads the cgroup
+  tree and asks Docker only when there is a new one. In that second one can take
+  what it likes.
+- **Never above the limit it was started with,** and when a limit comes down, not
+  closer than 512 MB to what the container holds. So the parts can add up to more
+  than 12 GB for a while.
+- **Whose it is** is told as for [`job who`](#containers): by the `docker run` in
+  the session's cgroup, or else by the folders mounted in it. One that is known
+  only by its folders is left alone while that session has a job, because a job
+  may have started it with `docker run -d` and without the label.
+- **Left alone:** a job's, one that no session is known to have started, and one
+  that is older than 12 hours when the daemon first sees it.
+- **The agent is told** when a process in one was killed at the limit, as for its
+  own processes. Where the container went with it, Docker's `oom` events say so.
+- **Docker can't take a limit off again,** only raise it. A container that turns
+  out to serve something has the whole 12 GB after 12 hours. After a restart of
+  the daemon the limit set here is taken for the container's own, so it isn't
+  raised above that any more. The same goes for one that lives on after a
+  rollback.
+- **Not covered:** what `docker build` uses, Podman, and a Docker that the
+  daemon's user may not ask.
+
+Test: `scripts/session-containers-test.mjs`, with real containers.
+
 **The nudge** (JOBS-3, `session_manager/unqueued.rs`):
 
 - **What counts** is memory the kernel can't drop, of every process below the
-  session's or with its environment. Not a job's, and not a systemd service's:
-  the queue counts those itself. GPU memory isn't looked at.
+  session's or with its environment, and of the containers it started. Not a
+  job's, and not a systemd service's: the queue counts those itself. GPU memory
+  isn't looked at.
+- **It asks for a script that queues itself,** not only for the queue next time,
+  and so does the notice after a kill ([why](#the-note)).
 - **Every 10 s, and at the second look in a row over the limit.** With 750
   processes on the host that is 0.6 % of one core, measured with a debug build.
   Shared memory is counted once, which takes most of a second for a process of
@@ -2439,7 +2512,8 @@ Test: `scripts/session-limits-test.mjs`.
 - **Agents only.** A shell has nobody to tell, and a copilot only reads and
   reviews.
 
-Tests: `scripts/unqueued-work-test.mjs`, and the badge in
+Tests: `scripts/unqueued-work-test.mjs`, containers in
+`scripts/session-containers-test.mjs`, and the badge in
 `scripts/jobs-view-test.mjs`.
 
 **Containers** (`jobs/docker.rs` says whose they are, `jobs/queue/containers.rs`

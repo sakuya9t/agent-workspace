@@ -55,6 +55,13 @@ struct Machine {
     told: Vec<(String, Tell)>,
     docker_asked: u32,
     docker_silent: bool,
+    /// The limits of containers, by id, and how often one was set.
+    boxed: HashMap<String, u64>,
+    boxings: u32,
+    /// Processes the kernel killed, by cgroup.
+    oom_kills: HashMap<String, u64>,
+    /// Docker's own record of that: the container and when.
+    ran_out: Vec<(String, i64)>,
 }
 
 #[derive(Default)]
@@ -108,7 +115,7 @@ impl Host for Fake {
             pids,
             held: m.held.get(cgroup).copied().unwrap_or(0),
             cpu_us: m.cpu_us.get(cgroup).copied().unwrap_or(0),
-            oom_kills: 0,
+            oom_kills: m.oom_kills.get(cgroup).copied().unwrap_or(0),
             frozen: m.frozen.iter().any(|c| c == cgroup),
         })
     }
@@ -199,6 +206,19 @@ impl Host for Fake {
             m.procs.retain(|_, c| *c != format!("/docker/{id}"));
         }
         Ok(())
+    }
+    fn container_limit(&self, cgroup: &str) -> Option<u64> {
+        self.0.lock().boxed.get(cgroup.strip_prefix("/docker/").unwrap()).copied()
+    }
+    fn limit_container(&self, id: &str, max: u64) -> Result<()> {
+        let mut m = self.0.lock();
+        m.boxings += 1;
+        anyhow::ensure!(!m.docker_silent, "timed out");
+        m.boxed.insert(id.into(), max);
+        Ok(())
+    }
+    fn container_ran_out(&self, id: &str, since_ms: i64) -> bool {
+        self.0.lock().ran_out.iter().any(|(c, at)| c == id && *at >= since_ms)
     }
     fn http(&self, method: &str, url: &str, body: Option<&Value>) -> Result<(u16, Vec<u8>)> {
         let mut m = self.0.lock();
@@ -2649,6 +2669,177 @@ fn of_a_container_without_a_job_there_is_what_docker_knows() {
     assert_eq!(stray, Some(Stray { name: "db".into(), by: Some(by), folders: vec!["/work/a".into()] }));
     r.host.0.lock().docker_silent = true;
     assert_eq!(r.q.who(inside).unwrap().2, None);
+}
+
+// ---------- containers outside the queue ----------
+
+/// Seconds go by, in each of which the containers are looked at.
+fn watch(r: &Rig, seconds: i64) {
+    for _ in 0..seconds {
+        r.pass(1000);
+        r.q.watch_containers();
+    }
+}
+
+fn hold(r: &Rig, ids: &[&str]) -> Vec<String> {
+    r.q.limit_containers_of(ids.iter().map(|s| s.to_string()).collect())
+}
+
+/// The limits of these containers, in GB.
+fn boxed<const N: usize>(r: &Rig, ids: [&str; N]) -> [Option<f64>; N] {
+    let m = r.host.0.lock();
+    ids.map(|id| m.boxed.get(id).map(|&b| b as f64 / GB as f64))
+}
+
+fn holds(r: &Rig, id: &str, gb: u64) {
+    r.host.0.lock().held.insert(format!("/docker/{id}"), gb * GB);
+}
+
+#[test]
+fn the_containers_of_a_session_share_what_it_may_hold() {
+    let r = Rig::new();
+    let there = [placed(&r, "a"), placed(&r, "b")];
+    hold(&r, &["a", "b"]);
+    docker_run(&r, &there[0].cgroup, "docker run --rm --name one wine game", "one", 0);
+    watch(&r, 1);
+    assert_eq!(boxed(&r, ["one"]), [Some(12.0)], "within a second");
+    holds(&r, "one", 3);
+    docker_run(&r, &there[0].cgroup, "docker run --rm --name two wine game", "two", 0);
+    docker_run(&r, &there[1].cgroup, "docker run --rm --name other wine game", "other", 0);
+    watch(&r, 1);
+    assert_eq!(boxed(&r, ["one", "two", "other"]), [Some(6.0), Some(6.0), Some(12.0)]);
+
+    // What holds little after a minute leaves its part to the other.
+    let set = r.host.0.lock().boxings;
+    watch(&r, 50);
+    assert_eq!(r.host.0.lock().boxings, set, "nothing changed");
+    watch(&r, 15);
+    assert_eq!(boxed(&r, ["one", "two"]), [Some(12.0), Some(12.0)]);
+
+    // One that holds much isn't killed for a new one, and doesn't get more either.
+    holds(&r, "one", 10);
+    docker_run(&r, &there[0].cgroup, "docker run --rm --name three wine game", "three", 0);
+    watch(&r, 1);
+    assert_eq!(boxed(&r, ["one", "three"]), [Some(10.5), Some(6.0)]);
+    r.host.0.lock().held.insert("/docker/one".into(), 10 * GB + GB / 2);
+    watch(&r, 1);
+    assert_eq!(boxed(&r, ["one"]), [Some(10.5)]);
+}
+
+#[test]
+fn a_container_keeps_a_smaller_limit_of_its_own() {
+    let r = Rig::new();
+    let there = [placed(&r, "a")];
+    hold(&r, &["a"]);
+    r.host.0.lock().boxed.extend([("small".to_string(), 2 * GB), ("large".to_string(), 16 * GB)]);
+    docker_run(&r, &there[0].cgroup, "docker run --name small --memory 2g wine game", "small", 0);
+    docker_run(&r, &there[0].cgroup, "docker run --name large --memory 16g wine game", "large", 15);
+    watch(&r, 2);
+    // It was past its part when it was first seen.
+    assert_eq!(boxed(&r, ["small", "large"]), [Some(2.0), Some(15.5)]);
+    holds(&r, "large", 1);
+    watch(&r, 1);
+    assert_eq!(boxed(&r, ["small", "large"]), [Some(2.0), Some(6.0)]);
+}
+
+#[test]
+fn containers_that_no_session_is_known_to_have_started_are_left_alone() {
+    let r = Rig::new();
+    let there = [placed(&r, "a"), placed(&r, "free")];
+    hold(&r, &["a"]);
+    let (_, cgroup, _) = r.running(&session("a"), ask(24));
+    docker_run(&r, &cgroup, "docker run --rm --name jobs wine game", "jobs", 6);
+    // From the user's own terminal, in a session without a limit, and of another daemon.
+    docker_run(&r, "/elsewhere", "docker run --rm --name mine wine game", "mine", 6);
+    docker_run(&r, &there[1].cgroup, "docker run --rm --name free wine game", "free", 6);
+    docker_run(&r, "/s/asm-session-other.scope", "docker run --rm --name others wine game", "others", 6);
+    // One that a session started, and that has served since before this daemon.
+    docker_run(&r, &there[0].cgroup, "docker run --name db wine game", "db", 6);
+    r.host.0.lock().containers.last_mut().unwrap().created_ms = clock() - 13 * 60 * MIN;
+    for id in ["mine", "others"] {
+        r.host.0.lock().containers.iter_mut().find(|c| c.id == id).unwrap().folders = vec!["a".into()];
+    }
+    watch(&r, 10);
+    r.q.loose_containers(|f| f.first().cloned());
+    watch(&r, 10);
+    assert_eq!(r.host.0.lock().boxings, 0, "{:?}", r.host.0.lock().boxed);
+}
+
+#[test]
+fn one_left_in_the_background_is_known_by_its_folders() {
+    let r = Rig::new();
+    let there = [placed(&r, "a")];
+    hold(&r, &["a"]);
+    let (n, _, pid) = r.running(&session("a"), ask(24));
+    let (by, inside) = docker_run(&r, &there[0].cgroup, "docker run -d --name left wine game", "left", 6);
+    r.gone(by);
+    r.host.0.lock().containers[0].folders = vec!["a".into()];
+    let loose = |r: &Rig| r.q.loose_containers(|f| f.first().cloned());
+    let found = loose(&r);
+    assert_eq!((found.len(), found[0].session.as_str(), found[0].name.as_str()), (1, "a", "left"));
+    assert_eq!((found[0].pid, found[0].held), (inside, 6 * GB));
+    // It could be the job's: that would have to say so with the label.
+    watch(&r, 5);
+    assert_eq!(boxed(&r, ["left"]), [None]);
+    r.gone(pid);
+    watch(&r, 20);
+    assert_eq!((r.state(n), boxed(&r, ["left"])), ("failed".into(), [Some(12.0)]));
+
+    // Twelve hours later it is taken for a server.
+    CLOCK.with(|c| c.set(c.get() + 13 * 60 * MIN));
+    assert_eq!(loose(&r), []);
+}
+
+#[test]
+fn a_session_hears_of_what_was_killed_at_the_limit_of_its_containers() {
+    let r = Rig::new();
+    let there = [placed(&r, "a")];
+    hold(&r, &["a"]);
+    docker_run(&r, &there[0].cgroup, "docker run --rm --name box wine game", "box", 0);
+    let ran_out = |r: &Rig, times| r.host.0.lock().oom_kills.insert("/docker/box".into(), times);
+    // Before there was a limit: that was another's.
+    ran_out(&r, 1);
+    watch(&r, 1);
+    assert_eq!(hold(&r, &["a"]), [""; 0]);
+    // It goes on without that process.
+    ran_out(&r, 2);
+    r.host.0.lock().ran_out.push(("box".into(), clock()));
+    watch(&r, 3);
+    assert_eq!((hold(&r, &["a"]), hold(&r, &["a"])), (vec!["a".to_string()], vec![]), "once");
+    docker_gone(&r, "box");
+    watch(&r, 2);
+    assert_eq!(hold(&r, &["a"]), [""; 0], "that was told");
+
+    // It ends with the process, and its cgroup with it.
+    docker_run(&r, &there[0].cgroup, "docker run --rm --name gone wine game", "gone", 0);
+    watch(&r, 2);
+    r.host.0.lock().ran_out.push(("gone".into(), clock() + 500));
+    docker_gone(&r, "gone");
+    watch(&r, 1);
+    assert_eq!(hold(&r, &["a"]), ["a"]);
+}
+
+#[test]
+fn where_docker_refuses_a_limit_it_isnt_asked_every_second() {
+    let r = Rig::new();
+    let there = [placed(&r, "a")];
+    hold(&r, &["a"]);
+    docker_run(&r, &there[0].cgroup, "docker run --rm --name box wine game", "box", 0);
+    r.q.loose_containers(|_| None);
+    r.host.0.lock().docker_silent = true;
+    watch(&r, 20);
+    assert_eq!(r.host.0.lock().boxings, 1);
+    r.host.0.lock().docker_silent = false;
+    watch(&r, 20);
+    assert_eq!(boxed(&r, ["box"]), [Some(12.0)]);
+
+    // A limit of nothing is none.
+    let r = Rig::with(Settings { session_ram: Some(0), ..Settings::default() });
+    let there = [placed(&r, "a")];
+    hold(&r, &["a"]);
+    docker_run(&r, &there[0].cgroup, "docker run --rm --name box wine game", "box", 0);
+    watch(&r, 5);
+    assert_eq!(r.host.0.lock().boxings, 0);
 }
 
 // ---------- the share of the queue ----------

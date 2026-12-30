@@ -35,6 +35,7 @@ use shared::Shared;
 use stops::{begin_stop, carry_on, helper_of, larger, requeue, runs_again, thaw};
 
 mod containers;
+mod loose;
 mod room;
 pub mod share;
 mod shared;
@@ -150,12 +151,15 @@ pub struct JobQueue {
     changed: watch::Sender<u64>,
     poke: (Mutex<bool>, Condvar),
     poke_services: (Mutex<bool>, Condvar),
+    poke_containers: (Mutex<bool>, Condvar),
     /// Held by whoever looks at the services.
     looking: Mutex<()>,
     /// When the queue's owner was last asked for notices.
     asked_at: Mutex<i64>,
     /// Never locked while `owned` is.
     outside: Mutex<share::Outside>,
+    /// Never locked while `owned` is.
+    loose: Mutex<loose::Containers>,
     /// Wall clock, in ms. Tests set their own.
     clock: fn() -> i64,
 }
@@ -319,9 +323,11 @@ impl JobQueue {
             changed: watch::channel(0).0,
             poke: (Mutex::new(false), Condvar::new()),
             poke_services: (Mutex::new(false), Condvar::new()),
+            poke_containers: (Mutex::new(false), Condvar::new()),
             looking: Mutex::new(()),
             asked_at: Mutex::new(0),
             outside: Mutex::default(),
+            loose: Mutex::default(),
             clock: crate::util::now_millis,
         }
     }
@@ -337,6 +343,8 @@ impl JobQueue {
         self.tick();
         self.every_second("jobs", |q| q.tick(), |q| &q.poke);
         self.every_second("job-services", |q| q.look_at_services(false), |q| &q.poke_services);
+        // Apart, since Docker may take its time to answer.
+        self.every_second("containers", |q| q.watch_containers(), |q| &q.poke_containers);
     }
 
     /// Do `work` once a second, and sooner when poked.

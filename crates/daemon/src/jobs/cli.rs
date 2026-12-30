@@ -126,6 +126,9 @@ Declare the peak, not the average. The last line of a job says what it really
 used: correct the figure where it is written down. Start `run` in the
 background if the wait could outlast a tool timeout. Reserve once, around the
 whole script: a `job run` inside a job uses the outer reservation or is refused.
+So many small processes together are one job: the script that starts them all.
+Work that is done again and again is best started by a script that has `job run`
+in it, so that it is queued whoever starts it.
 
 When the TTL runs out, when the command exits but leaves processes behind, or
 when the job does nothing for a while, check it and answer with `keep` or
