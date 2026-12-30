@@ -1,8 +1,9 @@
 import { useQuery } from "@tanstack/react-query";
-import { ReactNode } from "react";
+import { ReactNode, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { api, JobUse } from "../api";
 import { Target } from "../connectionStore";
+import { Range, RANGES, ShareOverTime } from "./ShareOverTime";
 
 type What = keyof JobUse;
 const WHAT: What[] = ["cpu", "ram", "vram"];
@@ -32,6 +33,10 @@ export function JobShare(p: {
   sessionOf: (j: { session: string | null }) => (() => void) | null;
 }) {
   const { t, i18n } = useTranslation();
+  // One range for all that are open, so that they can be compared.
+  const [range, setRange] = useState<Range>(RANGES[0]);
+  const [open, setOpen] = useState<What[]>([]);
+  const toggle = (w: What) => setOpen((o) => (o.includes(w) ? o.filter((x) => x !== w) : [...o, w]));
   const { data, error } = useQuery({
     queryKey: ["jobs-share", p.daemonId],
     queryFn: () => api.jobsShare(p.target),
@@ -75,13 +80,29 @@ export function JobShare(p: {
           }));
           return (
             <div key={w} className="jobs-gauge jobs-share-now">
-              <div className="jobs-gauge-head">
+              <button
+                type="button"
+                className="jobs-gauge-head"
+                aria-expanded={open.includes(w)}
+                aria-controls={`jobs-share-${w}`}
+                title={t("jobs.share.overTime")}
+                onClick={() => toggle(w)}
+              >
                 <span>
+                  <span className="chevron" aria-hidden="true">
+                    {open.includes(w) ? "▾" : "▸"}
+                  </span>
                   {t(`jobs.share.what.${w}`)} <b>{share(used, w)}</b>
                 </span>
                 {through(used, w) !== null && <span className="dim">{total(used, w)}</span>}
-              </div>
-              <div className="jobs-bar" role="img" aria-label={parts.map((x) => x.says).join(", ")}>
+              </button>
+              {/* The button above is the same for a keyboard. */}
+              <div
+                className="jobs-bar"
+                role="img"
+                aria-label={parts.map((x) => x.says).join(", ")}
+                onClick={() => toggle(w)}
+              >
                 {through(used, w) === null ? (
                   <span className="jobs-part free" style={{ flexGrow: 1 }} />
                 ) : (
@@ -106,6 +127,16 @@ export function JobShare(p: {
                     </span>
                   ))}
                 </div>
+              )}
+              {open.includes(w) && (
+                <ShareOverTime
+                  id={`jobs-share-${w}`}
+                  target={p.target}
+                  daemonId={p.daemonId}
+                  what={w}
+                  range={range}
+                  pick={setRange}
+                />
               )}
             </div>
           );

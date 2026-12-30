@@ -7,8 +7,8 @@ for. Of JOBS-3, the reminder for unqueued work and the badges are live since
 [share of the queue](#the-share-of-the-queue) included; since 2026-12-30 also
 the limit for containers, the new wording of [the note](#the-note) and of the
 reminder, and one Jobs button for all hosts. Built on 2026-12-30 and not live
-yet: a job past the head wait limit no longer holds others back while it has to
-wait for another one ([Order](#order)).
+yet: the share over time, and that a job past the head wait limit no longer
+holds others back while it has to wait for another one ([Order](#order)).
 Backlog rows **JOBS-1**, **JOBS-UI**, **JOBS-2**, **JOBS-3**. Set-up:
 [`setup.md`](setup.md#the-job-queue).
 
@@ -1835,6 +1835,27 @@ tab of the Jobs view show the last 24 hours, each day, and which sessions used
 most outside. The sums are kept by hour and session for 90 days, in the table
 `shares` of the queue's journal. An older daemon leaves the table alone. A daemon that dies loses up to
 a minute of them.
+
+**Over time.** A click on one of the three bars in the Metrics tab opens two
+plots below it, for the last day, 7, 14 or 30: the share that went through the
+queue, in percent, and what is behind it, as the CPUs that were busy or the GB
+that were held on average, through the queue and outside it. A point stands for
+an hour, 6 hours, 12 or a day. The range is one for all bars that are open. The
+line above the plots tells the whole range, or what is under the pointer, the
+finger or the arrow keys.
+
+- `GET /api/jobs/share/hours?since=<ms>` has the sums by the hour, from the one
+  that `since` is in. The page adds them up, because the days it shows are those
+  of the place where it is read.
+- **An hour in which nothing was counted isn't in the answer** (the daemon was
+  off, or it was before there was a count), and the lines have a gap there. An
+  hour in which agents used nothing is in it with zeros. `first` is the oldest
+  hour there is.
+- **Hardly any use has no share.** Where less than 0.1 CPUs or 0.5 GB was used
+  on average, the share has a gap as well: what stands by in the sessions holds
+  some 0.3 GB all night and would draw a line at 0 %.
+- The hour that runs is averaged over the part of it that is over, and is left
+  out for its first five minutes.
 
 ## Several GPUs
 

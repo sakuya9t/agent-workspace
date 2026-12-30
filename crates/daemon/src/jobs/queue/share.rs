@@ -331,6 +331,29 @@ impl JobQueue {
     }
 }
 
+impl JobQueue {
+    /// The same hour by hour, from the one that `since_ms` is in. Hours in which
+    /// nothing was counted are left out: that isn't the same as nothing used.
+    pub fn share_by_hour(&self, since_ms: i64) -> Answer<Value> {
+        let now = self.now();
+        self.host()?;
+        let mut owned = self.owned.lock();
+        let Some(o) = owned.as_mut() else {
+            return Err(JobError::Off(self.off.lock().clone()));
+        };
+        o.tally.write(&o.journal, now).map_err(JobError::Failed)?;
+        let first = o.journal.first_share().map_err(JobError::Failed)?;
+        let hours = o.journal.shares_by_hour(since_ms.div_euclid(HOUR_MS)).map_err(JobError::Failed)?;
+        let hour = |(hour, queued, outside): (i64, Used, Used)| {
+            json!({ "at": hour * HOUR_MS, "queued": queued.rounded(), "outside": outside.rounded() })
+        };
+        Ok(json!({
+            "first": first.map(|h| h * HOUR_MS),
+            "hours": hours.into_iter().map(hour).collect::<Vec<_>>(),
+        }))
+    }
+}
+
 impl Owned {
     /// Services that work for somebody who has no job for it.
     fn used_past_the_queue(&self, now: i64) -> Vec<(String, String)> {

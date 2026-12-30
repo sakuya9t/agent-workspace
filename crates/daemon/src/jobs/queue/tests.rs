@@ -2956,6 +2956,11 @@ fn a_day_with_nothing_but_shells_is_none() {
     let v = r.q.share(7).unwrap();
     assert_eq!((&v["counting"], &v["days"], &v["who"]), (&json!(true), &json!([]), &json!([])));
     assert_eq!(shares(&r), [[0.0; 3]; 2]);
+    // The hour was counted, and agents used nothing in it.
+    let hours = r.q.share_by_hour(0).unwrap()["hours"].clone();
+    let none = json!({ "cpu": 0.0, "ram": 0.0, "vram": 0.0 });
+    assert!(hours.as_array().unwrap().iter().all(|h| h["outside"] == none && h["queued"] == none), "{hours}");
+    assert!(!hours.as_array().unwrap().is_empty());
 }
 
 #[test]
@@ -3138,6 +3143,18 @@ fn the_shares_outlive_the_daemon_and_are_kept_by_day() {
     assert!(days.len() == 2 && (days[0] - 1.0).abs() < 0.12 && (days[1] - 0.5).abs() < 0.02, "{days:?}");
     assert_eq!(shares(&r)[1][1], days[1], "the first day is over");
     assert_eq!(r.q.share(1).unwrap()["days"].as_array().unwrap().len(), 1);
+
+    // By the hour, those that were counted alone.
+    let hour = 60 * MIN;
+    let by_hour = |since: i64| r.q.share_by_hour(since).unwrap();
+    let v = by_hour(clock() - 72 * hour);
+    let hours = v["hours"].as_array().unwrap();
+    let ram: f64 = hours.iter().map(|h| h["outside"]["ram"].as_f64().unwrap()).sum();
+    assert!(hours.len() <= 4 && (ram - days[0] - days[1]).abs() < 0.01, "{v}");
+    assert_eq!((v["first"].as_i64(), hours[0]["at"].as_i64().unwrap() % hour), (hours[0]["at"].as_i64(), 0));
+    let late = by_hour(clock() - hour);
+    assert!(late["hours"].as_array().unwrap().iter().all(|h| h["at"].as_i64().unwrap() > clock() - 2 * hour), "{late}");
+    assert_eq!(late["first"], v["first"]);
 
     CLOCK.with(|c| c.set(c.get() + 91 * 24 * 60 * MIN));
     count(&r, &there);

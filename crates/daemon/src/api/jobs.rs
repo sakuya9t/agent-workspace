@@ -59,6 +59,7 @@ fn routes(prefix: &str) -> Router<AppState> {
         .route(&format!("{prefix}/fit"), post(fit))
         .route(&format!("{prefix}/who"), get(who_is))
         .route(&format!("{prefix}/share"), get(share))
+        .route(&format!("{prefix}/share/hours"), get(share_by_hour))
         .route(&format!("{prefix}/history"), post(history))
         .route(&format!("{prefix}/services"), get(services))
         .route(&format!("{prefix}/services/:name/restart"), post(restart_service))
@@ -484,6 +485,17 @@ struct Days {
 async fn share(State(state): State<AppState>, Query(q): Query<Days>) -> Result<Json<Value>, AppError> {
     let jobs = state.jobs.clone();
     Ok(Json(off(move || jobs.share(q.days.unwrap_or(7))).await?))
+}
+
+#[derive(Deserialize)]
+struct Since {
+    /// Wall clock, in ms.
+    since: i64,
+}
+
+async fn share_by_hour(State(state): State<AppState>, Query(q): Query<Since>) -> Result<Json<Value>, AppError> {
+    let jobs = state.jobs.clone();
+    Ok(Json(off(move || jobs.share_by_hour(q.since)).await?))
 }
 
 // ---------- the user arranges the queue ----------

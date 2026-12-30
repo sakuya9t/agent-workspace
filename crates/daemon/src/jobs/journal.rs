@@ -37,6 +37,17 @@ fn of_agents() -> String {
     format!("who LIKE 'service:%' OR {}", agents.join(" OR "))
 }
 
+/// The columns for [`used_at`], twice: what went through the queue, and what
+/// didn't. `only` narrows the rows down.
+fn both_sums(only: &str) -> String {
+    let of = |q: u8| ["cpu", "ram", "vram"].map(|what| format!("total(CASE WHEN queued = {q}{only} THEN {what} END)"));
+    [of(1), of(0)].concat().join(", ")
+}
+
+fn used_at(r: &rusqlite::Row, at: usize) -> rusqlite::Result<Used> {
+    Ok(Used { cpu: r.get(at)?, ram: r.get(at + 1)?, vram: r.get(at + 2)? })
+}
+
 impl Journal {
     pub fn open(path: &Path) -> Result<Journal> {
         let conn = Connection::open(path)
@@ -229,24 +240,33 @@ impl Journal {
     /// The last `n` days of this host's calendar on which something of an agent's
     /// was counted, oldest first: through the queue, and outside it.
     pub fn shares_by_day(&self, n: u32) -> Result<Vec<(String, Used, Used)>> {
-        let sum = |what: &str, queued: u8| format!("total(CASE queued WHEN {queued} THEN {what} END)");
-        let sums: Vec<String> =
-            [1, 0].iter().flat_map(|&q| ["cpu", "ram", "vram"].map(|what| sum(what, q))).collect();
         let mut stmt = self.conn.prepare(&format!(
             "SELECT date(hour * 3600, 'unixepoch', 'localtime') AS day, {} FROM shares
              WHERE {} GROUP BY day ORDER BY day DESC LIMIT ?1",
-            sums.join(", "),
+            both_sums(""),
             of_agents()
         ))?;
-        let rows = stmt.query_map([n], |r| {
-            let used = |at: usize| -> rusqlite::Result<Used> {
-                Ok(Used { cpu: r.get(at)?, ram: r.get(at + 1)?, vram: r.get(at + 2)? })
-            };
-            Ok((r.get(0)?, used(1)?, used(4)?))
-        })?;
+        let rows = stmt.query_map([n], |r| Ok((r.get(0)?, used_at(r, 1)?, used_at(r, 4)?)))?;
         let mut days: Vec<_> = rows.collect::<rusqlite::Result<_>>()?;
         days.reverse();
         Ok(days)
+    }
+
+    /// What agents used in each hour from this one on, oldest first: through the
+    /// queue, and outside it. An hour in which only others were counted has
+    /// nothing, and one in which nothing was counted isn't in it.
+    pub fn shares_by_hour(&self, from: i64) -> Result<Vec<(i64, Used, Used)>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT hour, {} FROM shares WHERE hour >= ?1 GROUP BY hour ORDER BY hour",
+            both_sums(&format!(" AND ({})", of_agents()))
+        ))?;
+        let rows = stmt.query_map([from], |r| Ok((r.get(0)?, used_at(r, 1)?, used_at(r, 4)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The first hour that was counted and is still kept.
+    pub fn first_share(&self) -> Result<Option<i64>> {
+        Ok(self.conn.query_row("SELECT min(hour) FROM shares", [], |r| r.get(0))?)
     }
 
     /// `node`: the daemon that runs the session.

@@ -877,6 +877,13 @@ export interface JobShare {
   who: { session: string | null; service: string | null; label: string; queued: JobUse; outside: JobUse }[];
 }
 
+/** What sessions used in one hour, which began at `at`. */
+export interface JobShareHour {
+  at: number;
+  queued: JobUse;
+  outside: JobUse;
+}
+
 const jobPost = (t: Target, path: string, body: object = {}) =>
   req<unknown>(t, `/api/jobs/${path}`, { method: "POST", body: JSON.stringify(body) });
 
@@ -895,6 +902,9 @@ export const api = {
       host: { ...r.host, gpus: r.host.gpus.map((g) => ({ ...g, owed: g.owed ?? 0 })) },
     })),
   jobsShare: (t: Target) => req<JobShare>(t, "/api/jobs/share?days=7"),
+  /** Only the hours in which something was counted, oldest first. `first`: the oldest there is. */
+  jobsShareHours: (t: Target, since: number) =>
+    req<{ first: number | null; hours: JobShareHour[] }>(t, `/api/jobs/share/hours?since=${since}`),
   moveJob: (t: Target, num: number, place: number) => jobPost(t, `${num}/move`, { place }),
   holdJob: (t: Target, num: number, held: boolean) => jobPost(t, `${num}/${held ? "hold" : "release"}`),
   setJobPriority: (t: Target, num: number, priority: number) =>
