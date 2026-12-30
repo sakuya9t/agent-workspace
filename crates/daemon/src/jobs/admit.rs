@@ -323,7 +323,9 @@ fn aged(w: &Waiting, limits: &Limits, now: i64) -> bool {
 
 /// Every job that may start now, in the order they were granted. A job further
 /// back starts when it fits, unless it would delay one that is past the head
-/// wait limit or that the user placed.
+/// wait limit or that the user placed. Of those, only the ones that could run
+/// beside each other count: one that has to wait for another of them gains
+/// nothing when the rest is held back for it too.
 pub fn grants(
     host: &HostNow,
     running: &[Running],
@@ -334,28 +336,26 @@ pub fn grants(
     let mut running = running.to_vec();
     let mut waiting: Vec<Waiting> = waiting.iter().filter(|w| !w.held).cloned().collect();
     let mut out = Vec::new();
+    let emptied = once_all_ended(host, &running);
     'next: loop {
         let queue = order(host, &running, &waiting, limits, now);
-        let mut protected: Vec<&Waiting> = Vec::new();
+        // As if they ran already.
+        let mut protected: Vec<Running> = Vec::new();
         for w in &queue {
             let (short, gpu) = host.shortfall(&w.need, &running, limits);
             if !short.is_empty() {
-                let first = w.placed.is_some() || aged(w, limits, now);
-                if first && queue_can_help(host, &w.need, &running, limits) {
-                    protected.push(w);
+                if w.placed.is_some() || aged(w, limits, now) {
+                    // If it doesn't fit even then, it waits for one ahead of
+                    // it, or for something outside the queue.
+                    let (short, gpu) = emptied.shortfall(&w.need, &protected, limits);
+                    if short.is_empty() {
+                        protected.push(just_started(w, gpu));
+                    }
                 }
                 continue;
             }
-            let started = Running {
-                num: w.num,
-                session: w.session.clone(),
-                need: w.need.clone(),
-                held_ram: 0,
-                held_vram: 0,
-                gpu: gpu.clone(),
-            };
             let mut with = running.clone();
-            with.push(started);
+            with.push(just_started(w, gpu.clone()));
             if protected
                 .iter()
                 .any(|p| delays(host, &p.need, &running, &with, limits))
@@ -388,16 +388,26 @@ fn delays(
         .any(|r| lack(&is, r) > lack(&was, r))
 }
 
-/// Whether `need` would fit if every queued job that runs now were over. If
-/// not, something outside the queue is in the way, and holding others back
-/// for it would gain nothing.
-fn queue_can_help(host: &HostNow, need: &Need, running: &[Running], limits: &Limits) -> bool {
+fn just_started(w: &Waiting, gpu: Option<String>) -> Running {
+    Running {
+        num: w.num,
+        session: w.session.clone(),
+        need: w.need.clone(),
+        held_ram: 0,
+        held_vram: 0,
+        gpu,
+    }
+}
+
+/// The host as it would be if every queued job that runs now were over. What
+/// is still taken then is taken by something outside the queue.
+fn once_all_ended(host: &HostNow, running: &[Running]) -> HostNow {
     let mut empty = host.clone();
     empty.ram_free += running.iter().map(|r| r.held_ram).sum::<u64>();
     for g in &mut empty.gpus {
         g.free += on_gpu(running, &g.uuid).map(|r| r.held_vram).sum::<u64>();
     }
-    empty.shortfall(need, &[], limits).0.is_empty()
+    empty
 }
 
 #[cfg(test)]
@@ -556,6 +566,78 @@ mod tests {
         build.queued_at = late;
         let q = [waiting(1, "a", gpu_job), build];
         assert_eq!(started(grants(&h, &[holder], &q, &l, late)), [2]);
+    }
+
+    /// Jobs that have all waited past the limit, and one that came just now.
+    fn aged_and_new(aged: &[Need], new: Need, l: &Limits) -> (Vec<Waiting>, i64) {
+        let late = l.head_wait_ms + 100;
+        let mut q: Vec<Waiting> =
+            aged.iter().enumerate().map(|(i, n)| waiting(i as i64 + 1, "a", n.clone())).collect();
+        q.push(Waiting { queued_at: late, ..waiting(9, "b", new) });
+        (q, late)
+    }
+
+    fn render(ram: u64) -> Need {
+        Need { vram: 9 * GB, ..need(ram) }
+    }
+
+    #[test]
+    fn an_aged_job_that_has_to_wait_for_another_one_holds_nobody_back() {
+        // 2026-12-30: 44 GB to hand out and the GPU taken. A render of 33 GB was
+        // next and one of 50 GB behind it, and a job of 5 GB waited for both.
+        let l = limits();
+        let h = host(52);
+        let mut on_the_gpu = running("x", Need { vram: 4 * GB, ..need(6) }, 6);
+        on_the_gpu.held_vram = 4 * GB;
+        let r = [on_the_gpu.clone(), on_the_gpu];
+        let start = |new: u64, r: &[Running]| {
+            let (q, late) = aged_and_new(&[render(33), render(50)], need(new), &l);
+            started(grants(&h, r, &q, &l, late))
+        };
+        assert_eq!(start(5, &r), [9]);
+        assert!(start(12, &r).is_empty(), "it would leave the next one 32 GB");
+
+        // The first one has started: now it's the turn of the other.
+        let (mut q, late) = aged_and_new(&[render(33), render(50)], need(5), &l);
+        q.remove(0);
+        assert!(grants(&h, &[running("a", render(33), 33)], &q, &l, late).is_empty());
+    }
+
+    #[test]
+    fn aged_jobs_that_can_run_side_by_side_are_all_kept_from_being_delayed() {
+        let l = limits();
+        // 22 GB to hand out, and 62 when job x is over: enough for both. The
+        // first lacks the GPU alone, so that the RAM is kept for the second.
+        let mut h = host(30);
+        h.gpus[0].free = 3 * GB;
+        let mut x = running("x", Need { vram: 9 * GB, ..need(40) }, 40);
+        x.held_vram = 9 * GB;
+        let (q, late) = aged_and_new(&[render(10), need(40)], need(5), &l);
+        assert!(grants(&h, &[x.clone()], &q, &l, late).is_empty());
+        // Not when the second is too large for that.
+        let (q, late) = aged_and_new(&[render(10), need(60)], need(5), &l);
+        assert_eq!(started(grants(&h, &[x], &q, &l, late)), [9]);
+    }
+
+    #[test]
+    fn one_the_user_placed_behind_another_is_no_different() {
+        let l = limits();
+        let r = [running("x", need(40), 40)];
+        // 14 GB to hand out, 54 when job x is over. The new one takes 4.
+        let place = |second: u64| {
+            let mut q = [waiting(1, "a", need(50)), waiting(2, "a", need(second)), waiting(3, "b", need(4))];
+            q[0].placed = Some(0);
+            q[1].placed = Some(1);
+            q.to_vec()
+        };
+        // Whatever takes RAM delays the first, which lacks it.
+        assert!(grants(&host(22), &r, &place(20), &l, 0).is_empty());
+        // One that takes other things doesn't, though the second lacks those.
+        let cpus = |n: u32| Need { cpus: n, ram: 0, ..Default::default() };
+        let mut q = place(20);
+        q[1].need = Need { cpus: 28, ..need(20) };
+        q[2].need = cpus(2);
+        assert_eq!(started(grants(&host(22), &r, &q, &l, 0)), [3]);
     }
 
     #[test]

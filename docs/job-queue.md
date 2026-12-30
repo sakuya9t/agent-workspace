@@ -4,9 +4,11 @@ Status: **JOBS-1, JOBS-UI and JOBS-2 are live** (since 2026-12-27), see
 [As built](#as-built), with ComfyUI as a service that Comfy Studio takes turns
 for. Of JOBS-3, the reminder for unqueued work and the badges are live since
 2026-12-28, the limits for sessions and the
-[share of the queue](#the-share-of-the-queue) included. Built on 2026-12-30 and
-not live yet: the limit for containers, the new wording of [the note](#the-note)
-and of the reminder, and one Jobs button for all hosts.
+[share of the queue](#the-share-of-the-queue) included; since 2026-12-30 also
+the limit for containers, the new wording of [the note](#the-note) and of the
+reminder, and one Jobs button for all hosts. Built on 2026-12-30 and not live
+yet: a job past the head wait limit no longer holds others back while it has to
+wait for another one ([Order](#order)).
 Backlog rows **JOBS-1**, **JOBS-UI**, **JOBS-2**, **JOBS-3**. Set-up:
 [`setup.md`](setup.md#the-job-queue).
 
@@ -232,6 +234,23 @@ exit code of its own. It never waits in the queue. The same check answers
   waits for GPU memory, as long as it leaves the RAM that job needs. The
   limit stops a stream of small jobs from starving a job that needs a lot of
   several resources at once.
+- **Only those that can run side by side.** Several jobs can be past the limit
+  at once. From the front, each is kept from being delayed only if it would fit
+  beside those before it that are, with every running job over. One that
+  wouldn't has to wait for them whatever starts now, so holding small jobs back
+  for it gains nothing. Its turn comes when the one ahead has started.
+
+  | In line, past the limit | Asks, margin included | Kept from being delayed |
+  | --- | --- | --- |
+  | 1 | 33 GB of RAM, 9 GB of GPU memory | yes: it waits for the GPU |
+  | 2 | 50 GB of RAM, 9 GB of GPU memory | no: one GPU holds one of the two |
+
+  With 44 GB to hand out, jobs of up to 11 GB start. Until 2026-12-30 number 2
+  counted as well: it lacked 6 GB, so nothing that takes any RAM started. In a
+  replay of 971 jobs of two days, with 57 GB to hand out, the small ones that
+  waited over 5 minutes went from 11% to 5%, and no large job waited longer.
+  With no limit at all they were 3%, but the longest wait of a job of 24 GB or
+  more went from 40 to 61 minutes.
 - **A wait the queue can't end.** The limit only helps when queued jobs are
   what stands in the way. If the waiting job wouldn't fit even with no queued
   job running and every idle service reclaimed, something outside the queue
@@ -1637,7 +1656,8 @@ stands on the Queue tab when something in there waits for the user.
 - Order alone doesn't decide who starts, because a job further back may
   start when it fits (backfill). A job the user moved to the front is
   therefore treated like one that has waited past the head wait limit: from
-  that moment nothing starts that would delay it.
+  that moment nothing starts that would delay it. Behind another such job that
+  goes for those that can run beside it ([Order](#order)).
 
 ### Start now
 
