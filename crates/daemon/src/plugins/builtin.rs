@@ -53,6 +53,9 @@ impl AgentPlugin for ShellPlugin {
     fn tracks_attention(&self) -> bool {
         false
     }
+    fn takes_ctrl_z(&self) -> bool {
+        true
+    }
     fn build_launch(&self, ctx: &AgentContext) -> Result<LaunchSpec> {
         let command = default_shell();
         let args = if cfg!(target_os = "windows") {
@@ -890,6 +893,9 @@ impl AgentPlugin for CustomCommandPlugin {
     }
     fn detect_binary(&self) -> Option<String> {
         None
+    }
+    fn takes_ctrl_z(&self) -> bool {
+        true
     }
     fn build_launch(&self, ctx: &AgentContext) -> Result<LaunchSpec> {
         let command = ctx

@@ -397,6 +397,15 @@ pick it up**.
   with `?gesturelog=1`, the on-device overlay logs `▸keydown` and `▸text`.
   `scripts/ime-key-test.mjs` plays back a real iOS device's event order, and those of
   Android and macOS input methods. Not yet tried on a phone.
+- **Ctrl-Z froze an agent session** (2026-12-30, daemon-only): the agent gave
+  its terminal back, said "Run `fg` to bring Claude Code back" and stopped
+  reading keys. It is the pty's root process, so there is no shell to run `fg`
+  in, and the kernel drops the SIGTSTP it sends itself, so the process list
+  shows nothing stopped. Claude Code, opencode, pi and agy all do this; codex
+  only redraws. The stream socket (`api/ws.rs`) now drops the key for agents,
+  whichever client sent it. A shell and a custom command still get it
+  (`AgentPlugin::takes_ctrl_z`). To rescue a session frozen before this:
+  `kill -CONT <agent pid>`. `scripts/ctrl-z-test.mjs`.
 - **A session left scrolled back opened in the middle** (2026-12-05, daemon +
   client): a claude session left scrolled back opened mid-history with no ↓
   pill. The pill appeared once you scrolled further up, but then went back only

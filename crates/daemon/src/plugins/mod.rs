@@ -198,6 +198,17 @@ pub trait AgentPlugin: Send + Sync {
         true
     }
 
+    /// Whether this session gets Ctrl-Z. **Off for agent TUIs**: they suspend on
+    /// it, and nothing can bring them back, because the agent is the pty's root
+    /// process with no shell above it to run `fg` in. Claude Code, opencode, pi
+    /// and agy give the terminal back, stop reading it and wait for a SIGCONT
+    /// that never comes, so the session looks frozen (codex notices and just
+    /// redraws). On for a shell, whose job control needs the key, and for a
+    /// custom command, which can be a shell or an ssh to one.
+    fn takes_ctrl_z(&self) -> bool {
+        false
+    }
+
     /// Classify the session's current attention state (working / idle / blocked)
     /// from recent terminal output. `text` is the rendered **visible screen**
     /// when [`attention_uses_screen`](Self::attention_uses_screen) is true, and
@@ -705,6 +716,19 @@ mod tests {
             assert!(reg.get(id).is_some(), "missing builtin {id}");
         }
         assert!(reg.get("does-not-exist").is_none());
+    }
+
+    #[test]
+    fn only_a_shell_and_a_custom_command_get_ctrl_z() {
+        let reg = PluginRegistry::with_builtins();
+        let mut takers: Vec<_> = reg
+            .agents()
+            .iter()
+            .filter(|p| p.takes_ctrl_z())
+            .map(|p| p.id())
+            .collect();
+        takers.sort_unstable();
+        assert_eq!(takers, ["custom_command", "shell"]);
     }
 
     #[test]

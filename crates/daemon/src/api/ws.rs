@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -116,6 +117,18 @@ impl Attachments {
         if released {
             let _ = self.changed.send(());
         }
+    }
+}
+
+/// `data` without the byte Ctrl-Z sends. It can't be part of anything else a
+/// client types: UTF-8 uses it for no other character, and no key's escape
+/// sequence contains it.
+fn without_ctrl_z(data: &[u8]) -> Cow<'_, [u8]> {
+    const CTRL_Z: u8 = 0x1a;
+    if data.contains(&CTRL_Z) {
+        Cow::Owned(data.iter().copied().filter(|&b| b != CTRL_Z).collect())
+    } else {
+        Cow::Borrowed(data)
     }
 }
 
@@ -310,6 +323,21 @@ async fn handle_live(
         }
     });
 
+    // Ctrl-Z is dropped here, not in a client, so no client can freeze an agent
+    // with it: not a phone's Ctrl latch, nor one still running an old bundle.
+    let takes_ctrl_z = state.manager.takes_ctrl_z(&id);
+    let type_in = |data: &[u8]| {
+        let data = if takes_ctrl_z {
+            Cow::Borrowed(data)
+        } else {
+            without_ctrl_z(data)
+        };
+        if !data.is_empty() {
+            let _ = handle.send_input(&data);
+            state.manager.note_interaction(&id, &data);
+        }
+    };
+
     // Inbound: terminal input and resize from this client.
     let reason: &'static str = loop {
         tokio::select! {
@@ -322,16 +350,10 @@ async fn handle_live(
                 // is still there and refreshes the idle deadline above.
                 last_seen.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
                 match msg {
-                    Some(Ok(Message::Binary(b))) => {
-                        let _ = handle.send_input(&b);
-                        state.manager.note_interaction(&id, &b);
-                    }
+                    Some(Ok(Message::Binary(b))) => type_in(&b),
                     Some(Ok(Message::Text(t))) => {
                         match serde_json::from_str::<ClientMsg>(&t) {
-                            Ok(ClientMsg::Input { d }) => {
-                                let _ = handle.send_input(d.as_bytes());
-                                state.manager.note_interaction(&id, d.as_bytes());
-                            }
+                            Ok(ClientMsg::Input { d }) => type_in(d.as_bytes()),
                             Ok(ClientMsg::Resize { rows, cols }) => {
                                 let _ = state.manager.resize_session(&id, rows, cols);
                             }
@@ -441,7 +463,7 @@ fn trimmed_history_marker(omitted: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::Attachments;
+    use super::{without_ctrl_z, Attachments};
     use futures::FutureExt;
     use std::sync::Arc;
     use tokio::sync::Notify;
@@ -504,5 +526,13 @@ mod tests {
         assert_eq!(attachments.next_id(), 1);
         assert_eq!(attachments.next_id(), 2);
         assert_eq!(attachments.next_id(), 3);
+    }
+
+    #[test]
+    fn ctrl_z_is_dropped_and_the_rest_of_the_input_kept() {
+        assert!(without_ctrl_z(b"\x1a").is_empty());
+        assert_eq!(&*without_ctrl_z(b"a\x1ab\x1a\r"), b"ab\r");
+        let other = "\x03\x1b[A\x1b\r撤销".as_bytes();
+        assert_eq!(&*without_ctrl_z(other), other);
     }
 }

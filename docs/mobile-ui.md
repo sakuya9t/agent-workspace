@@ -120,7 +120,7 @@ Terminal screen.
   | `Tab` | `\x09` | completion |
   | `⇧Tab` | `\x1b[Z` | Claude Code auto-accept toggle |
   | `⇧⏎` | `\x1b\r` | soft return — a newline in the agent's composer instead of a send (`SOFT_RETURN`). A soft keyboard cannot type the Shift+Enter chord, so on a phone this button *is* the feature; a hardware keyboard gets the chord itself, claimed in `TerminalView` on every platform |
-  | `Ctrl` | latch: next key → `\x01`–`\x1a` | any control chord; double-tap locks |
+  | `Ctrl` | latch: next key → `\x01`–`\x1a` | any control chord; double-tap locks. The daemon drops `\x1a` (Ctrl-Z) for agent sessions, which it would freeze |
   | `^C` | `\x03` | dedicated because it's the most common chord |
   | `Alt+↑` | `\x1b[1;3A` | open and move forward through Codex's queued follow-up questions |
   | `Alt+↓` | `\x1b[1;3B` | move backward through queued questions and close the question panel |

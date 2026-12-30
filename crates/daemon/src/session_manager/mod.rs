@@ -415,6 +415,17 @@ impl SessionManager {
         self.live.lock().get(id).cloned()
     }
 
+    /// Whether Ctrl-Z typed into session `id` goes to its app (see
+    /// [`crate::plugins::AgentPlugin::takes_ctrl_z`]).
+    pub fn takes_ctrl_z(&self, id: &str) -> bool {
+        self.db
+            .get_session(id)
+            .ok()
+            .flatten()
+            .and_then(|s| self.registry.get(&s.agent_plugin_id))
+            .is_none_or(|p| p.takes_ctrl_z())
+    }
+
     pub fn live_count(&self) -> usize {
         self.live.lock().len()
     }
