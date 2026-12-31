@@ -461,6 +461,8 @@ stay where they are and have no limit.
 | `ASM_JOBS_RESERVE_CPUS` | `4` | CPUs it never hands out |
 | `ASM_JOBS_GPU_SHARED_MAX` | `2` | jobs that may share one GPU |
 | `ASM_JOBS_HEAD_WAIT_MAX` | `10m` | after this wait, nothing may delay a job further |
+| `ASM_JOBS_SMALL_RAM`, `ASM_JOBS_SMALL_CPUS` | `4G`, `4` | a job of at most this much, without a GPU or a service, doesn't wait in line. Each session has one at a time. `ASM_JOBS_SMALL_RAM=0`: every job waits |
+| `ASM_JOBS_SMALL_ALL_RAM` | `8G` | what all such jobs together may declare |
 | `ASM_JOBS_TTL` | `2h` | when a job is reviewed, unless it says otherwise |
 | `ASM_JOBS_TTL_MIN`, `ASM_JOBS_TTL_MAX` | `10m`, `12h` | bounds of what a job may say |
 | `ASM_JOBS_IDLE_REVIEW` | `20m` | a job that does nothing for this long is reviewed early |
@@ -471,7 +473,7 @@ stay where they are and have no limit.
 | `ASM_JOBS_ON_STOP_RAM` | `256M` | for the command that asks a job to save, if it says nothing else |
 | `ASM_JOBS_ON_STUCK` | `ask-then-stop` | when every job waits for memory another holds: `ask`, `stop`, or first the one and then the other |
 | `ASM_JOBS_STUCK_WAIT` | `10m` | how long it asks before it stops one |
-| `ASM_JOBS_FLOOR` | `3G` | free RAM below which nothing more is lent, and a service's job that outgrew its size is stopped |
+| `ASM_JOBS_FLOOR` | `3G` | free RAM below which nothing more is lent and no small job starts, and a service's job that outgrew its size is stopped |
 | `ASM_JOBS_UNQUEUED_RAM` | `5G` | an agent whose session holds this much outside the queue is told to use it. `0`: never |
 | `ASM_JOBS_SESSION_RAM` | `12G`, at most half the RAM | what one session may hold outside the queue. Past it the kernel kills one of the session's processes. The Docker containers it starts there may hold as much again. `0`: no limit |
 | `ASM_JOBS_ALL_SESSIONS_RAM` | a third of the RAM | what all sessions together may always hold. Past it they get only what is free and not owed to a job. `0`: no limit |

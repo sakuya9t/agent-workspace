@@ -20,8 +20,8 @@ use super::admit::{self, ceiling, HostNow, Limits, Need, Running, Short, Waiting
 use super::forward::Owner;
 use super::host::{GpuUse, Group, Host, Manager};
 use super::job::{
-    suggested, After, AtService, Cause, CpuUse, Exit, Grant, Job, Pause, PauseWhy, Proc, Request, Review,
-    Sent, State, Stop, StopBy, StopWhy, MEASURED_MS,
+    suggested, suggested_growing, After, AtService, Cause, CpuUse, Exit, Grant, Job, Pause, PauseWhy, Proc,
+    Request, Review, Sent, State, Stop, StopBy, StopWhy, MEASURED_MS,
 };
 use super::journal::Journal;
 use super::papers::Papers;
@@ -378,6 +378,12 @@ impl JobQueue {
     /// told of it. 0: however much.
     pub fn unqueued_limit(&self) -> u64 {
         self.settings.unqueued_ram
+    }
+
+    /// The most RAM and CPUs of a job that starts past the line, if any does.
+    pub fn small_jobs(&self) -> Option<(u64, u32)> {
+        let s = &self.settings.limits.small;
+        (s.ram > 0 && s.cpus > 0).then_some((s.ram, s.cpus))
     }
 
     /// What sessions may hold outside the queue, as things are now. Whether they
@@ -789,7 +795,7 @@ impl JobQueue {
     }
 
     /// Whether a job like this would start now, wait, or never run.
-    pub fn fit(&self, request: &Request) -> Answer<Value> {
+    pub fn fit(&self, caller: &Caller, request: &Request) -> Answer<Value> {
         self.look_at_services(request.service.is_some());
         self.pass(true);
         self.read(|o| {
@@ -802,10 +808,22 @@ impl JobQueue {
             if let Some(why) = o.now.never(&need, &self.settings.limits) {
                 return Ok(json!({ "fit": "never", "why": why }));
             }
-            let (short, _) = o.now.shortfall(&o.beside(&request, need), &o.running(), &self.settings.limits);
+            let (limits, running) = (&self.settings.limits, o.running());
+            let w = Waiting {
+                num: 0,
+                session: caller.session.clone().unwrap_or_default(),
+                need: o.beside(&request, need),
+                priority: 0,
+                queued_at: 0,
+                held: false,
+                placed: None,
+                declared: declared(&request, request.ram),
+            };
+            let (short, _) = o.now.shortfall(&w.need, &running, limits);
+            let now = short.is_empty() || admit::past_the_line(&o.now, &w, &running, &[], limits);
             Ok(match o.slot(&request, None) {
                 Some(taken) => json!({ "fit": "later", "why": taken.text }),
-                None if short.is_empty() => json!({ "fit": "now" }),
+                None if now => json!({ "fit": "now" }),
                 None => json!({ "fit": "later", "why": lacks(&short) }),
             })
         })
@@ -1651,6 +1669,11 @@ fn need_for(r: &Request) -> Need {
     }
 }
 
+/// The RAM of a job that isn't a service's.
+fn declared(r: &Request, ram: u64) -> Option<u64> {
+    r.service.is_none().then_some(ram)
+}
+
 fn need_of(j: &Job) -> Need {
     Need {
         ram: j.most_ram() + j.request.on_stop_ram.unwrap_or(0),
@@ -1806,7 +1829,11 @@ impl Size {
 
 impl Known {
     fn ask_ram(&self) -> u64 {
-        suggested(if self.growing { self.ram + self.ram / 4 } else { self.ram })
+        if self.growing {
+            suggested_growing(self.ram)
+        } else {
+            suggested(self.ram)
+        }
     }
     fn ask_vram(&self) -> u64 {
         if self.vram == 0 {
@@ -1915,7 +1942,7 @@ impl Owned {
         let next = Size {
             ram: if ram { Some(larger(job.peak_ram, limits, self.now.ram_total).max(job.ram)) } else { asked.ram },
             vram: if vram {
-                Some(suggested(job.peak_vram + job.peak_vram / 4).min(gpu).max(job.vram))
+                Some(suggested_growing(job.peak_vram).min(gpu).max(job.vram))
             } else {
                 asked.vram
             },
@@ -2064,6 +2091,7 @@ impl Owned {
                     num: j.num,
                     session: j.session.clone().unwrap_or_default(),
                     need: need_of(j),
+                    declared: declared(&j.request, j.ram),
                     held_ram: service.map_or(live.map_or(0, |l| l.held), |s| s.held),
                     held_vram: service.map_or(live.map_or(0, |l| l.vram), |s| s.vram),
                     gpu: j.gpu.clone(),
@@ -2261,14 +2289,15 @@ impl Owned {
             self.settle_overruns(host, set, now);
             self.look_for_stuck(set, now);
         }
-        if self.manager.up && !self.held_all && look.memory.is_some() && self.starving.ram.is_empty() {
+        let growing = self.growing(&set.limits).filter(|_| self.manager.up && !self.held_all && look.memory.is_some());
+        if let Some(growing) = growing {
             let mut left = self.now.clone();
             for g in &mut left.gpus {
                 if self.starving.vram.iter().any(|(uuid, _)| *uuid == g.uuid) {
                     g.free = 0;
                 }
             }
-            for g in admit::grants(&left, &self.running(), &self.waiting(), &set.limits, now) {
+            for g in admit::grants(&growing, &left, &self.running(), &self.waiting(), &set.limits, now) {
                 // Two jobs for one service may both have fit.
                 let Some(request) = self.jobs.iter().find(|j| j.num == g.num).map(|j| j.request.clone()) else {
                     continue;
@@ -2308,6 +2337,7 @@ impl Owned {
                     || j.after.is_some_and(|a| self.keeps_out(&a))
                     || self.slot(&j.request, but).is_some(),
                 placed: j.placed,
+                declared: declared(&j.request, j.ram),
             })
             .collect()
     }
@@ -2383,6 +2413,19 @@ impl Owned {
                     format!("{}:{}", kinds.join("-"), holders.join("-")),
                     format!("{} ({by})", lacks(&short)),
                 )
+            };
+            // Why a small job waits all the same.
+            let small = |declared, need| set.limits.small.size(declared, need).is_some();
+            let own = running.iter().find(|r| r.session == w.session && small(r.declared, &r.need));
+            let waits = match own {
+                Some(r) if !w.held && self.manager.up && !self.held_all && small(w.declared, &w.need) => (
+                    format!("{}/{}", waits.0, r.num),
+                    format!(
+                        "{}. Past the line a session has one small job at a time, and job {} is that",
+                        waits.1, r.num
+                    ),
+                ),
+                _ => waits,
             };
             let live = self.live.entry(w.num).or_default();
             changed |= live.place != i + 1;

@@ -53,6 +53,7 @@ async function main() {
     ASM_JOBS_RESERVE_CPUS: "1",
     ASM_JOBS_TTL_MIN: "1s",
     ASM_JOBS_STOP_GRACE: "3s",
+    ASM_JOBS_SMALL_RAM: "0", // these are small, and are to wait
   });
   const chrome = await sb.startChrome();
   const page = await chrome.openPage(`${sb.http}/`);

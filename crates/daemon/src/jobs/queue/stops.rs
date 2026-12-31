@@ -267,7 +267,7 @@ pub(super) fn settle(job: &mut Job, host: &dyn Host, papers: &Papers, limits: &L
 /// What to reserve for a job that reached `peak` and was still growing.
 pub(super) fn larger(peak: u64, limits: &Limits, total: u64) -> u64 {
     let most = total.saturating_sub(limits.reserve_ram) / 11 * 10;
-    suggested(peak + peak / 4).min(most)
+    suggested_growing(peak).min(most)
 }
 
 /// Back in line as a job submitted now, with the reservation it has.

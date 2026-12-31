@@ -1149,7 +1149,7 @@ fn a_daemon_that_may_not_keep_the_queue_never_takes_it() {
     q.tick();
     let pid = r.pid("/session");
     assert!(matches!(q.list(), Err(JobError::Off(why)) if why.contains("no ASM daemon keeps")));
-    assert!(matches!(q.fit(&ask(1)), Err(JobError::Off(_))));
+    assert!(matches!(q.fit(&user(), &ask(1)), Err(JobError::Off(_))));
     assert!(matches!(q.submit(&user(), ask(1), pid), Err(JobError::Off(_))));
     assert!(!r.dir.join("free.owner").exists() && !r.dir.join("free.sqlite3").exists());
 }
@@ -1259,10 +1259,10 @@ fn without_room_it_is_paused_and_goes_on_before_anything_new_starts() {
     let v = r.view(grows.n);
     assert_eq!((v["paused"]["by"].as_str(), v["state"].as_str()), (Some("room"), Some("running")));
     assert!(r.typed_texts().is_empty(), "it may pass");
-    let small = r.submit(&a, ask(1));
+    let next = r.submit(&a, ask(5));
     r.pass(15_000);
-    assert_eq!(r.state(small), "queued");
-    assert!(r.view(small)["waits"]["text"].as_str().unwrap().contains("outgrew its reservation"));
+    assert_eq!(r.state(next), "queued");
+    assert!(r.view(next)["waits"]["text"].as_str().unwrap().contains("outgrew its reservation"));
     let told = r.typed_texts();
     assert!(told.len() == 1 && told[0].contains("is paused"), "{told:?}");
     r.work(&first.cgroup);
@@ -1277,7 +1277,57 @@ fn without_room_it_is_paused_and_goes_on_before_anything_new_starts() {
     let v = r.view(grows.n);
     assert!(v["paused"].is_null() && v["ram"].as_u64().unwrap() > 11 * GB, "{v}");
     assert!(v["ttl_left_ms"].as_i64().unwrap() - due > 59 * MIN, "standing still takes no time");
-    assert_eq!(r.state(small), "starting");
+    assert_eq!(r.state(next), "starting");
+}
+
+#[test]
+fn a_session_has_one_small_job_that_waits_for_nobody() {
+    let r = Rig::new();
+    let (a, b) = (session("a"), session("b"));
+    let render = r.runs(&a, ask(40));
+    // 1 GB is left beside the 8 kept back, and the 4 owed to the render.
+    r.holds(&render, 40 * GB, 13 * GB);
+    let next = r.submit(&b, ask(20));
+    r.pass(1000);
+    assert_eq!(r.state(next), "queued");
+    let fits = |who: &Caller, ram| r.q.fit(who, &ask(ram)).unwrap()["fit"].as_str().unwrap().to_string();
+    assert_eq!([fits(&b, 4), fits(&b, 5)], ["now", "later"]);
+
+    let small = r.runs(&b, ask(4));
+    r.holds(&small, GB, 12 * GB);
+    let more = r.submit(&b, ask(1));
+    r.pass(1000);
+    assert_eq!(r.state(more), "queued");
+    let why = r.view(more)["waits"]["text"].as_str().unwrap().to_string();
+    assert!(why.contains(&format!("one small job at a time, and job {} is that", small.n)), "{why}");
+    assert!(!r.view(next)["waits"]["text"].as_str().unwrap().contains("small job"), "that is no way for this one");
+    assert_eq!([fits(&b, 1), fits(&a, 1)], ["later", "now"]);
+
+    r.ends(&b, &small, 0);
+    r.host.0.lock().free = 13 * GB;
+    r.pass(1000);
+    assert_eq!((r.state(more), r.state(next)), ("starting".into(), "queued".into()));
+}
+
+#[test]
+fn a_small_job_that_outgrew_that_doesnt_keep_the_others_from_starting() {
+    let r = Rig::new();
+    let (a, b, c) = (session("a"), session("b"), session("c"));
+    let render = r.runs(&a, ask(40));
+    r.holds(&render, 40 * GB, 13 * GB);
+    let grows = r.runs(&b, ask(2));
+    r.holds(&grows, 2 * GB + 5, 11 * GB);
+    r.pass(1000);
+    assert!(r.frozen(&grows), "the reserve isn't for that");
+    let (small, large) = (r.submit(&c, ask(1)), r.submit(&c, ask(5)));
+    r.pass(1000);
+    assert_eq!((r.state(small), r.state(large)), ("starting".into(), "queued".into()));
+
+    // With the render over there is room, and the one that waits for it is first.
+    r.ends(&a, &render, 0);
+    r.host.0.lock().free = 51 * GB;
+    r.pass(1000);
+    assert!(!r.frozen(&grows));
 }
 
 #[test]

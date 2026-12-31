@@ -25,6 +25,7 @@ const env = (sb, more) => ({
   XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR,
   ASM_JOBS_DIR: join(sb.tmp, "jobs"),
   ASM_JOBS_TTL_MIN: "1s",
+  ASM_JOBS_SMALL_RAM: "0", // these are small, and are to wait
   ...more,
 });
 const TIGHT = env(tight, {

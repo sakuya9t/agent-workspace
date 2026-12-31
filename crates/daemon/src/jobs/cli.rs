@@ -99,6 +99,12 @@ Options of run, for a job that may have to stop for others:
   --on-stop-ram S   what C may take (default 256M)
   --stop-grace D    time to save before it is killed (default 2m, at most 10m)
 
+A small job doesn't wait in line: one with at most 4 GB of RAM and 4 CPUs, and
+without GPU memory or a service. Each session can have one of those running at a
+time, and all sessions together 8 GB of them. It starts at once, unless memory is
+nearly out. So there is nothing to gain by making work smaller to keep it out of
+the queue. Whatever keeps a CPU busy for longer than half a minute belongs in it.
+
 A job that outgrows its --ram gets more while there is room. When there is none
 it is paused: it keeps what it holds, stops growing, and goes on by itself when
 another job ends. If every running job waits like that, one is stopped. Rather

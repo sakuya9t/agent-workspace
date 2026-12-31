@@ -251,9 +251,13 @@ struct Fit {
     request: Request,
 }
 
-async fn fit(State(state): State<AppState>, Json(body): Json<Fit>) -> Result<Json<Value>, AppError> {
+async fn fit(
+    State(state): State<AppState>,
+    Asking(caller): Asking,
+    Json(body): Json<Fit>,
+) -> Result<Json<Value>, AppError> {
     let jobs = state.jobs.clone();
-    Ok(Json(off(move || jobs.fit(&body.request)).await?))
+    Ok(Json(off(move || jobs.fit(&caller, &body.request)).await?))
 }
 
 /// The last runs of the job a request describes: only its name, command and

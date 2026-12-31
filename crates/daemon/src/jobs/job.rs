@@ -533,7 +533,7 @@ impl Job {
             if self.outgrew && what == "RAM" {
                 s += &format!(
                     ". It was still growing, so its true peak isn't known: ask for at least {}",
-                    size(suggested(peak + peak / 4))
+                    size(suggested_growing(peak))
                 );
             } else if peak > asked {
                 let over = (peak - asked) * 100 / asked.max(1);
@@ -578,11 +578,28 @@ impl Job {
     }
 }
 
-/// A peak plus 10%, rounded up to a figure one would type.
+/// The most that is asked for beyond a peak that was measured.
+const MOST_MARGIN: u64 = 2 << 30;
+
+/// A peak plus 10%, rounded up to a figure one would type, and at most
+/// [`MOST_MARGIN`] more than the peak. A tenth of a large job is what several
+/// small ones need, and large jobs don't vary by that much.
 pub(super) fn suggested(peak: u64) -> u64 {
-    let want = peak + peak / 10;
+    let (want, step) = a_tenth_more(peak);
+    want.min((peak + MOST_MARGIN) / step * step)
+}
+
+/// The same for a job that was ended at `reached` while it still grew. How far it
+/// would have gone isn't known, so it gets a quarter more, and all of the 10%.
+pub(super) fn suggested_growing(reached: u64) -> u64 {
+    a_tenth_more(reached + reached / 4).0
+}
+
+/// Rounded up, and to what.
+fn a_tenth_more(ram: u64) -> (u64, u64) {
+    let want = ram + ram / 10;
     let step = if want > 2 << 30 { 1 << 30 } else { 128 << 20 };
-    want.div_ceil(step) * step
+    (want.div_ceil(step) * step, step)
 }
 
 #[cfg(test)]
@@ -683,6 +700,14 @@ mod tests {
             None,
             "a render that uses 13 to 17 alone, beside another on the same GPU"
         );
+    }
+
+    #[test]
+    fn what_is_asked_for_beyond_a_peak_is_a_tenth_and_at_most_2_gb() {
+        const GB: u64 = 1 << 30;
+        assert_eq!([1, 12, 20, 46].map(|n| suggested(n * GB) / (128 << 20)), [9, 14 * 8, 22 * 8, 48 * 8]);
+        assert_eq!(suggested(45 * GB + 700 * (1 << 20)), 47 * GB);
+        assert_eq!(suggested_growing(40 * GB), 55 * GB, "its peak isn't known");
     }
 
     #[test]

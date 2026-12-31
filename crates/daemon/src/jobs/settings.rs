@@ -1,7 +1,7 @@
 //! The queue's limits. Defaults are the ones docs/job-queue.md proposes; each
 //! can be set in the environment (`ASM_JOBS_RESERVE_RAM=8G`, …).
 
-use super::admit::Limits;
+use super::admit::{Limits, Small};
 use super::units::{parse_duration, parse_size};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -54,6 +54,7 @@ impl Default for Settings {
                 reserve_cpus: 4,
                 gpu_shared_max: 2,
                 head_wait_ms: 10 * MIN,
+                small: Small { ram: 4 << 30, cpus: 4, all_ram: 8 << 30, floor: 3 << 30 },
             },
             ttl_ms: 120 * MIN,
             ttl_min_ms: 10 * MIN,
@@ -99,6 +100,9 @@ impl Settings {
         size("ON_STOP_RAM", &mut s.on_stop_ram)?;
         size("FLOOR", &mut s.floor)?;
         size("UNQUEUED_RAM", &mut s.unqueued_ram)?;
+        size("SMALL_RAM", &mut s.limits.small.ram)?;
+        size("SMALL_ALL_RAM", &mut s.limits.small.all_ram)?;
+        s.limits.small.floor = s.floor;
         for (name, to) in [("SESSION_RAM", &mut s.session_ram), ("ALL_SESSIONS_RAM", &mut s.all_sessions_ram)] {
             let mut given = u64::MAX;
             size(name, &mut given)?;
@@ -117,8 +121,10 @@ impl Settings {
         time("STOP_GRACE", &mut s.stop_grace_ms)?;
         time("STOP_GRACE_MAX", &mut s.stop_grace_max_ms)?;
         time("STUCK_WAIT", &mut s.stuck_wait_ms)?;
-        if let Some((key, v)) = value("RESERVE_CPUS") {
-            s.limits.reserve_cpus = v.trim().parse().map_err(|_| format!("{key}: `{v}` isn't a number"))?;
+        for (name, to) in [("RESERVE_CPUS", &mut s.limits.reserve_cpus), ("SMALL_CPUS", &mut s.limits.small.cpus)] {
+            if let Some((key, v)) = value(name) {
+                *to = v.trim().parse().map_err(|_| format!("{key}: `{v}` isn't a number"))?;
+            }
         }
         if let Some((key, v)) = value("GPU_SHARED_MAX") {
             s.limits.gpu_shared_max = v
@@ -177,11 +183,15 @@ mod tests {
             "ASM_JOBS_ON_NO_ANSWER" => Some("stop".into()),
             "ASM_JOBS_SESSION_RAM" => Some("20G".into()),
             "ASM_JOBS_ALL_SESSIONS_RAM" => Some("0".into()),
+            "ASM_JOBS_SMALL_RAM" => Some("0".into()),
+            "ASM_JOBS_SMALL_CPUS" => Some("2".into()),
+            "ASM_JOBS_FLOOR" => Some("1G".into()),
             _ => None,
         })
         .unwrap();
         assert_eq!((s.session_ram, s.all_sessions_ram), (Some(20 << 30), Some(0)));
         assert_eq!((s.limits.reserve_ram, s.limits.reserve_vram), (2 << 30, 0));
+        assert_eq!(s.limits.small, Small { ram: 0, cpus: 2, all_ram: 8 << 30, floor: 1 << 30 });
         assert!(s.stop_on_no_answer);
         assert_eq!(s.ttl(Some(5)), 1_000);
         assert_eq!(s.ttl(None), 120 * MIN);

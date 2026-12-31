@@ -31,6 +31,7 @@ impl SessionManager {
             command: format!("{} job", shell_word(&api.cli.to_string_lossy())),
             services: jobs.service_names(),
             session_limit: self.session_limit(),
+            small: jobs.small_jobs(),
         })
     }
 
@@ -113,7 +114,7 @@ impl SessionManager {
             } else {
                 if !rules {
                     let rules = workspace_instructions::jobs_rules(&note);
-                    news.push(format!("What belongs in the job queue is now said more exactly. {rules}"));
+                    news.push(format!("What belongs in the job queue has changed. {rules}"));
                 }
                 if let Some(services) = services {
                     news.push(format!("The job queue now takes work for shared services too. {services}"));

@@ -25,6 +25,19 @@ pub struct Limits {
     pub reserve_cpus: u32,
     pub gpu_shared_max: usize,
     pub head_wait_ms: i64,
+    pub small: Small,
+}
+
+/// Which jobs start past the line.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Small {
+    /// The most one declares. 0: every job waits in line.
+    pub ram: u64,
+    pub cpus: u32,
+    /// The most that all small jobs that run have declared together.
+    pub all_ram: u64,
+    /// The RAM that stays free beside them, in place of the reserve.
+    pub floor: u64,
 }
 
 impl Limits {
@@ -86,6 +99,9 @@ pub struct Running {
     pub held_vram: u64,
     /// The GPU it was given, if it asked for one.
     pub gpu: Option<String>,
+    /// The RAM it declared, without the margin. `None`: it works in a service,
+    /// and is never a small job.
+    pub declared: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -99,6 +115,9 @@ pub struct Waiting {
     pub held: bool,
     /// Where the user put it. Placed jobs come first, lowest first.
     pub placed: Option<i64>,
+    /// The RAM it declared, without the margin. `None`: it works in a service,
+    /// and is never a small job.
+    pub declared: Option<u64>,
 }
 
 /// A resource a job is short of.
@@ -118,6 +137,14 @@ pub type Shortfall = Vec<(Short, u64)>;
 pub struct Grant {
     pub num: i64,
     pub gpu: Option<String>,
+}
+
+impl Small {
+    /// What a job declared, if it is a small one. One that has grown out of that
+    /// got its room as any other job does.
+    pub fn size(&self, declared: Option<u64>, need: &Need) -> Option<u64> {
+        declared.filter(|&ram| ram <= self.ram && self.ram > 0 && need.cpus <= self.cpus && !need.gpu())
+    }
 }
 
 impl HostNow {
@@ -325,8 +352,13 @@ fn aged(w: &Waiting, limits: &Limits, now: i64) -> bool {
 /// back starts when it fits, unless it would delay one that is past the head
 /// wait limit or that the user placed. Of those, only the ones that could run
 /// beside each other count: one that has to wait for another of them gains
-/// nothing when the rest is held back for it too.
+/// nothing when the rest is held back for it too. A small job may start whoever
+/// is in line ([`past_the_line`]).
+///
+/// The running jobs in `growing` wait for room to become as large as they are
+/// given there. While there are any, only small jobs start.
 pub fn grants(
+    growing: &[Running],
     host: &HostNow,
     running: &[Running],
     waiting: &[Waiting],
@@ -340,11 +372,18 @@ pub fn grants(
     'next: loop {
         let queue = order(host, &running, &waiting, limits, now);
         // As if they ran already.
-        let mut protected: Vec<Running> = Vec::new();
+        let mut protected: Vec<Running> = growing.to_vec();
         for w in &queue {
             let (short, gpu) = host.shortfall(&w.need, &running, limits);
-            if !short.is_empty() {
-                if w.placed.is_some() || aged(w, limits, now) {
+            let mut with = running.clone();
+            with.push(just_started(w, gpu.clone()));
+            let in_turn = growing.is_empty()
+                && short.is_empty()
+                && !protected
+                    .iter()
+                    .any(|p| delays(host, &p.need, &running, &with, limits));
+            if !in_turn && !past_the_line(host, w, &running, &protected, limits) {
+                if !short.is_empty() && (w.placed.is_some() || aged(w, limits, now)) {
                     // If it doesn't fit even then, it waits for one ahead of
                     // it, or for something outside the queue.
                     let (short, gpu) = emptied.shortfall(&w.need, &protected, limits);
@@ -352,14 +391,6 @@ pub fn grants(
                         protected.push(just_started(w, gpu));
                     }
                 }
-                continue;
-            }
-            let mut with = running.clone();
-            with.push(just_started(w, gpu.clone()));
-            if protected
-                .iter()
-                .any(|p| delays(host, &p.need, &running, &with, limits))
-            {
                 continue;
             }
             out.push(Grant { num: w.num, gpu });
@@ -370,6 +401,44 @@ pub fn grants(
         }
         return out;
     }
+}
+
+/// Whether a small job starts although it isn't its turn, or only the reserve
+/// has room for it. Each session has one such job at a time, and all of them
+/// have [`Small::all_ram`]. A session may use as much beside the queue, so when
+/// small jobs had to wait for a render of 50 GB, that is where they went.
+pub fn past_the_line(
+    host: &HostNow,
+    w: &Waiting,
+    running: &[Running],
+    protected: &[Running],
+    limits: &Limits,
+) -> bool {
+    let size = |r: &Running| limits.small.size(r.declared, &r.need);
+    let Some(ram) = limits.small.size(w.declared, &w.need) else { return false };
+    let has_one = |num: i64, session: &str| {
+        running.iter().any(|r| r.num != num && r.session == session && size(r).is_some())
+    };
+    let all: u64 = running.iter().filter_map(size).sum();
+    if has_one(w.num, &w.session) || all + ram > limits.small.all_ram {
+        return false;
+    }
+    let to_the_floor = Limits {
+        reserve_ram: limits.small.floor.min(limits.reserve_ram),
+        reserve_cpus: 0,
+        ..limits.clone()
+    };
+    if !host.shortfall(&w.need, running, &to_the_floor).0.is_empty() {
+        return false;
+    }
+    // One that only small jobs keep waiting has its turn first, or a stream of
+    // them could keep it waiting for good. Not a small one that waits for the
+    // one its own session has.
+    !protected.iter().filter(|p| size(p).is_none() || !has_one(p.num, &p.session)).any(|p| {
+        let (over, left): (Vec<Running>, Vec<Running>) =
+            running.iter().cloned().partition(|r| size(r).is_some() || r.num == p.num);
+        once_all_ended(host, &over).shortfall(&p.need, &left, limits).0.is_empty()
+    })
 }
 
 /// Whether `need` lacks more of anything once `after` runs than it does now.
@@ -396,6 +465,7 @@ fn just_started(w: &Waiting, gpu: Option<String>) -> Running {
         held_ram: 0,
         held_vram: 0,
         gpu,
+        declared: w.declared,
     }
 }
 
@@ -423,6 +493,7 @@ mod tests {
             reserve_cpus: 4,
             gpu_shared_max: 2,
             head_wait_ms: 600_000,
+            small: Small { ram: 4 * GB, cpus: 4, all_ram: 8 * GB, floor: 3 * GB },
         }
     }
 
@@ -457,6 +528,7 @@ mod tests {
             held_ram: held * GB,
             held_vram: 0,
             gpu,
+            declared: None,
         }
     }
 
@@ -469,7 +541,21 @@ mod tests {
             queued_at: num,
             held: false,
             placed: None,
+            declared: None,
         }
+    }
+
+    /// One that is small if its size allows it.
+    fn own(num: i64, session: &str, need: Need) -> Waiting {
+        Waiting { declared: Some(need.ram), ..waiting(num, session, need) }
+    }
+
+    fn small(num: i64, session: &str, ram: u64) -> Waiting {
+        own(num, session, need(ram))
+    }
+
+    fn grants(host: &HostNow, running: &[Running], waiting: &[Waiting], limits: &Limits, now: i64) -> Vec<Grant> {
+        super::grants(&[], host, running, waiting, limits, now)
     }
 
     fn started(g: Vec<Grant>) -> Vec<i64> {
@@ -617,6 +703,81 @@ mod tests {
         // Not when the second is too large for that.
         let (q, late) = aged_and_new(&[render(10), need(60)], need(5), &l);
         assert_eq!(started(grants(&h, &[x], &q, &l, late)), [9]);
+    }
+
+    #[test]
+    fn a_small_job_starts_past_the_line_and_out_of_the_reserve() {
+        // 2026-12-30: a render holds the RAM, 1 GB is left beside the reserve,
+        // and jobs of 4 GB waited for half an hour behind one that lacks more.
+        let l = limits();
+        let render = running("x", render(51), 51);
+        let late = l.head_wait_ms + 100;
+        let start = |free: u64, r: &[Running], new: &[Waiting]| {
+            let mut q = vec![waiting(1, "a", need(12))];
+            q.extend(new.iter().cloned());
+            started(grants(&host(free), r, &q, &l, late))
+        };
+        let r = [render.clone()];
+        assert_eq!(start(9, &r, &[small(2, "b", 4)]), [2]);
+        assert!(start(9, &r, &[small(2, "b", 5)]).is_empty(), "too large for that");
+        assert!(start(9, &r, &[own(2, "b", Need { cpus: 5, ..need(1) })]).is_empty(), "too many CPUs");
+        assert!(start(9, &[], &[own(2, "b", Need { vram: GB, ..need(4) })]).is_empty(), "it uses the GPU");
+        assert!(start(9, &r, &[waiting(2, "b", need(4))]).is_empty(), "it works in a service");
+
+        // Down to 3 GB, whatever the reserve is.
+        assert_eq!(start(7, &r, &[small(2, "b", 4)]), [2]);
+        assert!(start(6, &r, &[small(2, "b", 4)]).is_empty());
+        // Two sessions have one each, up to 8 GB for all. One session has one.
+        assert_eq!(start(16, &r, &[small(2, "b", 4), small(3, "b", 1), small(4, "c", 4), small(5, "d", 1)]), [2, 4]);
+
+        // The CPUs kept back are for them too, but no more than there are.
+        let cpus = running("y", Need { cpus: 27, ..need(0) }, 0);
+        let four = |n, s| own(n, s, Need { cpus: 4, ..need(1) });
+        assert_eq!(start(9, &[render, cpus], &[four(2, "b"), four(3, "c")]), [2]);
+    }
+
+    #[test]
+    fn a_job_that_waits_for_small_ones_only_isnt_kept_waiting_by_more_of_them() {
+        let l = limits();
+        let one = |s: &str| Running { declared: Some(4 * GB), ..running(s, need(4), 4) };
+        let late = l.head_wait_ms + 100;
+        let start = |asks: u64| {
+            // 6 GB to hand out, and 10 without the small job that runs.
+            let new = Waiting { queued_at: late, ..small(2, "c", 4) };
+            started(grants(&host(14), &[one("b")], &[waiting(1, "a", need(asks)), new], &l, late))
+        };
+        assert!(start(10).is_empty(), "it's next once that one has ended");
+        assert_eq!(start(11), [2], "it waits for something else");
+        // One that hasn't waited long isn't there yet.
+        let q = [waiting(1, "a", need(10)), small(2, "c", 4)];
+        assert_eq!(started(grants(&host(14), &[one("b")], &q, &l, 100)), [2]);
+
+        // A session with many small jobs waits for its own, and nobody with it.
+        let start = |line: &str| {
+            let new = Waiting { queued_at: late, ..small(2, "c", 4) };
+            started(grants(&host(10), &[one("b")], &[small(1, line, 4), new], &l, late))
+        };
+        assert_eq!(start("b"), [2]);
+        assert_eq!(start("a"), [1], "in the order of the line");
+    }
+
+    #[test]
+    fn while_a_job_waits_for_room_to_grow_only_small_ones_start() {
+        let l = limits();
+        // It was small, holds its 4 GB, and needs one more than there is.
+        let grown = Running { num: 7, declared: Some(4 * GB), ..running("a", need(4), 4) };
+        let more = Running { need: need(5), ..grown.clone() };
+        let start = |free: u64, with: &[Running], new: Waiting| {
+            let mut r = vec![grown.clone()];
+            r.extend(with.iter().cloned());
+            started(super::grants(std::slice::from_ref(&more), &host(free), &r, &[new], &l, 0))
+        };
+        assert_eq!(start(8, &[], small(1, "b", 4)), [1]);
+        assert!(start(8, &[], own(1, "b", need(5))).is_empty());
+        assert!(start(60, &[], own(1, "b", need(5))).is_empty(), "it has the next room");
+        // What it needs is held by a small job: no other one takes that.
+        let other = Running { num: 8, declared: Some(GB), ..running("c", need(1), 1) };
+        assert!(start(8, &[other], small(1, "b", 4)).is_empty());
     }
 
     #[test]

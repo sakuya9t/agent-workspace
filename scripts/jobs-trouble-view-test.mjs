@@ -30,6 +30,7 @@ async function main() {
     ASM_JOBS_DIR: q.dir,
     ASM_JOBS_RESERVE_RAM: `${Math.floor(os.totalmem() / 2 ** 20) - 2048}M`,
     ASM_JOBS_FLOOR: "512M",
+    ASM_JOBS_SMALL_RAM: "0", // these are small, and are to wait
     ASM_JOBS_STUCK_WAIT: "20m",
   });
   const chrome = await sb.startChrome();

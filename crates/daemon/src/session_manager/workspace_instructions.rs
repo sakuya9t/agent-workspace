@@ -77,10 +77,12 @@ pub(super) struct JobsNote {
     pub services: Vec<String>,
     /// What a session may hold outside the queue, where that is limited.
     pub session_limit: Option<u64>,
+    /// The most RAM and CPUs of a job that doesn't wait in line.
+    pub small: Option<(u64, u32)>,
 }
 
 /// Counts up when what agents are asked to put through the queue changes.
-const RULES: i64 = 2;
+const RULES: i64 = 3;
 
 impl JobsNote {
     /// Of what it tells. An agent that was told of less is told once more
@@ -120,16 +122,26 @@ pub(super) fn jobs_note(note: &JobsNote) -> String {
 ///
 /// Agents weighed each process alone and started ten of 1 GB beside the queue,
 /// and a promise to do better didn't last, but a script that queues itself did.
+/// Told that 4 CPUs and 4 GB are free of it, they cut their work to that size and
+/// ran it outside whenever the line was long. So there is no size that is free of
+/// it any more, and a job of that size doesn't wait in line.
 pub(super) fn jobs_rules(note: &JobsNote) -> String {
     let cmd = &note.command;
+    let small = note.small.map_or(String::new(), |(ram, cpus)| {
+        format!(
+            " One of up to {} and {cpus} CPUs without a GPU doesn't wait in line: each session can have one \
+             such job running at a time, and it starts at once unless memory is nearly out. So don't split or \
+             shrink work to keep it out of the queue.",
+            crate::jobs::size(ram)
+        )
+    });
     let rules = format!(
-        "Run work that may use more than about 4 GB of RAM, more than 4 CPUs for longer than half a minute, \
-         or any GPU memory through `{cmd} run --ram <peak> [--vram <peak>] [--cpus <n>] -- <command>`. What \
-         counts is all you have running at once: ten processes of 1 GB are 10 GB, so put the loop that \
-         starts them into a script and run that as one job. A job waits until it fits, then runs, and a \
-         small one mostly starts at once. Start it in the background, because the wait can outlast a tool \
-         timeout. Where you do such work again and again, put `{cmd} run` into its script, so that it \
-         queues by itself."
+        "Run work that keeps a CPU busy for longer than half a minute, may use more than about 4 GB of RAM, or \
+         uses any GPU memory through `{cmd} run --ram <peak> [--vram <peak>] [--cpus <n>] -- <command>`. \
+         Servers that stand ready, downloads and waiting don't count. What counts is all you have running at \
+         once, and a loop as a whole: put the loop into a script and run that as one job. A job waits until it \
+         fits, then runs.{small} Start a job in the background, because the wait can outlast a tool timeout. \
+         Where you do such work again and again, put `{cmd} run` into its script, so that it queues by itself."
     );
     match note.session_limit {
         Some(max) => format!(
@@ -413,7 +425,7 @@ mod tests {
         let note = |forum: Option<&ForumNote>, command: Option<&str>, services: &[&str]| {
             let mut spec = launch(&[]);
             let services = services.iter().map(|s| s.to_string()).collect();
-            let jobs = command.map(|c| JobsNote { command: c.into(), services, session_limit: None });
+            let jobs = command.map(|c| JobsNote { command: c.into(), services, session_limit: None, small: None });
             super::apply("codex", &mut spec, &dir, None, forum, jobs.as_ref(), &dir.join("unused.md")).unwrap();
             spec.args.join(" ")
         };
@@ -431,12 +443,22 @@ mod tests {
 
     #[test]
     fn what_an_agent_was_told_of_the_queue_is_in_the_notes_version() {
-        let mut note = JobsNote { command: "asm job".into(), services: vec![], session_limit: None };
-        assert_eq!((note.version(), knows(note.version())), (3, (true, false)));
+        let mut note = JobsNote { command: "asm job".into(), services: vec![], session_limit: None, small: None };
+        assert_eq!((note.version(), knows(note.version())), (5, (true, false)));
         note.services.push("comfyui".into());
-        assert_eq!((note.version(), knows(note.version())), (4, (true, true)));
+        assert_eq!((note.version(), knows(note.version())), (6, (true, true)));
         // By a daemon from before the rules changed.
-        assert_eq!([0, 1, 2].map(knows), [(false, false), (false, false), (false, true)]);
+        assert_eq!([0, 1, 2, 3, 4].map(knows).map(|k| k.0), [false; 5]);
+        assert_eq!([0, 1, 2, 3, 4].map(knows).map(|k| k.1), [false, false, true, false, true]);
+    }
+
+    #[test]
+    fn agents_hear_of_small_jobs_where_there_are_any() {
+        let mut note = JobsNote { command: "asm job".into(), services: vec![], session_limit: None, small: None };
+        assert!(!jobs_rules(&note).contains("in line"), "{}", jobs_rules(&note));
+        note.small = Some((4 << 30, 4));
+        let rules = jobs_rules(&note);
+        assert!(rules.contains("One of up to 4 GB and 4 CPUs without a GPU doesn't wait in line"), "{rules}");
     }
 
     fn launch(args: &[&str]) -> LaunchSpec {

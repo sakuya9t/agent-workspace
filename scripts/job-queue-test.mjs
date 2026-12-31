@@ -38,6 +38,8 @@ const DAEMON_ENV = {
   ASM_JOBS_RESERVE_CPUS: String(Math.max(0, os.cpus().length - 8)),
   ASM_JOBS_TTL_MIN: "1s",
   ASM_JOBS_STOP_GRACE: "3s",
+  // Jobs wait for CPUs here, small as they are. Those that wouldn't: job-small-test.mjs.
+  ASM_JOBS_SMALL_RAM: "0",
   ...agents.env,
 };
 
@@ -342,7 +344,7 @@ async function upgraded() {
   line.ws.send(JSON.stringify({ t: "i", d: "go on\r" }));
   const told = await until(() => typed(used)[1], 50000);
   line.ws.close();
-  check("one that knows older rules is told the new ones", /said more exactly/.test(told ?? "") && told.includes("4 CPUs") && !told.includes("job who"), told);
+  check("one that knows older rules is told the new ones", /has changed/.test(told ?? "") && told.includes("a loop as a whole") && !told.includes("wait in line") && !told.includes("job who"), told);
   await sleep(6000);
   check("…once, and only where the user is at work", typed(used).length === 2 && typed(idle).length === 0 && noted(idle) === 1, `${typed(used).length} ${typed(idle).length}`);
   db.close();

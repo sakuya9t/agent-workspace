@@ -5,10 +5,13 @@ Status: **JOBS-1, JOBS-UI and JOBS-2 are live** (since 2026-12-27), see
 for. Of JOBS-3, the reminder for unqueued work and the badges are live since
 2026-12-28, the limits for sessions and the
 [share of the queue](#the-share-of-the-queue) included; since 2026-12-30 also
-the limit for containers, the new wording of [the note](#the-note) and of the
-reminder, and one Jobs button for all hosts. Built on 2026-12-30 and not live
-yet: the share over time, and that a job past the head wait limit no longer
-holds others back while it has to wait for another one ([Order](#order)).
+the limit for containers, a new wording of the reminder, one Jobs button for all
+hosts, the share over time, and that a job past the head wait limit no longer
+holds others back while it has to wait for another one ([Order](#order)). Built
+on 2026-12-30 and not live yet: [small jobs don't wait in line](#small-jobs), no
+size of work is free of the queue any more ([the note](#the-note)), and a smaller
+margin over the last peak of a large job
+([Getting the size right](#getting-the-size-right-next-time)).
 Backlog rows **JOBS-1**, **JOBS-UI**, **JOBS-2**, **JOBS-3**. Set-up:
 [`setup.md`](setup.md#the-job-queue).
 
@@ -257,7 +260,61 @@ exit code of its own. It never waits in the queue. The same check answers
   holds the memory (momo-voice's 6 GB of GPU memory, for one). The job keeps
   its place, its CLI says what holds the memory, and it holds nobody back.
 - **A paused job that needs more room is served before any queued job**
-  ([overrun](#when-a-job-grows-past-its-reservation)).
+  ([overrun](#when-a-job-grows-past-its-reservation)), but for small ones.
+
+### Small jobs
+
+A job that declares at most 4 GB of RAM and 4 CPUs, and neither GPU memory nor a
+service, starts whoever is in line:
+
+| | |
+| --- | --- |
+| For each session | one at a time. Its next one waits in line like any job, and is told which job it waits for |
+| For all sessions | what they declared adds up to at most 8 GB |
+| Free memory | what is free and owed to nobody covers it and leaves the floor (3 GB). The reserve isn't kept from it |
+| CPUs | all of the host's, the ones kept back included |
+| Past 4 GB | it grows only out of room beside the whole reserve, like every job, and is paused without |
+
+**Why.** From 13:00 on 2026-12-30, ComfyUI renders of 50 GB ran nearly without a
+break. A small job waited for half an hour, and more were given up than run. The
+sessions then cut their work to what the note let them run outside the queue, and
+said so in about 20 places: "each step stays within 4 GB and 4 CPUs, so I take the
+job out of the queue and run it directly". In hours with such a render 52 % of
+the CPU time went through the queue, and 85 % in the others. The CPUs weren't
+short: the queue had given out 14 to 18 of 28. As a job the same work takes no
+more than it took outside, where the reserve was there for it too, but it is
+counted, held to its size and seen.
+
+**What keeps it from doing harm:**
+
+- **A job that only small ones keep waiting goes first.** If one that is past the
+  head wait limit, or placed by the user, would fit without the small jobs that
+  run, no other small one starts until it has. Otherwise a stream of them could
+  keep it waiting for good.
+- **A small job that outgrew 4 GB doesn't stop the others.** While a paused job
+  waits for room nothing starts but small ones, and those only if a job that isn't
+  small still runs and could make that room by ending. If none does, nothing
+  starts, so that [a stuck queue](#a-pause-doesnt-give-memory-back) is still
+  noticed. Of 398 jobs of that size, 3 grew past 4 GB.
+- **The user's holds count.** A held job doesn't start, and none does while the
+  whole queue is held.
+
+A replay of 228 jobs from 10:00 of that day on, with 61 GB to hand out:
+
+| | Small jobs that waited over 5 minutes | Longest wait of a small job | Longest wait for the GPU |
+| --- | --- | --- | --- |
+| as it was | 71 % | 73 min | 160 min |
+| with the smaller [margin](#getting-the-size-right-next-time) | 38 % | 53 min | 160 min |
+| small jobs past the line | 38 % | 39 min | 160 min |
+| both | 9 % | 16 min | 160 min |
+
+Only 34 of them were small. There will be more now that such work belongs in the
+queue, and each session still has one at a time.
+
+`ASM_JOBS_SMALL_RAM=0` turns it off ([`setup.md`](setup.md#the-job-queue)), and the
+note to agents then doesn't promise it. In the code: `past_the_line` in
+`jobs/admit.rs`. Whether a running job is small is told from its size alone, not from
+how it started, so nothing is kept about it. Test: `scripts/job-small-test.mjs`.
 
 ## How a job runs
 
@@ -848,11 +905,16 @@ ends with the request it suggests.
 | The job asks for | The daemon does |
 | --- | --- |
 | less than it is known to need | raises it and says so: "you asked for 10 GB; the last run reached 27 GB and was stopped; reserving 34 GB" |
-| nothing | takes the last peak plus 10% |
+| nothing | takes the last peak plus 10%, and at most 2 GB more than it |
 | far more than it ever used | leaves it, and says what it would have started with: "with 14 GB this would start now" |
 | the same, with `--as-declared` | takes the job at its word: the job is different (a smaller batch) and the old size doesn't apply |
 | anything, with `--guess` | goes by the last run, up or down, and by the figure only if there is none: a program that submits jobs of many kinds can't know their sizes |
 
+- **At most 2 GB more** (since 2026-12-30) because 10% of a large job is what
+  small ones need: a render that took 45.7 GB each time was given 51, and now
+  gets 47. Of 100 runs whose last peak was over 10 GB, 4 would have outgrown that,
+  and 3 outgrew the 10%. A job that was ended while it still grew has no known
+  peak, and gets all of the 10%.
 - **Raising is automatic** because the failure it prevents is the common
   one: the agent reads the old figure from where it was written down and
   repeats the overrun.
@@ -1179,13 +1241,16 @@ The paragraph is short, because every session carries it for its whole life
 whether or not it ever runs a heavy job:
 
 > Job queue: this machine's memory and GPU are shared with other sessions,
-> and work that doesn't fit gets processes killed. Run work that may use
-> more than about 4 GB of RAM, more than 4 CPUs for longer than half a
-> minute, or any GPU memory through `<daemon exe> job run --ram <peak>
-> [--vram <peak>] [--cpus <n>] -- <command>`. What counts is all you have
-> running at once: ten processes of 1 GB are 10 GB, so put the loop that
-> starts them into a script and run that as one job. A job waits until it
-> fits, then runs, and a small one mostly starts at once. Start it in the
+> and work that doesn't fit gets processes killed. Run work that keeps a CPU
+> busy for longer than half a minute, may use more than about 4 GB of RAM, or
+> uses any GPU memory through `<daemon exe> job run --ram <peak>
+> [--vram <peak>] [--cpus <n>] -- <command>`. Servers that stand ready,
+> downloads and waiting don't count. What counts is all you have running at
+> once, and a loop as a whole: put the loop into a script and run that as one
+> job. A job waits until it fits, then runs. One of up to 4 GB and 4 CPUs
+> without a GPU doesn't wait in line: each session can have one such job
+> running at a time, and it starts at once unless memory is nearly out. So
+> don't split or shrink work to keep it out of the queue. Start a job in the
 > background, because the wait can outlast a tool timeout. Where you do such
 > work again and again, put `<daemon exe> job run` into its script, so that
 > it queues by itself. What this session runs outside the queue may hold
@@ -1214,9 +1279,20 @@ job. Four sessions had used four fifths of the CPU time beside it:
 - Small jobs don't wait long: of those without a GPU that took under 2 minutes
   and 8 GB, 76 % started within 2 s, and 14 % waited for more than 30 s.
 
-A hard limit on CPUs outside the queue was put off: jobs were hardly ever short of
-them. It is worth another look if the share of the CPU time, without the largest job, is
-still under 80 % a week after the new note is live.
+**Why no size is free of it** (since the change after that, on the same day). That
+note let work of up to 4 CPUs run outside. Ten hours later the share of the CPU time
+was down to 58 %, because sessions made their work that small whenever the line was
+long ([Small jobs](#small-jobs)). A size that is exempt is a size to aim for. So the
+only thing left to weigh is whether it takes longer than half a minute, and what is
+small starts at once.
+
+- A share isn't comparable from day to day by itself: of the 86 % of the day before,
+  one job was 130 CPU hours, and without it that day had 64 %.
+- Shrinking work to fit went wrong, too: one step was taken for 3.4 GB and held
+  9.7. In a job that is seen and stopped at its size.
+
+A hard limit on CPUs outside the queue isn't planned: the sessions kept to about 4
+as it was, so it would have changed nothing, and jobs were hardly ever short of CPUs.
 
 - **`<daemon exe>`** is the path of the daemon that started the session, as
   in the forum note. A dev daemon's session calls its own daemon, which

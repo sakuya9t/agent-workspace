@@ -72,6 +72,28 @@ pub(super) struct Way {
 }
 
 impl Owned {
+    /// The jobs that wait for RAM, as large as they would go on: with those,
+    /// only small ones start. `None` when nothing may start, because no other
+    /// job is left that could end and make room. Small ones would then only put
+    /// off what is done about that ([`Self::look_for_stuck`]).
+    pub(super) fn growing(&self, limits: &Limits) -> Option<Vec<Running>> {
+        let mut running = self.running();
+        let waits = |r: &Running| self.starving.ram.contains(&r.num);
+        if !running.iter().any(waits) {
+            return Some(Vec::new());
+        }
+        let ends = |r: &Running| !waits(r) && limits.small.size(r.declared, &r.need).is_none();
+        if !running.iter().any(ends) {
+            return None;
+        }
+        running.retain(waits);
+        for r in &mut running {
+            let held = r.declared.map_or(r.held_ram, |_| ceiling(r.held_ram));
+            r.need.ram = r.need.ram.max(held) + LEAST;
+        }
+        Some(running)
+    }
+
     /// Give jobs that outgrew their reservation more, or stop them from
     /// growing. The one that started first is served first: split evenly, the
     /// room could leave each of them short.
