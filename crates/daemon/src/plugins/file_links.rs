@@ -1,12 +1,13 @@
 //! Links to local files in an agent's replies, for the terminal's host-file
 //! links.
 //!
-//! Codex draws a Markdown link to a local file, `[app.py](/abs/app.py:12)`, as
-//! its label alone: underlined, with no target and no OSC 8 hyperlink. That
-//! holds for codex 0.177 under every `file_opener` and every terminal it
-//! recognizes; only web links get a hyperlink. So the path never reaches the
-//! terminal, and the client can't find it on screen the way it finds a printed
-//! path (`client/src/terminalPaths.ts`). The agent's own rollout still has it.
+//! Codex 0.177 draws a Markdown link to a local file, `[app.py](/abs/app.py:12)`,
+//! as its label alone: underlined, with no target and no OSC 8 hyperlink. That
+//! holds under every `file_opener` and every terminal it recognizes; only web
+//! links get a hyperlink. So the path never reaches the terminal, and the client
+//! can't find it on screen the way it finds a printed path
+//! (`client/src/terminalPaths.ts`). The agent's own rollout still has it. (0.180
+//! does hyperlink the label, to `file://<host>/…`, which the client reads.)
 //! This lists the label → target pairs of the latest replies, and the client
 //! links underlined text that matches a label (`terminalLinks.ts`).
 

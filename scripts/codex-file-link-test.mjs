@@ -2,7 +2,7 @@
 // 66209ac8): what Codex draws must download the file it names.
 //
 //   1. A Markdown link to a local file, `[Momo’s front reference](refs/…png)`,
-//      which Codex draws as its underlined label alone: the path is never on
+//      which Codex 0.177 draws as its underlined label alone: the path is never on
 //      screen. The daemon reads the label → path pairs from the rollout
 //      (GET …/files/links, plugins/file_links.rs) and the client links
 //      underlined text that matches a label (terminalLinks.ts).
@@ -14,6 +14,11 @@
 //      was tracking, so the click was lost. The client now owns the
 //      click (terminalLinks.ts): it must open the page in a new tab, and the
 //      press must not reach Codex.
+//   4. A Markdown link to a local file as Codex 0.180 draws it (session
+//      a7a2c729): an OSC 8 hyperlink to `file://<this host>/abs/path`. A click
+//      that reaches Codex opens the file in a sidebar of its own, which no
+//      setting turns off alone. It must open ASM's preview and nothing else. The
+//      same link naming another host is not ours, and its click stays Codex's.
 //
 // Codex is a stand-in: a script named `codex` first on the daemon's PATH that
 // writes its rollout under a private HOME, as Codex does, and draws like it,
@@ -23,6 +28,7 @@
 //   node scripts/codex-file-link-test.mjs     # sandboxed: daemon + chrome
 
 import fs from "node:fs";
+import { hostname } from "node:os";
 import { join } from "node:path";
 import { createSandbox, checker, escapePreview, savePreview, sleep, TINY_PNG } from "./lib/testenv.mjs";
 
@@ -35,6 +41,9 @@ const BACK_BYTES = "the back view\n";
 // sandbox daemon serves, so the new tab has somewhere real to go.
 const WEB_LABEL = "查看三列对照图";
 const WEB_URL = `${sb.http}/health?from=codex-link`;
+// As in a7a2c729; the file's name has a space, which the URL escapes.
+const FILE_LABEL = "泳装细节图";
+const AWAY_LABEL = "elsewhere";
 
 const FAKE_CODEX = `#!/usr/bin/env node
 // Stand-in Codex for codex-file-link-test.mjs.
@@ -57,19 +66,25 @@ fs.writeFileSync(
   ].join("\\n") + "\\n",
 );
 const ul = (t) => "\\x1b[4m\\x1b[38;5;111m" + t + "\\x1b[24m\\x1b[39m";
-// Row 7 holds the web link, drawn as Codex draws one: an OSC 8 hyperlink with
-// each wide character placed by its own cursor move. \`hot\` is the colour
-// Codex switches to while the pointer is on it.
-function webLink(hot) {
-  let s = "\\x1b[7;1H\\u2022 \\x1b[4m" + (hot ? "" : "\\x1b[38;5;111;49m") +
-    "\\x1b]8;;" + ${JSON.stringify(WEB_URL)} + "\\x07";
+// A link as Codex draws one: an OSC 8 hyperlink with each wide character placed
+// by its own cursor move. \`hot\` is the colour Codex switches to while the
+// pointer is on it.
+function link(row, href, label, hot) {
+  let s = "\\x1b[" + row + ";1H\\u2022 \\x1b[4m" + (hot ? "" : "\\x1b[38;5;111;49m") +
+    "\\x1b]8;;" + href + "\\x07";
   let col = 3;
-  for (const ch of ${JSON.stringify(WEB_LABEL)}) {
-    s += "\\x1b[7;" + col + "H" + ch;
-    col += 2;
+  for (const ch of label) {
+    s += "\\x1b[" + row + ";" + col + "H" + ch;
+    col += ch > "\\u1100" ? 2 : 1;
   }
   return s + "\\x1b]8;;\\x07\\x1b[24m\\x1b[39;49m";
 }
+// Row 7 holds the web link; 13 and 14 a file here and one on another host.
+const details = encodeURI(path.join(cwd, "refs", "my details.png"));
+const links = (hot) =>
+  link(7, ${JSON.stringify(WEB_URL)}, ${JSON.stringify(WEB_LABEL)}, hot) +
+  link(13, "file://" + ${JSON.stringify(hostname())} + details, ${JSON.stringify(FILE_LABEL)}, hot) +
+  link(14, "file://not-" + ${JSON.stringify(hostname())} + details, ${JSON.stringify(AWAY_LABEL)}, hot);
 let hot = false;
 let presses = 0;
 function draw() {
@@ -85,7 +100,7 @@ function draw() {
       "\\u2022 Back reference\\r\\n" +
       "  " + head + "\\r\\n" +
       "  back.png\\r\\n\\r\\n" +
-      webLink(hot) +
+      links(hot) +
       "\\x1b[9;1HCODEX-READY " + cols + "\\r\\n",
   );
 }
@@ -96,10 +111,10 @@ process.stdin.setRawMode(true);
 process.stdin.on("data", (d) => {
   const reports = d.toString("latin1").match(/\\x1b\\[<\\d+;\\d+;\\d+[Mm]/g) ?? [];
   if (reports.length === 0) return;
-  // Every report redraws the link, as Codex's hover and press styles do.
+  // Every report redraws the links, as Codex's hover and press styles do.
   hot = !hot;
   for (const r of reports) if (/^\\x1b\\[<0;/.test(r) && r.endsWith("M")) presses++;
-  process.stdout.write(webLink(hot) + (presses ? "\\x1b[11;1HPRESSES " + presses : "") + "\\x1b[10;1H");
+  process.stdout.write(links(hot) + (presses ? "\\x1b[11;1HPRESSES " + presses : "") + "\\x1b[10;1H");
 });
 process.stdin.resume();
 `;
@@ -112,6 +127,7 @@ async function main() {
   fs.writeFileSync(join(fakeBin, "codex"), FAKE_CODEX, { mode: 0o755 });
   fs.mkdirSync(join(sb.cwd, "refs"), { recursive: true });
   fs.writeFileSync(join(sb.cwd, "refs", "momo-front.png"), TINY_PNG);
+  fs.writeFileSync(join(sb.cwd, "refs", "my details.png"), TINY_PNG);
 
   await sb.startAppDaemon("daemon", { HOME: home, PATH: `${fakeBin}:${process.env.PATH}` });
   const { session } = await sb.api("/api/sessions", {
@@ -307,10 +323,31 @@ async function main() {
     check("clicking it opens the page in one new tab", opened.size === 1, `${opened.size} tab(s)`);
     check("…without a dialog first", dialogs.length === 0, JSON.stringify(dialogs));
     for (const targetId of opened) await chrome.send("Target.closeTarget", { targetId }).catch(() => {});
-    check(
-      "no press on a link reached the TUI",
-      !(await evalJs(`document.querySelector('.terminal-host .xterm-rows').textContent.includes('PRESSES')`)),
-    );
+  }
+
+  // ── 4: a file's label, hyperlinked to file://<host>/… ─────────────────────
+  const pressed = (n) =>
+    waitFor(`document.querySelector('.terminal-host .xterm-rows').textContent.includes('PRESSES ${n}')`, 2000);
+  {
+    // At once, before the daemon has been asked about it.
+    const p = await cellOf("装细", 0);
+    await mouse("mouseMoved", p);
+    await click(p);
+    const shown = await waitFor("document.querySelector('.image-modal img')?.naturalWidth === 1", 3000);
+    check("clicking a file link that names this host opens ASM's preview", shown);
+    await escapePreview(page);
+    // From another row: xterm takes a return to the cell it last saw for no move.
+    await mouse("mouseMoved", await cellOf("CODEX-READY", 2));
+    const { state } = await hover("装细", 0);
+    check("…and hovering it names the file", state?.pointer && /my details\.png/.test(state.title ?? ""), JSON.stringify(state));
+  }
+  check("no press on a link reached the TUI", !(await pressed("")));
+  {
+    const { p, state } = await hover(AWAY_LABEL, 6);
+    check("a file link that names another host is no link", state && !state.pointer && !state.title, JSON.stringify(state));
+    if (p) await click(p);
+    check("…and its click is the TUI's", await pressed(1));
+    check("…with no preview of the file here", !(await evalJs("!!document.querySelector('.preview-modal')")));
   }
 
   await chrome.send("Target.closeTarget", { targetId: page.targetId }).catch(() => {});

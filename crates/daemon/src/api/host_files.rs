@@ -106,6 +106,25 @@ pub(crate) fn resolve(cwd: &Path, raw: &str) -> Result<HostFile, Unresolved> {
     })
 }
 
+/// Like [`resolve`], for text that may also be a `file://` URL naming a host.
+/// Codex links a file to `file://<this host>/…`; so does `ls --hyperlink`. Only
+/// the daemon knows its own name, so the client passes such a URL on as it is. On
+/// another host (a program run over ssh) the file isn't ours to open, whatever
+/// has the same path here.
+fn resolve_printed(cwd: &Path, raw: &str) -> Result<HostFile, Unresolved> {
+    match crate::util::split_file_uri(raw.trim()) {
+        Some((host, path)) if is_this_host(host) => resolve(cwd, &path),
+        Some(_) => Err(Unresolved::Missing),
+        None => resolve(cwd, raw),
+    }
+}
+
+fn is_this_host(host: &str) -> bool {
+    host.is_empty()
+        || host.eq_ignore_ascii_case("localhost")
+        || crate::util::host_name().is_some_and(|name| host.eq_ignore_ascii_case(&name))
+}
+
 /// The part of `~`/`~/rest` after the home directory, or `None` when the path
 /// does not start at home. `~user` is not supported: it would need a passwd
 /// lookup, and an agent prints its own home as `~` or spells it out.
@@ -142,8 +161,8 @@ struct StatEntry {
     size: u64,
 }
 
-/// Which of `paths` name regular files. The answer lines up with the request:
-/// entry `i` is `null` when `paths[i]` names no file.
+/// Which of `paths` (or `file://` URLs) name regular files. The answer lines up
+/// with the request: entry `i` is `null` when `paths[i]` names no file.
 pub async fn stat(
     State(state): State<AppState>,
     UrlPath(id): UrlPath<String>,
@@ -162,7 +181,7 @@ pub async fn stat(
         body.paths
             .into_iter()
             .map(|raw| {
-                resolve(&cwd, &raw).ok().map(|f| StatEntry {
+                resolve_printed(&cwd, &raw).ok().map(|f| StatEntry {
                     resolved: f.path.to_string_lossy().into_owned(),
                     size: f.size,
                     path: raw,
@@ -312,6 +331,29 @@ mod tests {
         // Surrounding whitespace is not part of a printed path.
         assert!(resolve(&dir, "  shots/menu.png \n").is_ok());
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_file_url_resolves_only_on_this_host() {
+        let dir = scratch("url");
+        std::fs::write(dir.join("front view.png"), b"png!").unwrap();
+        // As in a URL: `/` between folders, and one before a drive letter.
+        let path = dir.to_str().unwrap().replace('\\', "/");
+        let url = |host: &str| format!("file://{host}/{}/front%20view.png", path.trim_start_matches('/'));
+        let name = crate::util::host_name().expect("this machine has a name");
+        for host in ["", "localhost", &name, &name.to_uppercase()] {
+            let f = resolve_printed(&dir, &url(host)).unwrap_or_else(|e| panic!("{host}: {e:?}"));
+            assert_eq!(f.path, dir.join("front view.png"));
+        }
+        let other = format!("not-{name}");
+        assert_eq!(resolve_printed(&dir, &url(&other)).unwrap_err(), Unresolved::Missing);
+        assert_eq!(
+            resolve_printed(&dir, &format!("file://{name}/no/such.png")).unwrap_err(),
+            Unresolved::Missing
+        );
+        // Everything else is a path, as before.
+        assert!(resolve_printed(&dir, "front view.png").is_ok());
         let _ = std::fs::remove_dir_all(dir);
     }
 

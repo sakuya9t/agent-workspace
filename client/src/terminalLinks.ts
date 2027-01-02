@@ -24,11 +24,12 @@ import {
  * and own the click. The web links are xterm's own (its OSC 8 provider); only
  * their click is taken over, through `linkHandler`.
  *
- * A file can be an OSC 8 hyperlink too: agy draws every Markdown link to one as
- * a `file://` hyperlink, and Claude Code as one to the path as written. xterm's
- * provider only takes http and https, and stays that way (nothing else may
- * become a link unchecked). The target is read from the cells here instead, and
- * is asked about and opened like a printed path.
+ * A file can be an OSC 8 hyperlink too: agy and Codex draw every Markdown link to
+ * one as a `file://` hyperlink (Codex with its host's name in it), and Claude
+ * Code as one to the path as written. xterm's provider only takes http and
+ * https, and stays that way (nothing else may become a link unchecked). The
+ * target is read from the cells here instead, and is asked about and opened like
+ * a printed path.
  *
  * The click is handled here rather than through xterm's `ILink.activate`, for
  * two reasons. xterm activates only when the *same link object* is current at
@@ -43,15 +44,16 @@ import {
  *
  * A press can also come while xterm knows of no link: the TUI has just redrawn
  * the row (Claude Code underlines a path under the pointer), or the daemon is
- * still being asked. Passed on, it would open Claude Code's own view of the file
- * beside the chat, which no setting turns off. So a press reads the row for
- * itself (`linkAt`), and while a mouse-reporting TUI would get it and the answer
- * is still out, it is held: then it opens the link, or is played to the TUI.
+ * still being asked. Passed on, it would open the TUI's own view of the file
+ * beside the chat (Claude Code since 2.1.335, Codex in 0.180), which no setting
+ * turns off alone. So a press reads the row for itself (`linkAt`), and while a
+ * mouse-reporting TUI would get it and the answer is still out, it is held: then
+ * it opens the link, or is played to the TUI.
  *
- * Codex draws a Markdown link to a local file as its underlined label, with no
- * path on screen at all. For those the daemon reads the label → path pairs from
- * the agent's transcript (`files/links`), and underlined text that matches a
- * label is linked to that path like a printed one.
+ * An older Codex (0.177) draws a Markdown link to a local file as its underlined
+ * label, with no path and no hyperlink at all. For those the daemon reads the
+ * label → path pairs from the agent's transcript (`files/links`), and underlined
+ * text that matches a label is linked to that path like a printed one.
  */
 
 export interface TerminalLinkOptions {

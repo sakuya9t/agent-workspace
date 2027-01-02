@@ -88,6 +88,54 @@ fn without_verbatim_prefix(p: PathBuf) -> PathBuf {
     PathBuf::from(plain)
 }
 
+/// This machine's name as the OS has it: what a program running here puts in a
+/// `file://host/…` URI.
+pub fn host_name() -> Option<String> {
+    #[cfg(unix)]
+    let name = nix::unistd::gethostname().ok().and_then(|n| n.into_string().ok());
+    #[cfg(not(unix))]
+    let name = std::env::var("COMPUTERNAME").ok();
+    name.filter(|n| !n.is_empty())
+}
+
+/// The host (usually empty) and the local path that a `file://` URI names, the
+/// path percent-decoded. A Windows drive path comes back without the slash the
+/// URI puts in front of it (`/C:/x` → `C:/x`).
+pub fn split_file_uri(uri: &str) -> Option<(&str, String)> {
+    const SCHEME: &str = "file://";
+    if !uri.get(..SCHEME.len())?.eq_ignore_ascii_case(SCHEME) {
+        return None;
+    }
+    let rest = &uri[SCHEME.len()..];
+    let (host, path) = rest.split_at(rest.find('/')?);
+    let path = percent_decode(path);
+    let b = path.as_bytes();
+    if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+        return Some((host, path[1..].to_string()));
+    }
+    Some((host, path))
+}
+
+/// `%XX` → that byte; anything else (including a malformed escape) as written.
+fn percent_decode(s: &str) -> String {
+    let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(hi), Some(lo)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push(hi << 4 | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Create `<cwd>/.asm/` — where we drop session-local artifacts an agent should be
 /// able to read (pasted attachments, a fork's handoff brief) — and return it.
 ///
@@ -109,6 +157,23 @@ pub fn asm_dir(cwd: &Path) -> io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_uris_split_into_host_and_decoded_path() {
+        let split = split_file_uri;
+        assert_eq!(
+            split("file:///home/x/my%20repo%23%E2%82%AC"),
+            Some(("", "/home/x/my repo#€".into()))
+        );
+        assert_eq!(split("file://localhost/srv/w"), Some(("localhost", "/srv/w".into())));
+        assert_eq!(split("FILE://debian/srv/w"), Some(("debian", "/srv/w".into())));
+        assert_eq!(split("file:///C:/Users/x%20y"), Some(("", "C:/Users/x y".into())));
+        assert_eq!(split("https://example.com/x"), None);
+        assert_eq!(split("file://debian"), None);
+        assert_eq!(split("短い/パス.md"), None);
+        // A stray or truncated escape is kept as written.
+        assert_eq!(percent_decode("100%-%4"), "100%-%4");
+    }
 
     #[test]
     fn asm_dir_ignores_itself_so_our_scratch_files_stay_out_of_git() {

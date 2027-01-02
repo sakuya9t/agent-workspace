@@ -59,7 +59,8 @@ export interface PathCandidate {
   /** First and last cell of the printed text, inclusive. */
   start: CellPos;
   end: CellPos;
-  /** Spellings to ask the daemon about, best first. */
+  /** Spellings to ask the daemon about, best first: paths, or a `file://` URL
+   *  that names a host. */
   paths: string[];
   /** The program named this file as the text's target (an OSC 8 hyperlink), so
    *  it wins over any path the text itself spells. */
@@ -186,12 +187,18 @@ function trim(token: Token): Token {
   return token.slice(s, e);
 }
 
-/** `file:///tmp/a%20b.png` → `/tmp/a b.png`; anything else unchanged. */
-function fromFileUrl(text: string): string | null {
+/** A `file://` URL that names a host. Codex and `ls --hyperlink` write their own
+ *  machine's name there. Whether that is the daemon's machine only the daemon
+ *  knows, so it is asked about the URL as it stands. */
+const HOST_FILE_URL = /^file:\/\/(?!localhost\/)[^/]+\/./i;
+
+/** `file:///tmp/a%20b.png` → `/tmp/a b.png`; anything else unchanged, a URL that
+ *  names a host (`HOST_FILE_URL`) too. */
+function fromFileUrl(text: string): string {
   if (!/^file:\/\//i.test(text)) return text;
   let rest = text.slice("file://".length);
   if (/^localhost\//i.test(rest)) rest = rest.slice("localhost".length);
-  if (!rest.startsWith("/")) return null; // file://host/… names another machine
+  if (!rest.startsWith("/")) return text;
   // file:///C:/x is a Windows drive path.
   if (/^\/[A-Za-z]:[/\\]/.test(rest)) rest = rest.slice(1);
   try {
@@ -216,14 +223,13 @@ export function looksLikePath(p: string): boolean {
 /** The spellings of one printed token worth asking about, best first. */
 function spellings(text: string): string[] {
   const path = fromFileUrl(text);
-  if (path === null) return [];
   const out = [path];
   // `src/main.rs:42` / `src/main.rs:42:7` / `src/main.rs#L42-L50` — a location,
   // not part of the name. Kept second so a file whose name really ends in `:42`
   // still wins.
   const located = path.match(/^(.+?)(?:(?::\d+){1,2}|#L\d+(?:-L?\d+)?)$/);
   if (located) out.push(located[1]);
-  return out.filter(looksLikePath);
+  return out.filter((p) => looksLikePath(p) || HOST_FILE_URL.test(p));
 }
 
 /** Full-width and CJK punctuation, and the curly quotes, dash and ellipsis CJK
@@ -499,6 +505,9 @@ function spacedCandidates(lines: LineTokens[], cols: number): PathCandidate[] {
  *     │ ter_sleeve_left_turnaround.jpg      │
  *
  * Each row's piece is a link of its own, as a web link's is.
+ *
+ * Codex (0.180) links a file's label to `file://<its host>/abs/path`, without
+ * the line number the reply may have given.
  *
  * Claude Code links a label the same way, but to the target as the reply spells
  * it: `[the page](notes/page.html)` points to `notes/page.html`. So a target

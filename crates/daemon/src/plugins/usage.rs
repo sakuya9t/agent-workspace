@@ -19,6 +19,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::provider_usage::{self, AccountBalance, AccountUsage};
+use crate::util::split_file_uri;
 
 /// Allow the agent's file mtime to predate our recorded start by this much
 /// (clock skew / launch lag) before we consider it too stale to be ours.
@@ -1106,7 +1107,7 @@ fn choose_agy_conversation(
     // handed, so a symlinked cwd is compared both ways.
     let real = fs::canonicalize(cwd).ok();
     let here = |uri: &String| {
-        file_uri_path(uri).is_some_and(|p| {
+        split_file_uri(uri).is_some_and(|(_, p)| {
             same_dir(&p, cwd) || real.as_deref().is_some_and(|r| same_dir(&p, r))
         })
     };
@@ -1154,39 +1155,6 @@ fn agy_created_ms(transcript: &Path) -> Option<i64> {
     let value = after.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
     let ts = &value[..value.find('"')?];
     Some(iso8601_to_unix_secs(ts)? * 1000)
-}
-
-/// The local path a `file://` URI names, percent-decoded. A Windows drive path
-/// comes back without the slash the URI puts in front of it (`/C:/x` → `C:/x`).
-fn file_uri_path(uri: &str) -> Option<String> {
-    let rest = uri.strip_prefix("file://")?;
-    // Skip an authority (`file://localhost/x`); the usual form has none.
-    let path = percent_decode(&rest[rest.find('/')?..]);
-    let b = path.as_bytes();
-    if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
-        return Some(path[1..].to_string());
-    }
-    Some(path)
-}
-
-/// `%XX` → that byte; anything else (including a malformed escape) as written.
-fn percent_decode(s: &str) -> String {
-    let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let (Some(hi), Some(lo)) = (hex(b[i + 1]), hex(b[i + 2])) {
-                out.push(hi << 4 | lo);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Whether two spellings name the same directory: separators and a trailing
@@ -2091,19 +2059,7 @@ mod tests {
     }
 
     #[test]
-    fn file_uris_decode_to_local_paths() {
-        assert_eq!(
-            file_uri_path("file:///home/x/my%20repo%23%E2%82%AC").as_deref(),
-            Some("/home/x/my repo#€")
-        );
-        assert_eq!(file_uri_path("file://localhost/srv/w").as_deref(), Some("/srv/w"));
-        assert_eq!(
-            file_uri_path("file:///C:/Users/x%20y").as_deref(),
-            Some("C:/Users/x y")
-        );
-        assert_eq!(file_uri_path("https://example.com/x"), None);
-        // A stray or truncated escape is kept as written.
-        assert_eq!(percent_decode("100%-%4"), "100%-%4");
+    fn same_dir_ignores_a_trailing_slash() {
         assert!(same_dir("/w/repo/", Path::new("/w/repo")));
         assert!(!same_dir("/w/repo2", Path::new("/w/repo")));
     }

@@ -138,8 +138,16 @@ check("file:// URLs are decoded to the host path", () => {
   const cols = 60;
   const cands = findPathCandidates([row("file:///tmp/a%20b/c.png file://localhost/x/y.txt", cols)], [false], cols);
   assert.deepEqual(pathsOf(cands), [["/tmp/a b/c.png"], ["/x/y.txt"]]);
-  const remote = findPathCandidates([row("file://otherhost/x/y.txt", cols)], [false], cols);
-  assert.deepEqual(pathsOf(remote), []);
+});
+
+check("a file:// URL that names a host is left for the daemon to judge", () => {
+  const cols = 70;
+  const cands = findPathCandidates([row("file://debian/x/my%20y.txt file://debian/x/a.rs:42 file://debian", cols)], [false], cols);
+  assert.deepEqual(pathsOf(cands).slice(0, 2), [
+    ["file://debian/x/my%20y.txt"],
+    ["file://debian/x/a.rs:42", "file://debian/x/a.rs"],
+  ]);
+  assert.ok(!pathsOf(cands).flat().includes("file://debian"));
 });
 
 check("wide characters keep the link on the right cells", () => {
@@ -480,8 +488,16 @@ check("a hyperlink to a path as written names that path", () => {
   assert.deepEqual(paths("#set-up"), []);
 });
 
-check("only files on this host are taken from hyperlinks", () => {
-  for (const href of ["https://x.com/a.png", "javascript:alert(1)", "file://otherhost/x/a.png", "mailto:a@b.c", "data:text/plain,a.png"]) {
+// Codex 0.180 names its host in a file's hyperlink.
+check("a hyperlink to a file on a named host is asked about as it stands", () => {
+  const paths = (href) => findFileHyperlinks(linkedRow([["x", href]], 4).hrefs, 0).flatMap((c) => c.paths);
+  assert.deepEqual(paths("file://debian/w/my%20report.md"), ["file://debian/w/my%20report.md"]);
+  assert.deepEqual(paths("file://debian/w/app.py#L12"), ["file://debian/w/app.py#L12", "file://debian/w/app.py"]);
+  assert.deepEqual(paths("file://LOCALHOST/w/a.png"), ["/w/a.png"]);
+});
+
+check("only files are taken from hyperlinks", () => {
+  for (const href of ["https://x.com/a.png", "javascript:alert(1)", "file://debian/", "file://debian", "mailto:a@b.c", "data:text/plain,a.png"]) {
     assert.deepEqual(findFileHyperlinks(linkedRow([["a.png", href]], 10).hrefs, 0), [], href);
   }
 });

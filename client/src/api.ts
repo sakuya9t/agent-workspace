@@ -1014,7 +1014,8 @@ export const api = {
    */
   /**
    * Which of `paths` (as a terminal printed them: relative to the session's
-   * working directory, `~`, or absolute) name regular files on the daemon host.
+   * working directory, `~`, absolute, or a `file://host/…` URL) name regular
+   * files on the daemon host.
    * Entry `i` answers `paths[i]`, null when it names no file.
    */
   statHostFiles: (t: Target, id: string, paths: string[]) =>
@@ -1024,7 +1025,7 @@ export const api = {
     }).then((r) => r.files),
   /**
    * The Markdown links to local files in the agent's latest replies, newest
-   * first: for a TUI (Codex) that draws such a link as its label alone.
+   * first: for a TUI (an older Codex) that draws such a link as its label alone.
    * `target` is a path as `statHostFiles` takes it.
    */
   hostFileLinks: (t: Target, id: string) =>
